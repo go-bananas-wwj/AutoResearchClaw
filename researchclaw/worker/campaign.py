@@ -31,7 +31,9 @@ def failure_material(run_dir, job):
         raise ValueError("缺少可信失败阶段")
     folder = run_dir / f"stage-{stage:02}"
     items = {"job": clean(job.get("reason", ""), 6000)}
-    paths = [folder / "decision.json", folder / "stage_health.json"]
+    paths = [folder / "decision.json", folder / "stage_health.json", folder / "plan_meta.json"]
+    if job.get("state") == "blocked" and stage == 9:
+        paths.append(folder / "design_response.txt")
     for pattern in ("data_plan_review_*.json", "execution_plan_review_*.json", "*error*.json"):
         paths += sorted(folder.glob(pattern), key=lambda p: p.stat().st_mtime)[-2:]
     if stage == 10:
@@ -89,6 +91,16 @@ def delegated(job):
             and job.get("idempotency_key") and not job.get("to_stage"))
 
 
+def schema_pause(run_dir, job):
+    # Never interpret an approval gate, user rejection or general data pause as a crash.
+    if job.get("state") != "blocked" or not delegated(job):
+        return False
+    summary = read_json(run_dir / "pipeline_summary.json", {})
+    decision = read_json(run_dir / "stage-09/decision.json", {})
+    return (summary.get("final_stage") == 9 and summary.get("final_status") == "paused"
+            and decision.get("decision") == "schema_deficient" and decision.get("status") == "paused")
+
+
 def recover(run_dir, original, decision):
     """On a terminal attempt only, archive downstream outputs and queue the exact failed stage."""
     stage = decision["stage"]
@@ -96,11 +108,12 @@ def recover(run_dir, original, decision):
         return False
     with jobs._locked(run_dir):
         job = jobs.read_job(run_dir)
-        if (job != original or job["state"] != "failed" or jobs.cancel_requested(run_dir)
+        if (job != original or (job["state"] != "failed" and not schema_pause(run_dir, job))
+                or jobs.cancel_requested(run_dir)
                 or not job.get("materialized") or job.get("protocol_veto")):
             return False
         summary = read_json(run_dir / "pipeline_summary.json", {})
-        if (summary.get("final_stage") != stage or summary.get("final_status") != "failed"
+        if (summary.get("final_stage") != stage or (summary.get("final_status") != "failed" and not schema_pause(run_dir, job))
                 or stage not in range(9, 24)):
             return False
         prior = job.get("campaign_repairs", [])
@@ -134,7 +147,7 @@ def watch(run_dir, *, poll=20, max_redesigns=3):
         if job["state"] in ("running", "queued"):
             time.sleep(poll)
             continue
-        if job["state"] != "failed" or jobs.cancel_requested(run_dir):
+        if (job["state"] != "failed" and not schema_pause(run_dir, job)) or jobs.cancel_requested(run_dir):
             return run_dir, job["state"]
         config = load_job_config(job)
         decision = diagnose(run_dir=run_dir, job=job, client_factory=lambda: LLMClient.from_rc_config(config))

@@ -260,3 +260,27 @@ def test_acquisition_allows_conditions_but_requires_pre_run_actions():
     action = {"procedure": "count", "result_key": "count", "reject_if": "empty"}
     assert _protocol_errors({"protocol_actions": {"issue-1": action}}, source)
     assert not _protocol_errors({"protocol_actions": {"issue-1": action, "stop_rule": action}}, source)
+
+
+def test_schema_recovery_reuses_only_an_unambiguous_matching_reply(tmp_path):
+    from researchclaw.pipeline.stage_impls._experiment_design import _recover_enveloped_design, _unwrap_plan
+    from researchclaw.worker import jobs, campaign
+    from researchclaw.research_loop.common import write_json
+
+    root = tmp_path
+    job = jobs.write_job(root, {"state": "blocked", "auto_approve": True, "idempotency_key": "a",
+                               "paper_campaign": True, "materialized": True, "brief": {"topic": "same"}})
+    write_json(root / "pipeline_summary.json", {"final_stage": 9, "final_status": "paused"})
+    path = root / "stage-09/decision.json"
+    write_json(path, {"status": "paused", "decision": "approval"})
+    assert not campaign.schema_pause(root, job)
+    write_json(path, {"status": "paused", "decision": "schema_deficient"})
+    reply = "```yaml\nexperiment_plan:\n  baselines: [comparison]\n  details: [unchanged]\n```"
+    (root / "stage-09/design_response.txt").write_text(reply)
+    assert campaign.recover(root, job, {"action": "repair", "stage": 9, "input_hash": "test"})
+    queued = jobs.read_job(root)
+    assert _recover_enveloped_design(root, queued) == reply
+    assert not _recover_enveloped_design(root, {**queued, "brief": {"topic": "other"}})
+    obj = {"experiment_plan": {"baselines": ["a"]}, "other": 1}
+    assert _unwrap_plan(obj) == obj
+    assert _unwrap_plan({"experiment_plan": {"baselines": ["a"]}}) == {"baselines": ["a"]}

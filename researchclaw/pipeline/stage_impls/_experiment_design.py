@@ -71,6 +71,37 @@ def _plan_field_names(items: list) -> list[str]:
     return result
 
 
+def _unwrap_plan(value: Any) -> Any:
+    """Accept a single unambiguous envelope, retaining the model's inner fields intact."""
+    if isinstance(value, dict) and set(value) == {"experiment_plan"}:
+        inner = value["experiment_plan"]
+        if isinstance(inner, dict) and any(_normalize_plan_field(inner.get(k))
+                                           for k in ("baselines", "proposed_methods", "ablations")):
+            return inner
+    return value
+
+
+def _recover_enveloped_design(run_dir: Path, job: dict) -> str:
+    from researchclaw.research_loop.common import read_json
+    history = job.get("campaign_repairs") or []
+    if not job.get("paper_campaign") or not history or history[-1]["stage"] != 9:
+        return ""
+    archive = (run_dir / history[-1]["archive"]).resolve()
+    if archive.parent != (run_dir / "recovery_history").resolve():
+        return ""
+    prior = read_json(archive / "job.json", {})
+    if not job.get("brief") or any(prior.get(k) != job.get(k) for k in ("brief", "overrides", "idempotency_key")):
+        return ""
+    if read_json(archive / "stage-09/decision.json", {}).get("decision") != "schema_deficient":
+        return ""
+    try:
+        text = (archive / "stage-09/design_response.txt").read_text(encoding="utf-8")
+        value = yaml.safe_load(_extract_yaml_block(text))
+        return text if _unwrap_plan(value) is not value else ""
+    except (OSError, yaml.YAMLError):
+        return ""
+
+
 def _execute_experiment_design(
     stage_dir: Path,
     run_dir: Path,
@@ -234,15 +265,18 @@ def _execute_experiment_design(
             available_tier1_datasets=_tier1,
         )
         from researchclaw.worker.jobs import read_job, repair_advice
-        delegated = (read_job(run_dir) or {}).get("paper_campaign")
+        job = read_job(run_dir) or {}
+        delegated = job.get("paper_campaign")
         advice = repair_advice(run_dir, 9) if delegated else ""
-        resp = _chat_with_prompt(
-            llm,
-            sp.system,
-            sp.user + ("\n" + advice if advice else ""),
-            json_mode=sp.json_mode,
-            max_tokens=32768 if delegated else sp.max_tokens,
-        )
+        recovered = _recover_enveloped_design(run_dir, job)
+        if recovered:
+            from types import SimpleNamespace
+            resp = SimpleNamespace(content=recovered)
+        else:
+            resp = _chat_with_prompt(
+                llm, sp.system, sp.user + ("\n" + advice if advice else ""),
+                json_mode=sp.json_mode, max_tokens=32768 if delegated else sp.max_tokens,
+            )
         (stage_dir / "design_response.txt").write_text(resp.content or "", encoding="utf-8")
         raw_yaml = _extract_yaml_block(resp.content)
         try:
@@ -282,7 +316,7 @@ def _execute_experiment_design(
                 except yaml.YAMLError:
                     pass
         if isinstance(parsed, dict):
-            plan = parsed
+            plan = _unwrap_plan(parsed)
         else:
             logger.warning(
                 "Stage 09: LLM response could not be parsed as YAML "
@@ -301,7 +335,7 @@ def _execute_experiment_design(
                         sp.user + "\n\n以一个 JSON 对象输出同样完整的实验计划（键与上述 YAML 计划相同），不要 Markdown。",
                         json_mode=True, max_tokens=32768)
                     (stage_dir / "design_response_json.txt").write_text(_json_resp.content or "", encoding="utf-8")
-                    _json_parsed = json.loads(_json_resp.content)
+                    _json_parsed = _unwrap_plan(json.loads(_json_resp.content))
                     if isinstance(_json_parsed, dict):
                         plan = _json_parsed
                         logger.info("Stage 09: JSON-mode design retry succeeded.")
