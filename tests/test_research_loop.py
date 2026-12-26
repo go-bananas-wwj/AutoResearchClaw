@@ -285,3 +285,23 @@ def test_new_note_after_write_reopens_loop(tmp_path, monkeypatch):
     ran.clear()
     out = loop.run_research_loop(run, stage, _config(), FakeLLM([]))
     assert out['status'] == 'write' and out['round'] == 2 and ran == [(2, 'continue')]
+
+
+def test_confirmed_charter_keeps_baseline_after_improvement(tmp_path, monkeypatch):
+    run, tree = _run(tmp_path)
+    _patch_rounds(monkeypatch, ['write'])
+    stage = run / 'stage-13'
+    stage.mkdir()
+    loop.run_research_loop(run, stage, _config(), FakeLLM([]))
+    before = tree.best()
+    improved = tree.add({'main.py': 'print(2)\n'}, action='improve', parent=before['node'], stage=13)['id']
+    for gate in GATES:
+        tree.gate(improved, gate, True)
+    tree.set_metric(improved, 1.0)
+    assert tree.promote(improved)[0]
+    monkeypatch.setattr(loop.charter_mod, 'draft', lambda *a, **k: pytest.fail('do not move thresholds'))
+    loop.run_research_loop(run, stage, _config(), FakeLLM([]))
+    assert json.loads((run / 'research_loop/baseline/best.json').read_text()) == before
+    (run / 'research_brief.json').write_text('{"topic":"changed"}')
+    with pytest.raises(ValueError, match='立项依据'):
+        loop.run_research_loop(run, stage, _config(), FakeLLM([]))

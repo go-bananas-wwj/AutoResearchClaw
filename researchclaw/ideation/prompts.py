@@ -144,7 +144,7 @@ PROMPTS["read_merge"] = _READ_BASE + """整合同一篇论文的已完成分段�
 没有方法证据的局部分组允许has_methods=false；整篇的最终记录必须有来自方法正文的证据。"""
 
 OUTPUT_TOKENS = {"plan": 3072, "screen": 12288, "summarize": 12288, "neighbors": 4096, "read": 6144, "read_part": 6144, "read_merge": 8192,
-                 "synthesis": 8192, "generate": 12288, "audit": 6144}
+                 "synthesis": 16384, "generate": 12288, "audit": 6144}
 
 PROMPTS['spark_card'] = COMMON + r'''你负责把当前一个官方IdeaSpark候选忠实整理成两层中文卡片：普通读者先看白话讲解，研究者再展开技术原文。
 不是再次构思，不添加机制、保证、数据来源或实验结果。它仍是研究提案，不是已证明的结论。
@@ -166,3 +166,14 @@ method、scientific_question、falsification、novelty保留原候选的技术�
 只整理当前一个候选。必须区分原文事实、待验证假设和资料缺失；不能用常识补齐未知事实。
 '''
 OUTPUT_TOKENS['spark_card'] = 12288
+
+PROMPTS["paper_choice"] = COMMON + """
+你是独立研究设计评审。仅根据本轮证据和委托意见，从给定候选中选择一个适合独立投稿的小问题。
+逐个比较最近邻重合、能否取得真实数据与独立真值、强基线、公平划分、防泄漏、统计功效、算力及证伪条件。
+优先选择能由已读全文支撑、现有工具可落实、无需推测网址或索取私人数据的方案。
+不以复杂度取胜。不把数据可得性、创新性、效果或期刊分区当成已验证事实。证据均不足时返回空 card_id 并解释。
+给出可直接计算的唯一主指标及方向，若已有明确主指标则保留。只返回 JSON：
+{"card_id":"候选原编号","comparison":"逐项比较与取舍","metric_key":"简短稳定的键","direction":"minimize 或 maximize",
+"validation":"具体独立验证、基线、消融、统计检验与可否定条件","risks":"待验证事项"}。
+"""
+OUTPUT_TOKENS["paper_choice"] = 8192

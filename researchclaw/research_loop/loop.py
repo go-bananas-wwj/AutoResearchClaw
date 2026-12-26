@@ -108,8 +108,23 @@ def run_research_loop(run_dir: Path, stage_dir: Path, config: Any, llm: Any, *, 
     rejected = round_dir(run_dir, 1) / "advisor_note_charter.md"
     if rejected.is_file():  # 用户未批准上一版立项书：意见进入重写（上下文变化即重新起草）
         context["user_feedback_on_previous_charter"] = rejected.read_text(encoding="utf-8")
-    _snapshot_baseline(run_dir, tree, context)
-    charter = charter_mod.draft(run_dir, config, llm, context=context)
+    # An improved node is an outcome, never a new baseline or a reason to move
+    # the goalposts when a reviewer sends the manuscript back for experiments.
+    binding = charter_mod._digest([
+        read_json(run_dir / "research_brief.json", {}), spec, plan_text,
+        read_json(run_dir / "stage-12" / "runs" / "run-1.json", {}),
+        config.experiment.research_loop.venue, config.experiment.research_loop.max_rounds,
+        context.get("user_feedback_on_previous_charter"),
+    ])
+    saved = read_json(charter_mod.charter_path(run_dir), {}) or {}
+    if saved.get("confirmed") and saved.get("design_hash"):
+        if saved["design_hash"] != binding:
+            raise ValueError("立项依据已变化，不能复用旧轮次或改写已确认的成功条件")
+        charter = saved
+    else:
+        _snapshot_baseline(run_dir, tree, context)
+        charter = charter_mod.draft(run_dir, config, llm, context=context)
+        charter["design_hash"] = binding
     (loop_dir(run_dir) / "charter.md").write_text(charter_mod.render(charter), encoding="utf-8")
     if not charter.get("confirmed"):
         ok, note = _gate(hitl, run_dir, stage=13, name="确认立项书", summary=charter_mod.render(charter),

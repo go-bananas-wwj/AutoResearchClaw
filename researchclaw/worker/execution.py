@@ -40,7 +40,11 @@ def apply_overrides(config: Any, overrides: dict[str, Any]) -> Any:
 def load_job_config(job: dict[str, Any]) -> Any:
     from researchclaw.config import RCConfig
 
-    return apply_overrides(RCConfig.load(job["config_path"], check_paths=False), job.get("overrides") or {})
+    config = apply_overrides(RCConfig.load(job["config_path"], check_paths=False), job.get("overrides") or {})
+    if job.get("paper_campaign"):
+        loop = dataclasses.replace(config.experiment.research_loop, enabled=True)
+        config = dataclasses.replace(config, experiment=dataclasses.replace(config.experiment, research_loop=loop))
+    return config
 
 
 def _materialize_brief(run_dir: Path, job: dict[str, Any], config: Any) -> Any:

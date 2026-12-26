@@ -53,6 +53,10 @@ _DEFAULT_USER_AGENT = (
 _MAX_BACKOFF_SEC = 300  # 5-minute ceiling for retry delays
 
 
+class IncompleteCompletion(ValueError):
+    """Reasoning consumed the output budget or the response was truncated."""
+
+
 class LLMStreamAborted(Exception):
     """Caller cancellation must not trigger another provider/model call."""
 
@@ -309,7 +313,7 @@ class LLMClient:
                 get_global_tracker().record(resp, messages)
                 emit("model", "模型响应已返回", status="completed", model=resp.model, phase="model")
                 if self.config.thinking == "enabled" and (resp.truncated or not resp.content.strip()):
-                    raise ValueError("推理模型返回截断或空正文；未接受不完整产物，请检查该阶段的输出上限")
+                    raise IncompleteCompletion("推理模型返回截断或空正文；未接受不完整产物，请检查该阶段的输出上限")
                 if strip_thinking:
                     from researchclaw.utils.thinking_tags import strip_thinking_tags
 

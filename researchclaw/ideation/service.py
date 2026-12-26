@@ -128,13 +128,14 @@ def passages(paper_id: str, document: dict[str, Any]) -> list[dict[str, str]]:
 
 
 class IdeationService:
-    def __init__(self, root: Path, config: Any, llm: Any = None, sources: Any = None):
+    def __init__(self, root: Path, config: Any, llm: Any = None, sources: Any = None, *, recover: bool = True):
         self.store = SessionStore(root)
         self.config = config
         self.llm = llm
         self.sources = sources or Sources(config)
         self.jobs: dict[str, tuple[threading.Thread, threading.Event]] = {}
-        self.store.recover()
+        if recover:
+            self.store.recover()
 
     def _client(self):
         if self.llm is None:
@@ -269,7 +270,7 @@ class IdeationService:
         self.store.save(data)
         response = None
         from .streams import CallStream
-        from researchclaw.llm.client import LLMStreamAborted
+        from researchclaw.llm.client import IncompleteCompletion, LLMStreamAborted
         stream=CallStream(self.store.directory(data['session_id']),entry['call_id'],stage,event)
         try:
             client=self._client()
@@ -278,6 +279,12 @@ class IdeationService:
                     system=PROMPTS[stage], max_tokens=output_budget, temperature=0.3, json_mode=True,**stream.options(client))
             except LLMStreamAborted:
                 self._check(data,event);raise
+            except RuntimeError as exc:
+                # The client rejects incomplete reasoning output before returning a
+                # response. Preserve the failed reservation, then retry below.
+                if not isinstance(exc.__cause__, IncompleteCompletion):
+                    raise
+                entry["failure"] = "incomplete_completion"
         finally:
             stream.finish(response)
             # Failed/cancelled/truncated calls also retain their reservation and usage.
@@ -289,7 +296,7 @@ class IdeationService:
                 data["status"] = "stopping"
             self.store.save(data)
         self._check(data, event)
-        if getattr(response, "truncated", False) or getattr(response, "finish_reason", "") == "length":
+        if response is None or getattr(response, "truncated", False) or getattr(response, "finish_reason", "") == "length":
             if not _format_attempt:
                 return self._json(data, event, stage, {**original_payload,
                     "output_feedback": "上次输出被截断，本次输出上限已扩大；请按结构完整且简洁地返回。"},

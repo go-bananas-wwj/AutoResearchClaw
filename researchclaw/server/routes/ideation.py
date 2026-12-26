@@ -302,6 +302,11 @@ async def confirm_session(sid: str, req: ConfirmRequest):
         data, card = invoke(service.confirmation, sid, req.revision, req.card_id)
         if data.get("run_id"):
             return {"run_id": data["run_id"], "started": True, "from_stage": "EXPERIMENT_DESIGN"}
+        from researchclaw.server.app import _app_state
+        delegated = _app_state.get("delegated_choice")
+        if delegated and (delegated not in data["reviews"] or delegated["revision"] != req.revision
+                          or delegated["result"]["card_id"] != req.card_id):
+            raise HTTPException(409, "委托记录与候选不一致")
         data["status"] = "handoff"
         if not any(r.get("type") == "idea" and r.get("revision") == req.revision and r.get("card_id") == req.card_id for r in data["reviews"]):
             data["reviews"].append({"type": "idea", "revision": req.revision, "card_id": req.card_id, "at": now()})
@@ -312,6 +317,13 @@ async def confirm_session(sid: str, req: ConfirmRequest):
             if not card.get('selection_ready'):
                 await asyncio.to_thread(_check_data_access, card)
             brief, snapshot = await asyncio.to_thread(service.export, data, card)
+            if delegated:
+                choice = delegated["result"]
+                primary = (brief.get("metrics") or [{}])[0]
+                if not primary.get("metric_key") or primary.get("direction") not in ("minimize", "maximize"):
+                    brief["metrics"] = [{"metric_key": choice["metric_key"], "direction": choice["direction"]}]
+                brief["experiment_scope"] += "\n委托选题评审意见（待实测，不是结果）：\n" + json.dumps(
+                    {k: choice[k] for k in ("comparison", "validation", "risks")}, ensure_ascii=False)
             key = f"{sid}:{req.revision}:{req.card_id}"
             response = await start_pipeline(PipelineStartRequest(topic=card["title"], brief=brief,
                 from_stage="EXPERIMENT_DESIGN", auto_approve=True, idempotency_key=key))

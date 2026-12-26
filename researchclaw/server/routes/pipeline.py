@@ -260,7 +260,9 @@ async def start_pipeline(req: PipelineStartRequest) -> PipelineStartResponse:
                 raise HTTPException(500, detail="worker 模式需要服务以 --config 启动")
             from researchclaw.worker import jobs as _jobs
             # 新调研项目先交付实验结果。重试仍遵守原任务的终点。
-            if (req.idempotency_key and config.server.results_first) or (
+            if state.get("delegated_choice") and req.idempotency_key and req.auto_approve:
+                job["paper_campaign"] = True
+            elif (req.idempotency_key and config.server.results_first) or (
                 previous_job.get("to_stage") and forced_from_stage <= previous_job["to_stage"]
             ):
                 job["to_stage"] = int(Stage.RESULT_ANALYSIS)
