@@ -37,8 +37,10 @@ def choose(service, data):
     cards = [c for c in data["cards"] if c.get("selection_ready")]
     if not cards:
         raise SessionError("没有完成近邻比较的可选方案")
+    from researchclaw.data_acquisition.sources import REGISTRY
     payload = {"direction": data["direction"], "feedback": data["feedback"],
-               "cards": cards, "synthesis": data["synthesis"]}
+               "cards": cards, "synthesis": data["synthesis"],
+               "available_data_tools": {name: tool.describe for name, tool in REGISTRY.items()}}
     digest = fingerprint(payload)
     for _ in range(3):
         result = service._json(data, threading.Event(), "paper_choice", payload)

@@ -233,12 +233,15 @@ def _execute_experiment_design(
             per_condition_budget_sec=_per_condition_sec,
             available_tier1_datasets=_tier1,
         )
+        from researchclaw.worker.jobs import read_job, repair_advice
+        delegated = (read_job(run_dir) or {}).get("paper_campaign")
+        advice = repair_advice(run_dir, 9) if delegated else ""
         resp = _chat_with_prompt(
             llm,
             sp.system,
-            sp.user,
+            sp.user + ("\n" + advice if advice else ""),
             json_mode=sp.json_mode,
-            max_tokens=sp.max_tokens,
+            max_tokens=32768 if delegated else sp.max_tokens,
         )
         (stage_dir / "design_response.txt").write_text(resp.content or "", encoding="utf-8")
         raw_yaml = _extract_yaml_block(resp.content)
