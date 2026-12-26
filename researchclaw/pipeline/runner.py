@@ -46,18 +46,20 @@ def _build_pipeline_summary(
     from_stage: Stage,
     run_dir: Path | None = None,
 ) -> dict[str, object]:
+    effective = {item.stage: item for item in results}.values()
     summary: dict[str, object] = {
         "run_id": run_id,
         "stages_executed": len(results),
-        "stages_done": sum(1 for item in results if item.status == StageStatus.DONE),
+        "failed_attempts": [int(item.stage) for item in results if item.status == StageStatus.FAILED],
+        "stages_done": sum(1 for item in effective if item.status == StageStatus.DONE),
         "stages_paused": sum(
-            1 for item in results if item.status == StageStatus.PAUSED
+            1 for item in effective if item.status == StageStatus.PAUSED
         ),
         "stages_blocked": sum(
-            1 for item in results if item.status == StageStatus.BLOCKED_APPROVAL
+            1 for item in effective if item.status == StageStatus.BLOCKED_APPROVAL
         ),
         "stages_failed": sum(
-            1 for item in results if item.status == StageStatus.FAILED
+            1 for item in effective if item.status == StageStatus.FAILED
         ),
         "degraded": any(r.decision == "degraded" for r in results),
         "from_stage": int(from_stage),
@@ -1009,8 +1011,8 @@ def execute_pipeline(
     # ── Event log: pipeline end ──
     if event_log:
         try:
-            done_count = sum(1 for r in results if r.status == StageStatus.DONE)
-            failed_count = sum(1 for r in results if r.status == StageStatus.FAILED)
+            done_count = summary["stages_done"]
+            failed_count = summary["stages_failed"]
             event_log.append(create_event(
                 EventType.PIPELINE_END, run_id=run_id,
                 stages_done=done_count, stages_failed=failed_count,

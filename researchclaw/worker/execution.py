@@ -117,8 +117,9 @@ def execute_job(run_dir: Path, job: dict[str, Any], config: Any, cancel_event: t
         stop_on_gate=bool(end or job.get("write_from_results")),
         skip_noncritical=True, kb_root=kb_root, cancel_event=cancel_event,
     )
-    done = sum(1 for r in results if r.status.value == "done")
-    failed = sum(1 for r in results if r.status.value == "failed")
+    effective = {item.stage: item for item in results}.values()
+    done = sum(1 for r in effective if r.status.value == "done")
+    failed = sum(1 for r in effective if r.status.value == "failed")
     # A paused quality/data gate or a partial run is never a completed paper.
     complete = bool(results and results[-1].stage == endpoint and results[-1].status.value == "done"
                     and results[-1].decision != "abort")

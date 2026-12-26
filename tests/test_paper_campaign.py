@@ -132,3 +132,41 @@ def test_repair_refuses_unapproved_transition(tmp_path, case):
         decision["action"] = "redesign"
     assert not campaign.recover(tmp_path, job, decision)
     assert (tmp_path / "stage-10/decision.json").exists()
+
+
+def test_entry_requires_explicit_delegation():
+    from researchclaw.autopaper import main
+    with pytest.raises(SystemExit) as error:
+        main(["--config", "unused.yaml", "direction"])
+    assert error.value.code == 2
+
+
+def test_changed_direction_invalidates_delegation():
+    from researchclaw.autopaper import survey
+    service = SimpleNamespace(
+        create=lambda *a: {"session_id": "sid", "revision": 1},
+        jobs={"sid": (SimpleNamespace(join=lambda: None),)},
+        snapshot=lambda sid: {"phase": "literature_review", "status": "waiting",
+                              "revision": 2, "direction": "different direction"})
+    with pytest.raises(SessionError, match="旧委托失效"):
+        survey(service, "test", "", 10)
+
+
+@pytest.mark.parametrize("repaired", [True, False])
+def test_worker_and_summary_agree_on_repair(tmp_path, monkeypatch, repaired):
+    from researchclaw.pipeline import runner
+    from researchclaw.pipeline.executor import StageResult
+    from researchclaw.pipeline.stages import Stage, StageStatus
+    from researchclaw.worker.execution import execute_job
+
+    results = [StageResult(stage=Stage.EXPERIMENT_RUN, status=StageStatus.FAILED, artifacts=())]
+    if repaired:
+        results.append(StageResult(stage=Stage.EXPERIMENT_RUN, status=StageStatus.DONE, artifacts=()))
+    results.append(StageResult(stage=Stage.CITATION_VERIFY, status=StageStatus.DONE, artifacts=()))
+    monkeypatch.setattr(runner, "execute_pipeline", lambda **kw: results)
+    config = SimpleNamespace(knowledge_base=SimpleNamespace(root=""))
+    outcome = execute_job(tmp_path, {"auto_approve": True}, config, threading.Event())
+    summary = runner._build_pipeline_summary(run_id="test", results=results, from_stage=Stage.EXPERIMENT_RUN)
+    assert summary["failed_attempts"] == [12]
+    assert summary["stages_failed"] == outcome["stages_failed"] == int(not repaired)
+    assert outcome["status"] == ("completed" if repaired else "failed")
