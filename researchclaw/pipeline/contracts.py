@@ -10,7 +10,7 @@ Each StageContract declares:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from researchclaw.pipeline.stages import Stage
 
@@ -204,5 +204,31 @@ CONTRACTS: dict[Stage, StageContract] = {
         output_files=("verification_report.json", "references_verified.bib"),
         dod="All citations verified against real APIs; hallucinated refs flagged",
         error_code="E23_VERIFY_FAIL",
+    ),
+}
+
+
+# The loop writer produces both manuscripts in stage 16.  Its input paths
+# are relative to the current run, never resolved against archived stages.
+LOOP_WRITER_CONTRACTS = {
+    Stage.PAPER_OUTLINE: replace(
+        CONTRACTS[Stage.PAPER_OUTLINE],
+        input_files=("stage-14/analysis.md", "stage-15/decision.md"),
+        output_files=("paper_status.json",),
+        dod="Bilingual manuscripts compiled and independently reviewed",
+    ),
+    Stage.EXPORT_PUBLISH: replace(
+        CONTRACTS[Stage.EXPORT_PUBLISH],
+        input_files=("stage-16/paper_status.json",),
+        output_files=("paper.tex", "paper_zh.tex", "paper.pdf", "paper_zh.pdf",
+                      "references.bib", "figures/", "paper_manifest.json"),
+        dod="Reviewed TeX, PDFs and figures staged for verification",
+    ),
+    Stage.CITATION_VERIFY: replace(
+        CONTRACTS[Stage.CITATION_VERIFY],
+        input_files=("stage-22/paper_manifest.json", "stage-22/paper.tex",
+                     "stage-22/paper_zh.tex", "stage-22/references.bib"),
+        output_files=("verification_report.json", "references_verified.bib", "claim_check.json"),
+        dod="Published claims and citations verified against current evidence",
     ),
 }

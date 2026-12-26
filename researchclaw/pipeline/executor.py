@@ -27,7 +27,7 @@ from researchclaw.pipeline.stages import (
     advance,
     gate_required,
 )
-from researchclaw.pipeline.contracts import CONTRACTS, StageContract
+from researchclaw.pipeline.contracts import CONTRACTS, LOOP_WRITER_CONTRACTS, StageContract
 from researchclaw.experiment.validator import (
     CodeValidation,
     format_issues_for_llm,
@@ -35,6 +35,13 @@ from researchclaw.experiment.validator import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _stage_contract(stage: Stage, config: RCConfig | None) -> StageContract:
+    loop = getattr(getattr(config, "experiment", None), "research_loop", None)
+    if getattr(loop, "enabled", False) and stage in LOOP_WRITER_CONTRACTS:
+        return LOOP_WRITER_CONTRACTS[stage]
+    return CONTRACTS[stage]
 
 
 def _select_output_files(contract, config) -> tuple[str, ...]:
@@ -216,7 +223,7 @@ def _run_hitl_pre_stage(
     from researchclaw.hitl.intervention import HumanAction, PauseReason
 
     # Collect output file names from contract (mode-aware: collider_agent → collider_plan.md)
-    contract = CONTRACTS.get(stage)
+    contract = _stage_contract(stage, config)
     output_files = _select_output_files(contract, config)
 
     session.pause(
@@ -354,7 +361,7 @@ def _run_hitl_post_stage(
             pass
 
     # Build context summary from stage artifacts
-    contract = CONTRACTS.get(stage)
+    contract = _stage_contract(stage, config)
     output_files = _select_output_files(contract, config)
     context_lines = [
         f"Stage {stage_num} ({stage.name}) completed: {result.status.value}",
@@ -459,7 +466,7 @@ def _run_collaboration_loop(
     from researchclaw.hitl.intervention import HumanAction, PauseReason
 
     stage_num = int(stage)
-    contract = CONTRACTS.get(stage)
+    contract = _stage_contract(stage, config)
     output_files = _select_output_files(contract, config)
 
     collab = CollaborationSession(run_dir=run_dir)
@@ -614,26 +621,40 @@ def execute_stage(
         # v2：初稿、模拟评审、修订、质量门由阶段 16 的写作器完成（含独立审稿与主张校验），不再重复，也不在这些阶段暂停
         _dir = run_dir / f"stage-{int(stage):02d}"
         _dir.mkdir(parents=True, exist_ok=True)
+        from researchclaw.pipeline.stage_impls._loop_publication import reviewed_status
+        try:
+            reviewed_status(run_dir)
+        except (ValueError, OSError) as exc:
+            result = StageResult(stage=stage, status=StageStatus.FAILED, artifacts=(), error=str(exc))
+            _write_stage_meta(_dir, stage, run_id, result)
+            return result
         (_dir / "skipped.md").write_text("由 v2 写作器（research_loop/paper）在阶段 16 完成。\n", encoding="utf-8")
         result = StageResult(stage=stage, status=StageStatus.DONE, artifacts=("skipped.md",),
                              evidence_refs=(f"stage-{int(stage):02d}/skipped.md",))
         _write_stage_meta(_dir, stage, run_id, result)
         return result
 
+    contract = _stage_contract(stage, config)
+    loop_writer = config.experiment.research_loop.enabled and stage in LOOP_WRITER_CONTRACTS
     # --- HITL pre-stage hook ---
     hitl_result = _run_hitl_pre_stage(stage, run_dir, adapters, config=config)
     if hitl_result is not None:
+        if loop_writer and hitl_result.status == StageStatus.DONE:
+            return StageResult(stage=stage, status=StageStatus.REJECTED, artifacts=(),
+                               error="当前写作阶段已跳过，不能作为核验通过的论文交付")
         return hitl_result
 
     stage_dir = run_dir / f"stage-{int(stage):02d}"
     stage_dir.mkdir(parents=True, exist_ok=True)
     _t_health_start = _time.monotonic()
-    contract: StageContract = CONTRACTS[stage]
-
     if contract.input_files:
         for input_file in contract.input_files:
-            found = _read_prior_artifact(run_dir, input_file)
-            if found is None:
+            if loop_writer:
+                path = run_dir / input_file
+                missing = not path.is_file() or not path.stat().st_size
+            else:
+                missing = _read_prior_artifact(run_dir, input_file) is None
+            if missing:
                 result = StageResult(
                     stage=stage,
                     status=StageStatus.FAILED,
@@ -835,5 +856,24 @@ def execute_stage(
 
     # --- HITL post-stage hook ---
     result = _run_hitl_post_stage(stage, result, run_dir, adapters, config=config)
+
+    # Publish only after the stage contract, automated checks and any human
+    # review have all succeeded, before a successful checkpoint can be saved.
+    if (loop_writer and stage == Stage.CITATION_VERIFY and result.status == StageStatus.DONE
+            and result.decision != "abort"):
+        from researchclaw.pipeline.stage_impls._loop_publication import publish_verified
+
+        try:
+            publish_verified(run_dir)
+        except (OSError, ValueError) as exc:
+            result = StageResult(stage=stage, status=StageStatus.FAILED, artifacts=result.artifacts,
+                                 evidence_refs=result.evidence_refs, error=f"论文未能交付：{exc}")
+    if loop_writer and result.status.value != stage_health["status"]:
+        _write_stage_meta(stage_dir, stage, run_id, result)
+        stage_health.update(status=result.status.value, error=result.error)
+        try:
+            (stage_dir / "stage_health.json").write_text(json.dumps(stage_health, indent=2), encoding="utf-8")
+        except OSError:
+            pass
 
     return result

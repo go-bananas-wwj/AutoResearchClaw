@@ -655,7 +655,7 @@ def execute_pipeline(
         # iteration's data, because the post-recursion promotion at line
         # ~547 runs only after the recursive call—i.e. after the paper
         # has already been written.
-        if stage == Stage.PAPER_OUTLINE:
+        if stage == Stage.PAPER_OUTLINE and not config.experiment.research_loop.enabled:
             _promote_best_stage14(run_dir, config)
 
         t0 = _time.monotonic()
@@ -1035,21 +1035,21 @@ def execute_pipeline(
     except Exception:  # noqa: BLE001
         logger.warning("MetaClaw post-pipeline hook failed (non-blocking)")
 
-    # --- Package deliverables into a single folder ---
-    try:
-        deliverables_dir = _package_deliverables(run_dir, run_id, config)
-        if deliverables_dir is not None:
-            print(f"[{run_id}] Deliverables packaged → {deliverables_dir}")
-    except Exception:  # noqa: BLE001
-        logger.warning("Deliverables packaging failed (non-blocking)")
+    # An interrupted or rejected loop run can still have an older paper on
+    # disk. Only this invocation's completed verification can authorize sync.
+    verified = (results and results[-1].stage == Stage.CITATION_VERIFY
+                and results[-1].status == StageStatus.DONE and results[-1].decision != "abort"
+                and not (cancel_event and cancel_event.is_set()))
+    if not config.experiment.research_loop.enabled or verified:
+        try:
+            deliverables_dir = _package_deliverables(run_dir, run_id, config)
+            if deliverables_dir is not None:
+                print(f"[{run_id}] Deliverables packaged → {deliverables_dir}")
+                from researchclaw.overleaf.run_sync import maybe_sync_run
 
-    # --- Overleaf per-run sync（overleaf.enabled 时生效；失败不阻断）---
-    try:
-        from researchclaw.overleaf.run_sync import maybe_sync_run
-
-        maybe_sync_run(run_dir, run_id, config)
-    except Exception:  # noqa: BLE001
-        logger.debug("Overleaf sync skipped", exc_info=True)
+                maybe_sync_run(run_dir, run_id, config)
+        except Exception:  # noqa: BLE001
+            logger.warning("Deliverables packaging or sync failed (non-blocking)", exc_info=True)
 
     # --- HITL: Finalize session state ---
     try:
@@ -1090,15 +1090,12 @@ def _package_deliverables(
     - verification_report.json — Citation verification report (if available)
     """
     dest = run_dir / "deliverables"
-    dest.mkdir(parents=True, exist_ok=True)
-
     if config.experiment.research_loop.enabled:
-        # v2：论文由研究循环的写作器产出，阶段 22 已放入 deliverables；不再从旧 Markdown 重新生成 paper.tex
-        from researchclaw.research_loop.paper import export_paper, paper_dir
-        if (paper_dir(run_dir) / "paper.tex").is_file():
-            export_paper(run_dir, run_dir / "stage-22")
-        return dest
+        # Stage 23 already published the checked snapshot. Never re-export
+        # the writer's working directory here, even if it contains paper.tex.
+        return dest if (dest / "paper_manifest.json").is_file() else None
 
+    dest.mkdir(parents=True, exist_ok=True)
     packaged: list[str] = []
 
     # --- 0. Resolve effective conference template ---
@@ -1837,6 +1834,9 @@ def execute_iterative_pipeline(
 
     # --- Iterative improvement ---
     for iteration in range(2, max_iterations + 1):
+        if config.experiment.research_loop.enabled:
+            # Its reviewer and bounded revision loop run inside stage 16.
+            break
         # Check if we've met quality threshold
         if score is not None and score >= quality_threshold:
             logger.info(
@@ -1908,6 +1908,9 @@ def execute_iterative_pipeline(
     (run_dir / "iteration_summary.json").write_text(
         json.dumps(summary, indent=2, default=str), encoding="utf-8"
     )
+
+    if config.experiment.research_loop.enabled:
+        return summary  # execute_pipeline already handles verified publication
 
     # --- Package deliverables into a single folder ---
     try:

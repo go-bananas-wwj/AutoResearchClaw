@@ -1625,14 +1625,9 @@ def _execute_export_publish(
     prompts: PromptManager | None = None,
 ) -> StageResult:
     if config.experiment.research_loop.enabled:
-        # v2：导出研究循环写作器的稿件（英文定稿 + 中文对照稿 + 图 + 文献），阶段 23 在此基础上做主张与引用校验
-        from researchclaw.research_loop.paper import export_paper
-        files = export_paper(run_dir, stage_dir)
-        if "paper.tex" not in files:
-            return StageResult(stage=Stage.EXPORT_PUBLISH, status=StageStatus.FAILED, artifacts=(),
-                               evidence_refs=(), error="研究循环写作器没有产出 paper.tex")
-        return StageResult(stage=Stage.EXPORT_PUBLISH, status=StageStatus.DONE, artifacts=tuple(files),
-                           evidence_refs=tuple(f"stage-22/{f}" for f in files))
+        from researchclaw.pipeline.stage_impls._loop_publication import stage_reviewed
+
+        return stage_reviewed(run_dir, stage_dir)
     revised = _read_prior_artifact(run_dir, "paper_revised.md") or ""
 
     # --- Detect domain once for export-stage formatting decisions ---
@@ -2907,10 +2902,18 @@ def _execute_citation_verify(
         verify_citations,
     )
 
-    bib_text = _read_prior_artifact(run_dir, "references.bib") or ""
-    paper_text = _read_prior_artifact(run_dir, "paper_final.md") or ""
+    manifest = None
+    if config.experiment.research_loop.enabled:
+        from researchclaw.pipeline.stage_impls._loop_publication import validate_export
 
-    if not bib_text.strip():
+        manifest = validate_export(run_dir)
+        bib_text = (run_dir / "stage-22" / "references.bib").read_text(encoding="utf-8")
+        paper_text = (run_dir / "stage-22" / "paper.tex").read_text(encoding="utf-8")
+    else:
+        bib_text = _read_prior_artifact(run_dir, "references.bib") or ""
+        paper_text = _read_prior_artifact(run_dir, "paper_final.md") or ""
+
+    if manifest is None and not bib_text.strip():
         report_data = {
             "summary": {
                 "total": 0,
@@ -2955,6 +2958,10 @@ def _execute_citation_verify(
         _n_entries,
     )
     report = verify_citations(bib_text, s2_api_key=s2_api_key)
+    if manifest is not None and any(r.status == VerifyStatus.SKIPPED and r.title for r in report.results):
+        # Transient lookup failures are not cached. Retry once using the
+        # verifier's cache for the entries already resolved.
+        report = verify_citations(bib_text, s2_api_key=s2_api_key)
     logger.info(
         "[citation-verify] Done: %d verified, %d suspicious, "
         "%d hallucinated, %d skipped (integrity: %.0f%%)",
@@ -3013,6 +3020,11 @@ def _execute_citation_verify(
             MAX_CITATIONS,
             ", ".join(sorted(list(low_relevance_keys)[:20])),
         )
+
+    if manifest is not None:
+        from researchclaw.pipeline.stage_impls._loop_publication import verify_export
+
+        return verify_export(run_dir, config, report, low_relevance_keys, manifest)
 
     (stage_dir / "verification_report.json").write_text(
         json.dumps(report.to_dict(), indent=2), encoding="utf-8"
