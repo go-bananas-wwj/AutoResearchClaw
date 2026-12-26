@@ -143,9 +143,10 @@ def run_research_loop(run_dir: Path, stage_dir: Path, config: Any, llm: Any, *, 
     max_rounds = int(charter.get("max_rounds") or config.experiment.research_loop.max_rounds)
     from researchclaw.worker.jobs import read_job
     job = read_job(run_dir) or {}
-    if job.get("paper_campaign") and job.get("auto_approve") and job.get("response_review"):
-        from researchclaw.research_loop.response import respond
-        outcome = LoopOutcome(respond(run_dir, config, llm, job["response_review"], tree))
+    from researchclaw.research_loop.response import assess_technical_retry, respond
+    decision = job.get("response_review") or assess_technical_retry(run_dir, config, job, tree)
+    if job.get("paper_campaign") and job.get("auto_approve") and decision:
+        outcome = LoopOutcome(respond(run_dir, config, llm, decision, tree))
         _finalize(run_dir, stage_dir, tree, outcome)
         return outcome
     from researchclaw.research_loop.technical_retry import resume_failed_round

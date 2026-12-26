@@ -94,3 +94,20 @@ def test_preparation_evidence_uses_registration_digest(tmp_path):
     assert "producer" in observed_interfaces(tmp_path, tmp_path)
     path.write_text("print(43)\n")
     assert "producer" not in observed_interfaces(tmp_path, tmp_path)
+
+
+def test_technical_repair_routes_only_when_auditor_authorizes(tmp_path, monkeypatch):
+    save_state(tmp_path, status="stop", round=6)
+    history = [{"stage": 13, "action": "repair"}]
+    job = jobs.write_job(tmp_path, {"state": "running", "paper_campaign": True, "auto_approve": True,
+                                    "campaign_repairs": history})
+    tree = SimpleNamespace(best=lambda: {"node": "winner"})
+    path = tmp_path / "research_loop/rounds/round-06/round.json"
+    write_json(path, {"done": True, "outcome": {"metrics": {"value": 0}, "failure": "bad"}})
+    assert response.assess_technical_retry(tmp_path, None, job, tree) is None
+    write_json(path, {"done": True, "outcome": {"metrics": {}, "failure": "gate"}})
+    decision = {"decision": "supplement", "review_hash": "review"}
+    monkeypatch.setattr(response, "assess", lambda **kw: decision)
+    assert response.assess_technical_retry(tmp_path, None, job, tree) == decision
+    assert jobs.read_job(tmp_path)["response_review"] == decision
+    assert read_json(path)["done"] is True

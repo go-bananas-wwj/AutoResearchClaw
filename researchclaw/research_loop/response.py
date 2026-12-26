@@ -105,6 +105,40 @@ def assess(*, run_dir, config, client_factory):
     raise ValueError("补证判断无法核实原文依据")
 
 
+def assess_technical_retry(root, config, job, tree):
+    """Also handle a repair queued by a supervisor from before the review channel existed."""
+    repairs = job.get("campaign_repairs") or []
+    if (not job.get("paper_campaign") or not job.get("auto_approve") or job.get("response_review")
+            or job.get("state") != "running" or not repairs or repairs[-1].get("stage") != 13
+            or repairs[-1].get("action") != "repair" or jobs.cancel_requested(root)):
+        return None
+    current = state(root)
+    if current.get("status") not in ("stop", "exhausted") or not tree.best():
+        return None
+    n = current.get("round")
+    if type(n) is not int or n < 1:
+        return None
+    folder = loop_dir(root) / "rounds" / f"round-{n:02d}"
+    meta = read_json(folder / "round.json", {})
+    outcome = meta.get("outcome") or {}
+    if not meta.get("done") or not outcome.get("failure") or outcome.get("metrics"):
+        return None
+    from researchclaw.llm.client import LLMClient
+    decision = assess(run_dir=root, config=config, client_factory=lambda: LLMClient.from_rc_config(config))
+    if not decision:
+        return None
+    if decision["decision"] != "supplement":
+        raise ValueError("独立方法评审要求停止：" + decision["reason"])
+    with jobs._locked(root):
+        latest = jobs.read_job(root)
+        if (not latest or latest.get("state") != "running" or jobs.cancel_requested(root)
+                or latest.get("campaign_repairs") != repairs or latest.get("response_review")):
+            raise InterruptedError("补证前任务状态变化")
+        jobs._write(root, {**latest, "response_review": decision, "updated_at": jobs.now()})
+    jobs.append_event(root, "independent_response", evidence=decision["review_hash"])
+    return decision
+
+
 def queue_response(root, job, decision):
     """Persist the reviewer-authorized follow-up once, after the worker has exited."""
     if not decision or decision.get("decision") != "supplement":
