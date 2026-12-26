@@ -217,9 +217,11 @@ class Round:
 
     def _validation_feedback(self, exp_dir: Path) -> str:
         parts = []
-        for name in ("method_tests.json", "execution.json"):
+        for name in ("method_tests.json", "execution.json", "data_receipts.json"):
             data = read_json(exp_dir / ".rc-validation" / name, {}) or {}
-            for key in ("failure", "stderr", "stdout"):
+            if not isinstance(data, dict):
+                continue
+            for key in ("failure", "error", "stderr", "stdout"):
                 if data.get(key):
                     parts.append(f"[{name}:{key}] {str(data[key])[-2500:]}")
         return "\n".join(parts)
@@ -242,7 +244,7 @@ class Round:
     def _formal(self, node: str) -> tuple[dict[str, Any], str, Path, Any]:
         """正式运行（detached；进程中断后恢复按节点名重新接上）。返回 (metrics, failure, 运行目录, result)。"""
         from researchclaw.experiment.factory import create_sandbox
-        from researchclaw.pipeline.execution_contract import execution_failure, read_sandbox_metrics
+        from researchclaw.pipeline.execution_contract import execution_failure, formal_data_failure, read_sandbox_metrics
         from researchclaw.pipeline.experiment_tree import primary_value
         key = f"{self.run_dir.name[-6:]}-{node}"
         state_root = self.run_dir / ".formal_runs"
@@ -253,10 +255,11 @@ class Round:
         project = state_root / key
         result = read_sandbox_metrics(sandbox, result, self.config.experiment.mode, project=project)
         metric_key = self.charter["primary_metric"]["key"]
-        failure = execution_failure(result, metric_key)
+        failure = execution_failure(result, metric_key, plan=self.exec_plan) or formal_data_failure(
+            project, self.exec_plan, self.config, self.run_dir, self.dir, self.dir, node)
         self.tree.gate(node, "formal", not failure, failure or "")
         if not failure:
-            self.tree.set_metric(node, primary_value(result.metrics, metric_key))
+            self.tree.set_metric(node, primary_value(result.metrics, metric_key, self.exec_plan))
             self.tree.promote(node)
         (self.dir / "run_log.txt").write_text(
             f"returncode={result.returncode} timed_out={result.timed_out} elapsed_sec={result.elapsed_sec}\n"

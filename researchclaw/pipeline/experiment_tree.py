@@ -21,12 +21,46 @@ from typing import Any
 GATES = ("syntax", "method_checks", "dry_run", "formal", "review", "data_hash")
 
 
-def primary_value(metrics: dict[str, Any] | None, key: str) -> float | None:
-    """Exact primary-metric lookup (``key`` or ``<condition>/key``); no fuzzy aliasing."""
-    for name, value in (metrics or {}).items():
-        if (name == key or name.endswith("/" + key)) and isinstance(value, (int, float)) \
-                and not isinstance(value, bool) and math.isfinite(value):
+def condition_names(plan: dict | None, field: str) -> set[str]:
+    """Exact condition identifiers declared by the model, including historical plan formats."""
+    raw = (plan or {}).get(field)
+    fields = ("id", "name", "condition", "condition_id")
+    names: set[str] = set()
+    if isinstance(raw, dict) and not any(k in raw for k in fields):
+        names.update(k for k in raw if isinstance(k, str) and k)
+        raw = [v for v in raw.values() if isinstance(v, dict)]
+    for item in raw if isinstance(raw, list) else [raw]:
+        values = [item.get(k) for k in fields] if isinstance(item, dict) else [item]
+        names.update(v.strip() for v in values if isinstance(v, str) and v.strip())
+    return names
+
+
+def primary_value(metrics: dict[str, Any] | None, key: str, plan: dict | None = None) -> float | None:
+    """Prefer an explicit aggregate. Never pick a condition by dictionary order."""
+    if not key or not isinstance(metrics, dict):
+        return None
+
+    def number(value: Any) -> float | None:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             return float(value)
+        return None
+
+    for name in (key, "metrics/" + key):
+        if name in metrics:
+            return number(metrics[name])
+    candidates = {name[:-(len(key) + 1)]: value for name, value in metrics.items()
+                  if isinstance(name, str) and name.endswith("/" + key)}
+    proposed = condition_names(plan, "proposed_methods")
+    controls = condition_names(plan, "baselines") | condition_names(plan, "ablations")
+    primary_names = proposed - controls
+    matches = [value for prefix, value in candidates.items()
+               if prefix.removesuffix("/metrics").rsplit("/", 1)[-1] in primary_names]
+    if len(matches) == 1:
+        return number(matches[0])
+    if len(candidates) == 1:
+        prefix, value = next(iter(candidates.items()))
+        if not controls.intersection(prefix.split("/")):
+            return number(value)
     return None
 
 

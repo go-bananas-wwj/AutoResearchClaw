@@ -421,7 +421,7 @@ def _execute_experiment_run(
         if config.experiment.execution_check.enabled:
             from researchclaw.pipeline.execution_contract import verify_accepted_code, ExecutionContractError
             try:
-                verify_accepted_code(Path(exp_dir_path), run_dir)
+                accepted_plan = verify_accepted_code(Path(exp_dir_path), run_dir)
             except (ExecutionContractError, OSError, ValueError, TypeError) as exc:
                 return StageResult(stage=Stage.EXPERIMENT_RUN, status=StageStatus.FAILED,
                                    artifacts=(), evidence_refs=(), error=str(exc))
@@ -455,27 +455,32 @@ def _execute_experiment_run(
             result = sandbox.run_project(
                 Path(exp_dir_path), timeout_sec=config.experiment.time_budget_sec
             )
+            from researchclaw.pipeline.execution_contract import sandbox_project
+            _formal_project = sandbox_project(sandbox, mode)
         else:
             result = sandbox.run(
                 code_text, timeout_sec=config.experiment.time_budget_sec
             )
         if config.experiment.execution_check.enabled:
-            from researchclaw.pipeline.execution_contract import read_sandbox_metrics, execution_failure, _tree
+            from researchclaw.pipeline.execution_contract import (
+                read_sandbox_metrics, execution_failure, formal_data_failure, _tree,
+            )
             result = read_sandbox_metrics(sandbox, result, mode, project=_formal_project)
+            failure = execution_failure(result, config.experiment.metric_key, plan=accepted_plan) or formal_data_failure(
+                _formal_project, accepted_plan, config, run_dir, Path(exp_dir_path).parent, stage_dir, _formal_node)
             if _formal_node:
                 # 实验树：正式运行结果写入同一节点；全部关卡通过且主指标改进才成为 best
                 _t = _tree(run_dir, config)
-                _fail = execution_failure(result, config.experiment.metric_key)
-                _t.gate(_formal_node, "formal", not _fail, _fail or "")
-                if not _fail:
+                _t.gate(_formal_node, "formal", not failure, failure)
+                if not failure:
                     from researchclaw.pipeline.experiment_tree import primary_value
-                    _t.set_metric(_formal_node, primary_value(result.metrics, config.experiment.metric_key))
+                    _t.set_metric(_formal_node, primary_value(result.metrics, config.experiment.metric_key, accepted_plan))
                     _t.promote(_formal_node)
-            failure = execution_failure(result, config.experiment.metric_key)
             if failure:
                 from researchclaw.pipeline.execution_contract import record_formal_failure
                 record_formal_failure(run_dir, Path(exp_dir_path).parent if exp_dir_path else None, failure, result)
-                (runs_dir / "run-1.json").write_text(json.dumps({"status": "failed",
+                (runs_dir / "run-1.json").write_text(json.dumps({"status": "failed", "failure": failure,
+                    "node": _formal_node,
                     "metrics": result.metrics, "returncode": result.returncode,
                     "stdout": result.stdout, "stderr": result.stderr,
                     "elapsed_sec": result.elapsed_sec, "timed_out": result.timed_out}, ensure_ascii=False))
@@ -483,18 +488,12 @@ def _execute_experiment_run(
                     artifacts=("runs/",), evidence_refs=("stage-12/runs/",), error=failure)
         # Try to read structured results.json from sandbox working dir
         structured_results: dict[str, Any] | None = None
-        sandbox_project = runs_dir / "sandbox" / "_project"
-        results_json_path = sandbox_project / "results.json"
-        if results_json_path.exists():
+        results_json_path = _formal_project / "results.json" if _formal_project is not None else None
+        if results_json_path is not None and results_json_path.is_file() and not results_json_path.is_symlink():
             try:
-                structured_results = json.loads(
-                    results_json_path.read_text(encoding="utf-8")
-                )
-                # Copy results.json to runs dir for easy access
-                (runs_dir / "results.json").write_text(
-                    results_json_path.read_text(encoding="utf-8"),
-                    encoding="utf-8",
-                )
+                raw_results = results_json_path.read_bytes()
+                structured_results = json.loads(raw_results)
+                (runs_dir / "results.json").write_bytes(raw_results)
             except (json.JSONDecodeError, OSError):
                 structured_results = None
 
@@ -539,6 +538,7 @@ def _execute_experiment_run(
         run_payload: dict[str, Any] = {
             "run_id": "run-1",
             "task_id": "sandbox-main",
+            "node": _formal_node,
             "status": run_status,
             "metrics": effective_metrics,
             "elapsed_sec": result.elapsed_sec,
@@ -941,12 +941,19 @@ def _execute_iterative_refine(
             return True
         return candidate > current if maximize else candidate < current
 
+    if config.experiment.execution_check.enabled:
+        import yaml
+        from researchclaw.pipeline.experiment_tree import primary_value
+        plan = yaml.safe_load((run_dir / "stage-09/exp_plan.yaml").read_text())
+
     def _find_metric(metrics: dict[str, object], key: str) -> float | None:
         """R13-4: Find metric value with fuzzy key matching.
 
         Tries exact match first, then looks for aggregate keys that contain
         the metric name (e.g. 'primary_metric_mean' when key='primary_metric').
         """
+        if config.experiment.execution_check.enabled:
+            return primary_value(metrics, key, plan)
         # Exact match
         val = _to_float(metrics.get(key))
         if val is not None:
@@ -999,11 +1006,15 @@ def _execute_iterative_refine(
     baseline_metric: float | None = None
     if runs_dir_path is not None:
         for run_file in sorted(runs_dir_path.glob("*.json"))[:40]:
+            if config.experiment.execution_check.enabled and run_file.name == "results.json":
+                continue  # 同一份结果已经由 run-1.json 绑定到正式节点，不重复送入模型。
             payload = _safe_json_loads(run_file.read_text(encoding="utf-8"), {})
             if not isinstance(payload, dict):
                 continue
             # R5-5: Truncate stdout/stderr for context efficiency
             summary = dict(payload)
+            if config.experiment.execution_check.enabled:
+                summary.pop("structured_results", None)  # 原始大数组保留在磁盘，提示词只带扁平指标。
             if "stdout" in summary and isinstance(summary["stdout"], str):
                 lines = summary["stdout"].splitlines()
                 if len(lines) > 30:
@@ -1473,6 +1484,9 @@ def _execute_iterative_refine(
                 version_dir,
                 timeout_sec=config.experiment.time_budget_sec,
             )
+            if config.experiment.execution_check.enabled:
+                from researchclaw.pipeline.execution_contract import read_sandbox_metrics
+                rerun = read_sandbox_metrics(sandbox, rerun, config.experiment.mode)
             metric_val = _find_metric(rerun.metrics, metric_key)
             # R19-1: Store stdout (capped) so PAIRED lines survive for Stage 14
             _stdout_cap = rerun.stdout[:50000] if rerun.stdout else ""
@@ -1584,10 +1598,14 @@ def _execute_iterative_refine(
                         version_dir,
                         timeout_sec=config.experiment.time_budget_sec,
                     )
+                    if config.experiment.execution_check.enabled:
+                        rerun2 = read_sandbox_metrics(sandbox2, rerun2, config.experiment.mode)
                     metric_val = _find_metric(rerun2.metrics, metric_key)
                     iter_record["sandbox_after_fix"] = {
                         "returncode": rerun2.returncode,
                         "metrics": rerun2.metrics,
+                        "stdout": (rerun2.stdout or "")[:50000],
+                        "stderr": (rerun2.stderr or "")[:2000],
                         "elapsed_sec": rerun2.elapsed_sec,
                         "timed_out": rerun2.timed_out,
                     }
@@ -1596,14 +1614,14 @@ def _execute_iterative_refine(
 
             if config.experiment.execution_check.enabled:
                 from researchclaw.pipeline.execution_contract import accept_final_code, ExecutionContractError
-                import yaml
                 acceptance_dir = stage_dir / f"acceptance_v{iteration}"
                 acceptance_dir.mkdir(exist_ok=True)
-                plan = yaml.safe_load((run_dir / "stage-09/exp_plan.yaml").read_text())
                 try:
                     # Runtime fixes above may change the candidate again. Only accepted
                     # code can replace the best implementation or contribute metrics.
-                    from researchclaw.pipeline.execution_contract import _tree
+                    from researchclaw.pipeline.execution_contract import (
+                        _tree, execution_failure, formal_data_failure, sandbox_project,
+                    )
                     _t13 = _tree(run_dir, config)
                     _parent = (_t13.best() or {}).get("node")
                     _node = accept_final_code(candidate_files, plan, config, run_dir,
@@ -1612,7 +1630,18 @@ def _execute_iterative_refine(
                     iter_record["method_accepted"] = True
                     iter_record["node"] = _node
                     # 候选的完整运行即其 formal 关卡；能否成为 best 只由实验树棘轮决定
-                    _t13.gate(_node, "formal", metric_val is not None, "" if metric_val is not None else "候选完整运行没有主指标")
+                    actual, backend = (rerun2, sandbox2) if iter_record.get("runtime_repaired") else (rerun, sandbox)
+                    metric_val = primary_value(actual.metrics, metric_key, plan)
+                    failure = execution_failure(actual, metric_key, plan=plan) or formal_data_failure(
+                        sandbox_project(backend, config.experiment.mode), plan, config, run_dir,
+                        acceptance_dir, acceptance_dir, _node)
+                    if not failure and metric_val is None:
+                        failure = "候选完整运行没有主指标"
+                    _t13.gate(_node, "formal", not failure, failure)
+                    iter_record["formal_failure"] = failure
+                    if failure:
+                        metric_val = None
+                    iter_record["metric"] = metric_val
                     _t13.set_metric(_node, metric_val)
                     _promoted, _why = _t13.promote(_node)
                     iter_record["tree_promotion"] = _why

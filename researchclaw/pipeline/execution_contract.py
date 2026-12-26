@@ -374,7 +374,7 @@ def has_real_metric(metrics: dict, metric: str = "") -> bool:
     return visit(metrics)
 
 
-def execution_failure(result: Any, metric: str = "") -> str:
+def execution_failure(result: Any, metric: str = "", *, plan: dict | None = None) -> str:
     if result.returncode != 0 or result.timed_out:
         return f"执行失败或超时，returncode={result.returncode}"
     if re.search(r"(?im)^\s*(?:\[error\]|FAIL:|Traceback \(most recent|ERROR:.*(?:Could not|No matching))", result.stdout or ""):
@@ -387,6 +387,11 @@ def execution_failure(result: Any, metric: str = "") -> str:
         return ("没有有限的目标科研指标，退出码 0 不构成通过。宿主只从 stdout 解析指标，接受两种格式："
                 f"单独一行 `{metric or '<主指标键>'}: <数值>`，或单独一行 "
                 f"`METRICS {{\"{metric or '<主指标键>'}\": <数值>, ...}}`（键须与主指标键完全一致）")
+    if plan is not None and metric:
+        from researchclaw.pipeline.experiment_tree import primary_value
+        if primary_value(metrics, metric, plan) is None:
+            return (f"无法唯一确定主方法的主指标 {metric}。请将主方法的有限汇总值单独输出到 results.json "
+                    f"顶层键 {metric}，保留分方法、基线和各次运行明细。")
     problems = metric_domain_problems(metrics)
     if problems:
         return ("指标超出其数学定义域，说明评分实现有误（不是结果好坏问题），请修正计算后重跑：" + "；".join(problems[:8]))
@@ -418,13 +423,18 @@ def metric_domain_problems(metrics: dict) -> list[str]:
     return problems
 
 
+def sandbox_project(sandbox: Any, mode: str) -> Path:
+    """Project directory for the most recent foreground invocation of this sandbox."""
+    prefix = "_docker_project" if mode == "docker" else "_project"
+    return sandbox.workdir / f"{prefix}_{sandbox._run_counter}"
+
+
 def read_sandbox_metrics(sandbox: Any, result: Any, mode: str, project: Path | None = None) -> Any:
     """Merge only results emitted by this sandbox invocation, including Unicode keys."""
     if project is None:
-        number = sandbox._run_counter
-        project = sandbox.workdir / (f"_docker_project_{number}" if mode == "docker" else f"_project_{number}")
+        project = sandbox_project(sandbox, mode)
     path = project / "results.json"
-    if path.is_file():
+    if path.is_file() and not path.is_symlink():
         try:
             data = json.loads(path.read_text())
             def flatten(value: Any, prefix: str = "") -> dict:
@@ -473,7 +483,96 @@ def prepare_agent_tools(workspace: Path, exp: Any) -> None:
         "raise SystemExit(validate_workspace(Path(__file__).resolve().parent))\n")
 
 
-def validate_workspace(workspace: Path, *, timeout: int = 180) -> int:
+def collect_data_receipts(project: Path, plan: dict, prepared_root: str | Path | None = None) -> list[dict]:
+    """Validate the files reported by this invocation, never a previous dry-run."""
+    from researchclaw.data_acquisition.download import sha256_file
+    from researchclaw.data_acquisition.manifest import Manifest
+
+    datasets = plan.get("execution", {}).get("datasets") or []
+    if not datasets:
+        return []
+    fmt = ('入口须在工作目录根写 data_manifest.json，格式为 [{"id": "计划数据集 ID", "path": "实际读取的文件"}]。'
+           '真实数据用宿主清单登记的绝对路径，准备好的数组用 prepared_data 中对应数据集的绝对路径。')
+    manifest_path = project / "data_manifest.json"
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        raise ValueError("工作目录根缺少有效 data_manifest.json。" + fmt)
+    manifest = json.loads(manifest_path.read_text())
+    if not isinstance(manifest, list):
+        raise ValueError("data_manifest.json 必须为列表。" + fmt)
+    prepared = Manifest(Path(prepared_root)) if prepared_root else None
+    receipts = []
+    for dataset in datasets:
+        did, kind = dataset["id"], dataset["kind"]
+        entries = [d for d in manifest if isinstance(d, dict) and d.get("id") == did]
+        if not entries:
+            raise ValueError(f"缺少数据文件：{did}。" + fmt)
+        registered_files = {}
+        local_root = None
+        if kind == "local":
+            local_root = Path(dataset["path"]).resolve()
+            host = Manifest(local_root)
+            registered_files = {(host.root / e["path"]).resolve(): e
+                                for e in host.data["entries"] if e.get("path") and e.get("dataset_id", did) == did}
+        if prepared is not None:
+            registered_files.update({(prepared.root / e["path"]).resolve(): e
+                                     for e in prepared.data["entries"]
+                                     if e.get("path") and e.get("dataset_id") == did})
+        for entry in entries:
+            raw = str(entry["path"])
+            path = (project / raw).resolve()
+            registered = registered_files.get(path)
+            if registered is None:
+                if kind == "local":
+                    # 通用部署可直接挂载未登记的本地数据根；它也绝不授权工作目录内的临时文件。
+                    if (prepared_root or (local_root / "data_manifest.json").is_file()
+                            or not path.is_relative_to(local_root) or path.is_relative_to(project.resolve())):
+                        raise ValueError(f"真实数据 {did} 未在对应的宿主清单登记：{raw}。" + fmt)
+                elif not path.is_relative_to(project.resolve()):
+                    raise ValueError("数据文件既不在宿主清单，也不在沙箱工作目录内：" + raw)
+            if not path.is_file() or not path.stat().st_size:
+                raise ValueError("数据文件不存在或为空：" + raw)
+            if kind == "download" and entry.get("source_url") != dataset["url"]:
+                raise ValueError("实际数据来源与计划不一致")
+            sha = sha256_file(path)
+            if registered is not None and sha != registered.get("sha256"):
+                raise ValueError("真实数据文件哈希与宿主清单不符：" + raw)
+            receipts.append({"id": did, "kind": kind, "path": raw, "bytes": path.stat().st_size,
+                             "sha256": sha, **({"manifest_entry": registered["id"]} if registered else {})})
+    return receipts
+
+
+def _manifest_hashes(plan: dict, prepared: Path | None) -> dict[str, str]:
+    from researchclaw.data_acquisition.download import sha256_file
+    roots = {Path(d["path"]) for d in plan.get("execution", {}).get("datasets", []) if d["kind"] == "local"}
+    if prepared:
+        roots.add(prepared)
+    return {str(root): sha256_file(root / "data_manifest.json")
+            for root in roots if (root / "data_manifest.json").is_file()}
+
+
+def formal_data_failure(project: Path, plan: dict, config: Any, run_dir: Path,
+                        accepted_dir: Path, output_dir: Path, node: str | None) -> str:
+    """Recheck data in the full run before promotion. Keep evidence outside the sandbox."""
+    from researchclaw.pipeline.experiment_prep import prepared_root
+    prepared = prepared_root(config, run_dir)
+    datasets = plan.get("execution", {}).get("datasets") or []
+    if not datasets or (not prepared and not any(d.get("kind") == "local" for d in datasets)):
+        return ""
+    record = {"node": node, "plan_hash": digest(plan), "ok": False}
+    try:
+        acceptance = json.loads((accepted_dir / "execution_acceptance.json").read_text())
+        hashes = _manifest_hashes(plan, prepared)
+        if (acceptance.get("node") != node or acceptance.get("plan_hash") != record["plan_hash"]
+                or acceptance.get("data_manifest_hashes", hashes) != hashes):
+            raise ValueError("正式运行节点、计划或数据清单与验收时不一致")
+        record.update(receipts=collect_data_receipts(project, plan, prepared), data_manifest_hashes=hashes, ok=True)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+        record["error"] = f"正式运行数据验收失败：{exc}"
+    write_json(output_dir / "formal_data_receipts.json", record)
+    return record.get("error", "")
+
+
+def validate_workspace(workspace: Path, *, timeout: int = 180, plan: dict | None = None) -> int:
     """Agent-callable host tool; actually execute in the configured sandbox."""
     from researchclaw.config import _parse_experiment_config
     from researchclaw.experiment.factory import create_sandbox
@@ -512,12 +611,8 @@ def validate_workspace(workspace: Path, *, timeout: int = 180) -> int:
     result = sandbox.run_project(workspace, timeout_sec=min(timeout, exp.time_budget_sec),
                                  env_overrides={"RC_VALIDATION": "1"})
     result = read_sandbox_metrics(sandbox, result, exp.mode)
-    # Chinese metric keys and nested condition results need not match the
-    # legacy stdout regex; read the actual output file from this execution.
-    # 本次 dry-run 的暂存目录（方法断言已先占用一次运行编号）
-    run_no = getattr(sandbox, "_run_counter", 1)
-    project = sandbox.workdir / (f"_docker_project_{run_no}" if exp.mode == "docker" else f"_project_{run_no}")
-    failure = execution_failure(result, exp.metric_key)
+    project = sandbox_project(sandbox, exp.mode)
+    failure = execution_failure(result, exp.metric_key, plan=plan)
     write_json(output / "execution.json", {"returncode": result.returncode,
         "stdout": result.stdout, "stderr": result.stderr, "metrics": result.metrics,
         "failure": failure})
@@ -529,66 +624,17 @@ def validate_workspace(workspace: Path, *, timeout: int = 180) -> int:
         return 1
     emit("validation", "沙箱试跑获得有效指标", json.dumps(result.metrics, ensure_ascii=False),
          run_dir=activity_root, phase="validation", status="completed")
-    plan_path = workspace / "EXPERIMENT_PLAN.yaml"
-    if not plan_path.is_file():
-        # Final stage artifact directory uses the same immutable plan.
-        plan_path = workspace.parent / ".rc_plan.yaml"
-    if plan_path.is_file():
-        plan = yaml.safe_load(plan_path.read_text()) or {}
-        datasets = plan.get("execution", {}).get("datasets", [])
-        manifest_path = project / "data_manifest.json"
-        fmt = ("入口须在工作目录根（与入口同目录）写 data_manifest.json：JSON 列表，每项 "
-               "{\"id\": 计划 datasets 中的 id, \"path\": 实际读取的文件}；真实数据（kind=local）的 path 用 "
-               "files_root 下的绝对路径（须是宿主清单中的文件）；实验准备阶段产出的文件（含合成数据）用 "
-               "ExperimentSpec.prepared_data 中的绝对路径；其余合成数据须把生成的数据写成文件、"
-               "与下载文件一样用相对工作目录的路径。")
+    if plan is None:  # 代理自行试跑。最终验收只使用宿主传入的同一份计划。
+        plan_path = workspace / "EXPERIMENT_PLAN.yaml"
+        if not plan_path.is_file():
+            plan_path = workspace.parent / ".rc_plan.yaml"
+        if plan_path.is_file():
+            plan = yaml.safe_load(plan_path.read_text()) or {}
+    if plan is not None:
         try:
-            try:
-                manifest = json.loads(manifest_path.read_text())
-            except FileNotFoundError:
-                raise ValueError("工作目录根缺少 data_manifest.json。" + fmt) from None
-            if not isinstance(manifest, list):
-                raise ValueError("data_manifest.json 必须为列表。" + fmt)
-            receipts = []
-            for dataset in datasets:
-                entries = [d for d in manifest if isinstance(d, dict) and d.get("id") == dataset["id"]]
-                if not entries:
-                    raise ValueError("缺少数据文件：" + dataset["id"] + "。" + fmt)
-                # 本地适配：kind=local 的真实数据经 docker.data_mounts 同路径只读挂载，不在工作目录内；
-                # 只接受宿主清单（researchclaw.data_acquisition）登记的文件，并按清单 SHA-256 复核。
-                from researchclaw.data_acquisition.manifest import Manifest
-                host_files: dict[str, dict] = {}
-                if dataset.get("kind") == "local":
-                    host = Manifest(Path(str(dataset.get("path", ""))))
-                    host_files = {str((host.root / e["path"]).resolve()): e
-                                  for e in host.data["entries"] if e.get("path")}
-                # 实验准备阶段为该数据集产出并登记的文件（含合成数据），同样按登记的 SHA-256 复核
-                if settings.get("prepared_root") and (Path(settings["prepared_root"]) / "data_manifest.json").is_file():
-                    prepared = Manifest(Path(settings["prepared_root"]))
-                    host_files.update({str((prepared.root / e["path"]).resolve()): e
-                                       for e in prepared.data["entries"]
-                                       if e.get("path") and e.get("dataset_id") == dataset["id"]})
-                for entry in entries:
-                    raw = str(entry["path"])
-                    path = (Path(raw) if Path(raw).is_absolute() else project / raw).resolve()
-                    registered = host_files.get(str(path))
-                    if registered is None and not path.is_relative_to(project.resolve()):
-                        raise ValueError("数据文件既不在宿主真实数据清单中，也不在沙箱工作目录内：" + raw)
-                    if not path.is_file() or not path.stat().st_size:
-                        raise ValueError("数据文件不存在或为空：" + raw)
-                    if dataset["kind"] == "download" and entry.get("source_url") != dataset["url"]:
-                        raise ValueError("实际数据来源与计划不一致")
-                    hasher = hashlib.sha256()
-                    with path.open("rb") as handle:
-                        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                            hasher.update(chunk)
-                    if registered is not None and hasher.hexdigest() != registered.get("sha256"):
-                        raise ValueError("真实数据文件哈希与宿主清单不符：" + raw)
-                    receipts.append({"id": dataset["id"], "kind": dataset["kind"],
-                        "path": raw, "bytes": path.stat().st_size, "sha256": hasher.hexdigest(),
-                        **({"manifest_entry": registered["id"]} if registered else {})})
+            receipts = collect_data_receipts(project, plan, settings.get("prepared_root"))
             write_json(output / "data_receipts.json", receipts)
-        except (ValueError, OSError, KeyError, TypeError) as exc:
+        except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
             print("实际数据验收失败：" + str(exc))
             # 写成文件：修复反馈只读验收产物，不读活动日志
             write_json(output / "data_receipts.json", {"ok": False, "error": str(exc)})
@@ -805,6 +851,9 @@ def accept_final_code(files: dict[str, str], plan: dict, config: Any, run_dir: P
     tree = _tree(run_dir, config)
     node = tree.add(files, action=tree_action, parent=tree_parent, stage=stage)["id"]
     syntax = []
+    for name in ("results.json", "data_manifest.json"):
+        if (exp_dir / name).exists():
+            syntax.append(f"{name} 只能由本次入口运行生成，不能预置在源码目录")
     for name, code in files.items():
         if name.endswith(".py"):
             try:
@@ -816,9 +865,11 @@ def accept_final_code(files: dict[str, str], plan: dict, config: Any, run_dir: P
         raise ExecutionContractError("语法检查未通过：" + "; ".join(syntax))
     (exp_dir.parent / ".rc_plan.yaml").write_text(yaml.safe_dump(plan, allow_unicode=True))
     prepare_agent_tools(exp_dir, config.experiment)
+    from researchclaw.pipeline.experiment_prep import prepared_root
+    manifest_hashes = _manifest_hashes(plan, prepared_root(config, run_dir))
     timeout = config.experiment.execution_check.validation_timeout_sec
     # 先实际执行（方法断言 → dry-run → 数据回执），再做模型审查：能跑通的代码才值得审
-    code = validate_workspace(exp_dir, timeout=timeout)
+    code = validate_workspace(exp_dir, timeout=timeout, plan=plan)
     out = exp_dir / ".rc-validation"
     def _read(name: str) -> dict:
         try:
@@ -845,7 +896,7 @@ def accept_final_code(files: dict[str, str], plan: dict, config: Any, run_dir: P
     write_json(stage_dir / "execution_acceptance.json", {"ok": True, "code_hash": digest(files),
         "files": {name: hashlib.sha256(content.encode()).hexdigest() for name, content in files.items()},
         "plan_hash": digest(plan), "source_hash": audit["source_hash"], "validation_level": plan["execution"]["validation_level"],
-        "node": node})
+        "node": node, "data_manifest_hashes": manifest_hashes})
     return node
 
 
@@ -885,7 +936,7 @@ def is_code_path(parts: tuple[str, ...]) -> bool:
     return not name.startswith(".") and not any(d.startswith((".", "__")) for d in dirs)
 
 
-def verify_accepted_code(exp_dir: Path, run_dir: Path) -> None:
+def verify_accepted_code(exp_dir: Path, run_dir: Path) -> dict:
     """Bind formal execution to the exact accepted code, method and plan."""
     receipt_path = exp_dir.parent / "execution_acceptance.json"
     if not receipt_path.is_file():
@@ -897,10 +948,12 @@ def verify_accepted_code(exp_dir: Path, run_dir: Path) -> None:
                      if is_code_path(p.relative_to(exp_dir).parts)}
     approved_names = {name for name in files if name.endswith(".py")}
     if (receipt.get("ok") is not True or current_names != approved_names
+            or any((exp_dir / name).exists() for name in ("results.json", "data_manifest.json"))
             or digest(files) != receipt.get("code_hash")
             or digest(plan) != receipt.get("plan_hash")
             or digest(confirmed_method(run_dir, plan)) != receipt.get("source_hash")):
         raise ExecutionContractError("代码、任务书或计划在验收后发生变化，请重新验收")
+    return plan
 
 
 def refine_with_opencode(stage_dir: Path, run_dir: Path, config: Any, llm: Any) -> None:
@@ -914,21 +967,15 @@ def refine_with_opencode(stage_dir: Path, run_dir: Path, config: Any, llm: Any) 
     best = {name: (original / name).read_text() for name in receipt["files"]}
     initial = json.loads((run_dir / "stage-12" / "runs" / "run-1.json").read_text())
 
-    def metric_value(metrics: Any) -> float | None:
-        if not isinstance(metrics, dict):
-            return None
-        key = config.experiment.metric_key
-        values = [v for k, v in metrics.items() if (k == key or k.endswith("/" + key))
-                  and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)]
-        return sum(values) / len(values) if values else None
-
-    best_metric = metric_value(initial.get("metrics", {}))
+    from researchclaw.pipeline.experiment_tree import primary_value
+    best_metric = primary_value(initial.get("metrics", {}), config.experiment.metric_key, plan)
     log = {"mode": "opencode", "baseline_metric": best_metric, "iterations": [],
            "metric_key": config.experiment.metric_key, "metric_direction": config.experiment.metric_direction}
     feedback = json.dumps(initial, ensure_ascii=False)
     started, no_improvement = time.monotonic(), 0
     limit = config.experiment.max_refine_duration_sec or config.experiment.time_budget_sec * 3
     best_receipt = receipt
+    best_version = "experiment/"
     for iteration in range(1, config.experiment.max_iterations + 1):
         remaining = int(limit - (time.monotonic() - started))
         if remaining <= 0 or no_improvement >= 2:
@@ -956,25 +1003,28 @@ def refine_with_opencode(stage_dir: Path, run_dir: Path, config: Any, llm: Any) 
                 target = experiment / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content)
-            accept_final_code(result.files, plan, config, run_dir, candidate, llm)
+            node = accept_final_code(result.files, plan, config, run_dir, candidate, llm, stage=13)
             remaining = int(limit - (time.monotonic() - started))
             if remaining <= 0:
                 raise ExecutionContractError("本轮优化已到总时间预算，保留原已验收实现")
             sandbox = create_sandbox(config.experiment, candidate / "sandbox")
             rerun = sandbox.run_project(experiment, timeout_sec=min(config.experiment.time_budget_sec, remaining))
             rerun = read_sandbox_metrics(sandbox, rerun, config.experiment.mode)
-            failure = execution_failure(rerun, config.experiment.metric_key)
+            failure = execution_failure(rerun, config.experiment.metric_key, plan=plan) or formal_data_failure(
+                sandbox_project(sandbox, config.experiment.mode), plan, config, run_dir, candidate, candidate, node)
+            record.update(node=node, formal_failure=failure)
             record["sandbox"] = {"stdout": rerun.stdout, "stderr": rerun.stderr,
                 "metrics": rerun.metrics, "returncode": rerun.returncode,
                 "elapsed_sec": rerun.elapsed_sec, "timed_out": rerun.timed_out}
             if failure:
                 raise ExecutionContractError(failure)
-            value = metric_value(rerun.metrics)
+            value = primary_value(rerun.metrics, config.experiment.metric_key, plan)
             record["metric"] = value
             better = value is not None and (best_metric is None or (
                 value < best_metric if config.experiment.metric_direction == "minimize" else value > best_metric))
             if better:
                 best, best_metric = result.files, value
+                best_version = record["version_dir"]
                 best_receipt = json.loads((candidate / "execution_acceptance.json").read_text())
                 record["improved"] = True
             feedback = json.dumps(record, ensure_ascii=False)
@@ -991,6 +1041,6 @@ def refine_with_opencode(stage_dir: Path, run_dir: Path, config: Any, llm: Any) 
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content)
     write_json(stage_dir / "execution_acceptance.json", best_receipt)
-    log.update(best_metric=best_metric, final_version="experiment_final/",
+    log.update(best_metric=best_metric, best_version=best_version, final_version="experiment_final/",
                stop_reason="no_improvement" if no_improvement >= 2 else "budget_or_iteration_limit")
     write_json(stage_dir / "refinement_log.json", log)

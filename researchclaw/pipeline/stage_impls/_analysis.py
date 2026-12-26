@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from researchclaw.adapters import AdapterBundle
 from researchclaw.config import RCConfig
 from researchclaw.llm.client import LLMClient
@@ -25,10 +27,43 @@ from researchclaw.pipeline._helpers import (
     _synthesize_perspectives,
     _utcnow_iso,
 )
+from researchclaw.pipeline.experiment_tree import condition_names, primary_value
 from researchclaw.pipeline.stages import Stage, StageStatus
 from researchclaw.prompts import PromptManager
 
 logger = logging.getLogger(__name__)
+
+
+def _condition_parts(key: str) -> list[str]:
+    """Unwrap structured results without collapsing multiple methods into one condition."""
+    parts = key.split("/")
+    if parts[0] in {"metadata", "config"}:
+        return []
+    if parts[0] == "metrics":
+        parts = parts[1:]
+    if parts and parts[0] in {"conditions", "per_condition", "condition_summaries", "condition_metrics"}:
+        parts = parts[1:]
+    if len(parts) > 2 and parts[1] == "metrics":
+        parts.pop(1)
+    return parts
+
+
+def _selected_refinement(log: dict) -> dict:
+    """Only the final, accepted execution of the selected candidate can replace stage 12."""
+    version = log.get("best_version")
+    if not version or version == "experiment/":
+        return {}
+    for attempt in log.get("iterations") or []:
+        if (not isinstance(attempt, dict) or attempt.get("version_dir") != version
+                or attempt.get("method_accepted") is False or attempt.get("ratchet_blocked")
+                or attempt.get("formal_failure") or attempt.get("acceptance_error")
+                or attempt.get("improved") is False or attempt.get("error")):
+            continue
+        key = "sandbox_after_fix" if attempt.get("runtime_repaired") or "sandbox_after_fix" in attempt else "sandbox"
+        result = attempt.get(key) or {}
+        if (result.get("metrics") and not result.get("timed_out") and result.get("returncode", 0) == 0):
+            return result
+    return {}
 
 
 def _execute_result_analysis(
@@ -40,6 +75,13 @@ def _execute_result_analysis(
     llm: LLMClient | None = None,
     prompts: PromptManager | None = None,
 ) -> StageResult:
+    # 只采用当前迭代的计划，绝不从历史目录推断主方法或基线。
+    try:
+        plan = yaml.safe_load((run_dir / "stage-09/exp_plan.yaml").read_text())
+    except (OSError, yaml.YAMLError):
+        plan = {}
+    if not isinstance(plan, dict):
+        plan = {}
     # --- Collect experiment data ---
     exp_data = _collect_experiment_results(
         run_dir,
@@ -55,37 +97,12 @@ def _execute_result_analysis(
     # Stage 13 stores richer per-condition metrics in refinement_log.json
     # that _collect_experiment_results() misses (it only scans runs/ dirs).
     _refine_log_text = _read_prior_artifact(run_dir, "refinement_log.json")
+    _selected_sandbox = {}
     if _refine_log_text:
         try:
             _refine_data = json.loads(_refine_log_text)
-            _best_iter = None
-            _best_ver = _refine_data.get("best_version", "")
-
-            def _get_best_sandbox(it: dict) -> dict:
-                """BUG-181: Metrics may be in sandbox or sandbox_after_fix."""
-                sbx = it.get("sandbox", {})
-                if sbx.get("metrics"):
-                    return sbx
-                sbx_fix = it.get("sandbox_after_fix", {})
-                if sbx_fix.get("metrics"):
-                    return sbx_fix
-                return sbx
-
-            for _it in _refine_data.get("iterations", []):
-                _sbx = _get_best_sandbox(_it)
-                _it_metrics = _sbx.get("metrics", {})
-                if _it.get("version_dir", "") == _best_ver and _it_metrics:
-                    _best_iter = _it
-                    break
-            # If no version match, take the first iteration with metrics
-            if _best_iter is None:
-                for _it in _refine_data.get("iterations", []):
-                    _sbx = _get_best_sandbox(_it)
-                    if _sbx.get("metrics"):
-                        _best_iter = _it
-                        break
-            if _best_iter is not None:
-                _sbx = _get_best_sandbox(_best_iter)
+            _sbx = _selected_refinement(_refine_data)
+            if _sbx:
                 _refine_metrics = _sbx.get("metrics", {})
                 # BUG-165 fix: Prefer Stage 13 refinement data when it is
                 # actually better.  The old `or True` unconditionally
@@ -96,49 +113,13 @@ def _execute_result_analysis(
                     # Compare primary_metric values to decide
                     _mkey = config.experiment.metric_key or "primary_metric"
                     _mdir = config.experiment.metric_direction or "maximize"
-                    _existing_pm: float | None = None
-                    _refine_pm: float | None = None
-                    # BUG-214: Use exact match first, then substring fallback
-                    # to avoid "accuracy" matching "balanced_accuracy".
-                    _ms_items = list((exp_data.get("metrics_summary") or {}).items())
-                    for _k, _v in _ms_items:
-                        if _k == _mkey:
-                            try:
-                                _existing_pm = float(_v["mean"] if isinstance(_v, dict) else _v)
-                            except (TypeError, ValueError, KeyError):
-                                pass
-                            break
-                    else:
-                        for _k, _v in _ms_items:
-                            if _mkey in _k:
-                                try:
-                                    _existing_pm = float(_v["mean"] if isinstance(_v, dict) else _v)
-                                except (TypeError, ValueError, KeyError):
-                                    pass
-                                break
-                    _refine_items = list(_refine_metrics.items())
-                    for _k, _v in _refine_items:
-                        if _k == _mkey:
-                            try:
-                                _refine_pm = float(_v)
-                            except (TypeError, ValueError):
-                                pass
-                            break
-                    else:
-                        for _k, _v in _refine_items:
-                            if _mkey in _k:
-                                try:
-                                    _refine_pm = float(_v)
-                                except (TypeError, ValueError):
-                                    pass
-                                break
-                    if _existing_pm is None:
-                        _refine_is_better = True  # no existing data
-                    elif _refine_pm is not None:
-                        if _mdir == "maximize":
-                            _refine_is_better = _refine_pm > _existing_pm
-                        else:
-                            _refine_is_better = _refine_pm < _existing_pm
+                    current = (exp_data.get("best_run") or {}).get("metrics", {})
+                    _existing_pm = primary_value(current, _mkey, plan)
+                    _refine_pm = primary_value(_refine_metrics, _mkey, plan)
+                    if _refine_pm is not None:
+                        _refine_is_better = _existing_pm is None or (
+                            _refine_pm > _existing_pm if _mdir == "maximize" else _refine_pm < _existing_pm
+                        )
                     logger.info(
                         "Stage 14: Refine metric comparison: existing=%s, refine=%s, "
                         "direction=%s → refine_is_better=%s",
@@ -159,7 +140,9 @@ def _execute_result_analysis(
                         except (ValueError, TypeError):
                             pass
                     if _new_summary:
+                        _selected_sandbox = _sbx
                         exp_data["metrics_summary"] = _new_summary
+                        exp_data.pop("structured_results", None)
                         # Also update best_run with refinement data
                         exp_data["best_run"] = {
                             "run_id": "iterative-refine-best",
@@ -196,11 +179,7 @@ def _execute_result_analysis(
                         exp_data["runs"] = [exp_data["best_run"]]
                         # Store condition count for accurate reporting
                         exp_data["best_run"]["condition_count"] = len(_conditions)
-                        if not context:
-                            context = json.dumps(
-                                {"refinement_best_metrics": _refine_metrics},
-                                indent=2, default=str,
-                            )
+                        context = json.dumps({"refinement_best_metrics": _refine_metrics}, indent=2, default=str)
                         _bm_val = _refine_data.get("best_metric")
                         logger.info(
                             "R13-1: Merged %d metrics from refinement_log (best_metric=%.4f)",
@@ -214,20 +193,10 @@ def _execute_result_analysis(
     from researchclaw.experiment.sandbox import extract_paired_comparisons as _extract_paired
 
     _all_paired: list[dict[str, object]] = []
-    # First: from _collect_experiment_results (Stage 12 runs/)
-    if exp_data.get("paired_comparisons"):
+    if _selected_sandbox:
+        _all_paired.extend(_extract_paired(_selected_sandbox.get("stdout") or ""))
+    elif exp_data.get("paired_comparisons"):
         _all_paired.extend(exp_data["paired_comparisons"])
-    # Second: from refinement_log iterations (Stage 13)
-    if _refine_log_text:
-        try:
-            _rl = json.loads(_refine_log_text)
-            for _it in _rl.get("iterations", []):
-                for _sbx_key in ("sandbox", "sandbox_after_fix"):
-                    _sbx_stdout = (_it.get(_sbx_key) or {}).get("stdout", "")
-                    if _sbx_stdout:
-                        _all_paired.extend(_extract_paired(_sbx_stdout))
-        except (json.JSONDecodeError, OSError):
-            pass
 
     # --- R19-3: Build structured condition_summaries from metrics ---
     _condition_summaries: dict[str, dict[str, Any]] = {}
@@ -238,7 +207,7 @@ def _execute_result_analysis(
 
     # Group metrics by condition prefix (e.g., "ppo/primary_metric" → condition "ppo")
     for _mk, _mv in _best_metrics.items():
-        parts = _mk.split("/")
+        parts = _condition_parts(_mk)
         if len(parts) >= 2:
             cond = parts[0]
             metric_name = parts[-1]
@@ -255,7 +224,7 @@ def _execute_result_analysis(
     if not _condition_summaries and _ms:
         # Try to parse condition data from metrics_summary keys
         for _mk, _mv in _ms.items():
-            parts = _mk.split("/")
+            parts = _condition_parts(_mk)
             if len(parts) >= 2:
                 cond = parts[0]
                 metric_name = parts[-1]
@@ -277,7 +246,7 @@ def _execute_result_analysis(
         _sr = exp_data.get("structured_results", {})
         if isinstance(_sr, dict):
             for _sk, _sv in _sr.items():
-                if isinstance(_sv, dict) and _sk not in ("metadata", "config"):
+                if isinstance(_sv, dict) and _sk not in ("metadata", "config", "conditions", "per_condition", "metrics"):
                     _condition_summaries[_sk] = {"metrics": {}}
                     for _smk, _smv in _sv.items():
                         try:
@@ -310,7 +279,7 @@ def _execute_result_analysis(
     # R33: Build per-seed data structure (needed for CIs and paired tests below)
     _seed_data: dict[str, dict[int, float]] = {}  # {condition: {seed: value}}
     for _mk, _mv in _best_metrics.items():
-        parts = _mk.split("/")
+        parts = _condition_parts(_mk)
         # Pattern: condition/regime/seed_id/primary_metric
         if len(parts) >= 4 and parts[-1] == config.experiment.metric_key:
             cond = parts[0]
@@ -378,17 +347,18 @@ def _execute_result_analysis(
     # If the experiment code's PAIRED lines are sparse or suspicious (e.g.,
     # all identical t-stats), compute fresh paired tests from per-seed data.
     # (_seed_data was built above before condition summary enrichment)
-    if len(_seed_data) >= 2:
+    # 多个或零个明确匹配时，不替模型选择比较对象。实验入口写出的配对结果仍保留。
+    _baselines = condition_names(plan, "baselines") & _seed_data.keys()
+    _baselines -= condition_names(plan, "proposed_methods") | condition_names(plan, "ablations")
+    if len(_seed_data) >= 2 and len(_baselines) == 1:
         # Find common seeds across conditions
         _all_seeds_sets = [set(v.keys()) for v in _seed_data.values()]
         _common_seeds = set.intersection(*_all_seeds_sets) if _all_seeds_sets else set()
 
         if len(_common_seeds) >= 3:
-            _cond_names_sorted = sorted(_seed_data.keys())
             _pipeline_paired: list[dict[str, object]] = []
-            # Compare each condition against the first baseline (alphabetically)
-            _baseline_cond = _cond_names_sorted[0]
-            for _other_cond in _cond_names_sorted[1:]:
+            _baseline_cond = next(iter(_baselines))
+            for _other_cond in sorted(_seed_data.keys() - _baselines):
                 _diffs = []
                 for _sid in sorted(_common_seeds):
                     _diffs.append(
@@ -520,7 +490,7 @@ def _execute_result_analysis(
                 # Try 'metrics' dict first (actual structure), then 'primary_metric' fallback
                 _metrics = _cs.get("metrics", {})
                 if isinstance(_metrics, dict) and _metrics:
-                    _pv_candidate = next(iter(_metrics.values()), None)
+                    _pv_candidate = _metrics.get(config.experiment.metric_key, _metrics.get("primary_metric"))
                     if isinstance(_pv_candidate, dict):
                         _pv_candidate = _pv_candidate.get("mean")
                     if isinstance(_pv_candidate, (int, float)):
@@ -1164,6 +1134,10 @@ def _execute_research_decision(
         # 不再用 REFINE/PIVOT 计数回到阶段 13（旧逻辑曾在空分析与陈旧教训上两次判 REFINE）
         from researchclaw.research_loop.common import loop_dir, read_json as _rj, state as _loop_state
         _st = _loop_state(run_dir)
+        if _st.get("status") != "write":
+            return StageResult(stage=Stage.RESEARCH_DECISION, status=StageStatus.FAILED,
+                               artifacts=(), evidence_refs=(),
+                               error=f"研究循环尚未批准写作（状态：{_st.get('status') or '未知'}），须先完成阶段 13")
         _rounds = sorted((loop_dir(run_dir) / "rounds").glob("round-*/review.md"))
         decision_md = (f"## Decision\nPROCEED\n\n研究循环结果：{_st.get('status')}（第 {_st.get('round')} 轮）\n\n"
                        + (_rounds[-1].read_text(encoding="utf-8") if _rounds else ""))
