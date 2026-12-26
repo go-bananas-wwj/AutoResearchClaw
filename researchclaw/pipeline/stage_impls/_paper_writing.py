@@ -55,16 +55,32 @@ def _topic_is_literature_first(config: RCConfig) -> bool:
 
 def _write_loop_manuscript(run_dir: Path, config: RCConfig, adapters: AdapterBundle, llm: Any) -> dict[str, Any]:
     """Reopen the loop at most once and resume interrupted supplementary experiments."""
+    from researchclaw.pipeline.experiment_tree import is_paper_campaign
     from researchclaw.research_loop import run_research_loop
     from researchclaw.research_loop.common import read_json, round_dir, save_state, state
     from researchclaw.research_loop.paper import review_feedback_note, write_paper
 
+    delegated = is_paper_campaign(run_dir)
+
+    def write_checked() -> dict[str, Any]:
+        if not delegated:
+            return write_paper(run_dir, config, llm)
+        from researchclaw.research_loop import protocol_check
+
+        receipt = protocol_check.enforce(run_dir, config, llm, getattr(adapters, "hitl", None))
+        result = write_paper(run_dir, config, llm)
+        if result.get("ok"):
+            protocol_check.assert_current(run_dir, config, receipt)
+        return result
+
     current = state(run_dir)
     pending = current.get("review_pending_round")
-    if current.get("status") != "write" and not (pending and current.get("status") == "running"):
+    resuming = pending or (delegated and current.get("protocol_pending_round"))
+    if current.get("status") != "write" and not (resuming and current.get("status") == "running"):
         raise ValueError("缺少研究循环的有效写作决策")
     if not pending:
-        status = write_paper(run_dir, config, llm)
+        status = write_checked()
+        current = state(run_dir)  # Protocol remediation may have advanced the experiment loop.
         if (not status.get("needs_experiments") or current.get("review_reopened")
                 or (status.get("review") or {}).get("recommendation") != "major"):
             return status
@@ -82,7 +98,7 @@ def _write_loop_manuscript(run_dir: Path, config: RCConfig, adapters: AdapterBun
         if outcome["status"] != "write" or outcome.get("round", 0) < pending:
             raise ValueError(f"补实验后未获得新的写作决策：{outcome['status']} {outcome.get('reason', '')}")
     save_state(run_dir, review_pending_round=None)
-    return write_paper(run_dir, config, llm)
+    return write_checked()
 
 
 def _execute_paper_outline(
@@ -107,8 +123,11 @@ def _execute_paper_outline(
         if problems:
             status = {**status, "ok": False, "stage_errors": problems}
         write_json(stage_dir / "paper_status.json", status)
+        artifacts = ("paper_status.json",)
+        if (stage_dir / "protocol_check.json").is_file():
+            artifacts += ("protocol_check.json",)
         return StageResult(stage=Stage.PAPER_OUTLINE, status=StageStatus.FAILED if problems else StageStatus.DONE,
-                           artifacts=("paper_status.json",), evidence_refs=("stage-16/paper_status.json",),
+                           artifacts=artifacts, evidence_refs=tuple(f"stage-16/{name}" for name in artifacts),
                            error="论文未达标：" + "；".join(problems) if problems else None)
     analysis = _read_best_analysis(run_dir)
     decision = _read_prior_artifact(run_dir, "decision.md") or ""
