@@ -148,20 +148,56 @@ def queue_response(root, job, decision):
                 or not job.get("auto_approve") or job.get("response_review") or jobs.cancel_requested(root)):
             return False
         summary = read_json(root / "pipeline_summary.json", {})
-        if summary.get("final_stage") != 13 or summary.get("final_status") != "failed":
+        stage = summary.get("final_stage")
+        if stage not in (13, 16) or summary.get("final_status") != "failed":
+            return False
+        if stage == 16 and state(root).get("status") != "write":
             return False
         path = loop_dir(root) / "response/proposals" / decision["input_hash"] / "decision.json"
         if read_json(path) != decision:
             raise ValueError("未找到独立评审授权")
-        archive = jobs.archive_resume_outputs(root, 13)
+        archive = jobs.archive_resume_outputs(root, stage)
         write_json(archive / "job.json", job)
         write_json(archive / "research_state.json", state(root))
         renewed = {k: v for k, v in job.items() if k not in (
             "reason", "finished_at", "started_at", "not_before", "stages_done", "stages_failed")}
-        jobs._write(root, {**renewed, "response_review": decision, "from_stage": 13, "pid": None,
+        jobs._write(root, {**renewed, "response_review": decision, "from_stage": stage, "pid": None,
                            "state": "queued", "queued_at": jobs.now(), "updated_at": jobs.now()})
     jobs.append_event(root, "independent_response", evidence=decision["review_hash"])
     return True
+
+
+def close_before_drafting(root, config, llm):
+    """Keep the registered experiment limit; only fill original review gaps on frozen inputs."""
+    from researchclaw.llm.client import LLMClient
+    from researchclaw.pipeline.execution_contract import _tree
+
+    job = jobs.read_job(root) or {}
+    current = state(root)
+    if (not job.get("paper_campaign") or not job.get("auto_approve") or current.get("response_review")
+            or current.get("status") != "write" or job.get("state") != "running"):
+        return
+    decision = job.get("response_review")
+    if not decision:
+        charter = read_json(loop_dir(root) / "charter.json", {})
+        limit = config.experiment.research_loop.max_rounds
+        if current["round"] < min(int(charter.get("max_rounds") or limit), limit):
+            return
+        decision = assess(run_dir=root, config=config, client_factory=lambda: LLMClient.from_rc_config(config))
+        if not decision:
+            return
+        if decision.get("decision") != "supplement":
+            raise ValueError("独立方法评审不支持补证：" + decision["reason"])
+        with jobs._locked(root):
+            latest = jobs.read_job(root)
+            if (latest.get("state") != "running" or latest.get("response_review")
+                    or jobs.cancel_requested(root) or latest.get("attempts") != job.get("attempts")):
+                raise InterruptedError("补证前任务状态变化")
+            jobs._write(root, {**latest, "response_review": decision, "updated_at": jobs.now()})
+        jobs.append_event(root, "independent_response", evidence=decision["review_hash"])
+    outcome = respond(root, config, llm, decision, _tree(root, config))
+    if outcome["status"] != "write":
+        raise ValueError("补证后未获写作批准：" + str(outcome["reason"]))
 
 
 def respond(root: Path, config, llm, decision, tree):

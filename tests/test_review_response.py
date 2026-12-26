@@ -111,3 +111,21 @@ def test_technical_repair_routes_only_when_auditor_authorizes(tmp_path, monkeypa
     assert response.assess_technical_retry(tmp_path, None, job, tree) == decision
     assert jobs.read_job(tmp_path)["response_review"] == decision
     assert read_json(path)["done"] is True
+
+
+def test_writing_review_requires_authorization_and_preserves_prior_stages(tmp_path, monkeypatch):
+    from researchclaw.pipeline import execution_contract
+    save_state(tmp_path, status="write", round=6)
+    write_json(tmp_path / "research_loop/charter.json", {"max_rounds": 6})
+    job = jobs.write_job(tmp_path, {"state": "running", "paper_campaign": True, "auto_approve": True})
+    config = SimpleNamespace(experiment=SimpleNamespace(research_loop=SimpleNamespace(max_rounds=6)))
+    decision = {"decision": "halt", "reason": "scientific stop"}
+    monkeypatch.setattr(response, "assess", lambda **kw: decision)
+    monkeypatch.setattr(execution_contract, "_tree", lambda *a: object())
+    monkeypatch.setattr(response, "respond", lambda *args: {"status": "write"})
+    with pytest.raises(ValueError, match="scientific stop"):
+        response.close_before_drafting(tmp_path, config, None)
+    assert jobs.read_job(tmp_path) == job
+    decision = {"decision": "supplement", "review_hash": "test"}
+    response.close_before_drafting(tmp_path, config, None)
+    assert jobs.read_job(tmp_path)["response_review"] == decision

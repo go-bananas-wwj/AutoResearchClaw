@@ -66,7 +66,9 @@ def _write_loop_manuscript(run_dir: Path, config: RCConfig, adapters: AdapterBun
         if not delegated:
             return write_paper(run_dir, config, llm)
         from researchclaw.research_loop import protocol_check
+        from researchclaw.research_loop.response import close_before_drafting
 
+        close_before_drafting(run_dir, config, llm)
         receipt = protocol_check.enforce(run_dir, config, llm, getattr(adapters, "hitl", None))
         result = write_paper(run_dir, config, llm)
         if result.get("ok"):

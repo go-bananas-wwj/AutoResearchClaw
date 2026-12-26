@@ -218,7 +218,7 @@ def watch(run_dir, *, poll=20, max_redesigns=3):
             return run_dir, job["state"]
         config = load_job_config(job)
         summary = read_json(run_dir / "pipeline_summary.json", {})
-        if (summary.get("final_stage") == 13 and job["state"] == "failed"
+        if (summary.get("final_stage") in (13, 16) and job["state"] == "failed"
                 and not job.get("response_review") and (run_dir / "experiment_tree/best.json").is_file()):
             from researchclaw.pipeline.execution_contract import _tree
             from researchclaw.research_loop.response import assess, queue_response
