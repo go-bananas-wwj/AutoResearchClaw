@@ -244,8 +244,7 @@ class Round:
     def _formal(self, node: str) -> tuple[dict[str, Any], str, Path, Any]:
         """正式运行（detached；进程中断后恢复按节点名重新接上）。返回 (metrics, failure, 运行目录, result)。"""
         from researchclaw.experiment.factory import create_sandbox
-        from researchclaw.pipeline.execution_contract import execution_failure, formal_data_failure, read_sandbox_metrics
-        from researchclaw.pipeline.experiment_tree import primary_value
+        from researchclaw.pipeline.execution_contract import accept_formal_result
         key = f"{self.run_dir.name[-6:]}-{node}"
         state_root = self.run_dir / ".formal_runs"
         sandbox = create_sandbox(self.config.experiment, self.dir / "sandbox")
@@ -253,14 +252,10 @@ class Round:
         result = sandbox.run_project_detached(self.dir / "experiment", run_key=key, state_root=state_root,
                                               timeout_sec=self.config.experiment.time_budget_sec)
         project = state_root / key
-        result = read_sandbox_metrics(sandbox, result, self.config.experiment.mode, project=project)
-        metric_key = self.charter["primary_metric"]["key"]
-        failure = execution_failure(result, metric_key, plan=self.exec_plan) or formal_data_failure(
-            project, self.exec_plan, self.config, self.run_dir, self.dir, self.dir, node)
-        self.tree.gate(node, "formal", not failure, failure or "")
-        if not failure:
-            self.tree.set_metric(node, primary_value(result.metrics, metric_key, self.exec_plan))
-            self.tree.promote(node)
+        result, failure, _ = accept_formal_result(
+            result, project, config=self.config, run_dir=self.run_dir, plan=self.exec_plan,
+            metric_key=self.charter["primary_metric"]["key"], tree=self.tree, node=node,
+            accepted_dir=self.dir, output_dir=self.dir)
         (self.dir / "run_log.txt").write_text(
             f"returncode={result.returncode} timed_out={result.timed_out} elapsed_sec={result.elapsed_sec}\n"
             f"--- stdout (tail) ---\n{(result.stdout or '')[-6000:]}\n--- stderr (tail) ---\n{(result.stderr or '')[-4000:]}\n",

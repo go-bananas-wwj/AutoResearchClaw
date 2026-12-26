@@ -19,12 +19,22 @@ from pathlib import Path
 from typing import Any
 
 GATES = ("syntax", "method_checks", "dry_run", "formal", "review", "data_hash")
+RESULT_FIELDS = ("metric_key", "results_path", "results_sha256")
+
+
+def is_paper_campaign(run_dir: Path) -> bool:
+    from researchclaw.worker.jobs import read_job
+    return (read_job(run_dir) or {}).get("paper_campaign") is True
+
+
+def result_path(run_dir: Path, node_id: str) -> Path:
+    return run_dir / ".formal_runs" / f"{run_dir.name[-6:]}-{node_id}" / "results.json"
 
 
 def condition_names(plan: dict | None, field: str) -> set[str]:
     """Exact condition identifiers declared by the model, including historical plan formats."""
     raw = (plan or {}).get(field)
-    fields = ("id", "name", "condition", "condition_id")
+    fields = ("id", "name", "method_id", "condition", "condition_id")
     names: set[str] = set()
     if isinstance(raw, dict) and not any(k in raw for k in fields):
         names.update(k for k in raw if isinstance(k, str) and k)
@@ -57,10 +67,8 @@ def primary_value(metrics: dict[str, Any] | None, key: str, plan: dict | None = 
                if prefix.removesuffix("/metrics").rsplit("/", 1)[-1] in primary_names]
     if len(matches) == 1:
         return number(matches[0])
-    if len(candidates) == 1:
-        prefix, value = next(iter(candidates.items()))
-        if not controls.intersection(prefix.split("/")):
-            return number(value)
+    if len(candidates) == 1 and not (proposed or controls):
+        return number(next(iter(candidates.values())))
     return None
 
 
@@ -154,18 +162,49 @@ class ExperimentTree:
                 self.best_path.unlink(missing_ok=True)
         return self._append(node)
 
-    def set_metric(self, node_id: str, value: float | None) -> dict[str, Any]:
+    def set_metric(self, node_id: str, value: float | None, *, metric_key: str = "",
+                   results_sha256: str = "") -> dict[str, Any]:
         node = self.node(node_id)
         if node is None:
             raise KeyError(node_id)
         node["metric"] = value if isinstance(value, (int, float)) and math.isfinite(value) else None
+        for field in RESULT_FIELDS:
+            node.pop(field, None)
+        if results_sha256:
+            root = self.root.parent
+            node.update(metric_key=metric_key, results_sha256=results_sha256,
+                        results_path=result_path(root, node_id).relative_to(root).as_posix())
         return self._append(node)
 
     # ------------------------------------------------------------ ratchet
+    def results_intact(self, node: dict[str, Any]) -> bool:
+        """A delegated run must retain the exact formal JSON that supplied its metric."""
+        from researchclaw.data_acquisition.download import sha256_file
+        root = self.root.parent
+        if not node.get("results_sha256") and not is_paper_campaign(root):
+            return True
+        path = result_path(root, node["id"])
+        try:
+            return bool(node.get("metric_key") and node.get("results_path") == path.relative_to(root).as_posix()
+                        and path.is_file() and not path.is_symlink() and not path.parent.is_symlink()
+                        and path.resolve().is_relative_to(root.resolve())
+                        and sha256_file(path) == node.get("results_sha256"))
+        except (OSError, RuntimeError):
+            return False
+
     def best(self) -> dict[str, Any] | None:
         try:
-            return json.loads(self.best_path.read_text())
-        except (OSError, ValueError):
+            best = json.loads(self.best_path.read_text())
+            if not isinstance(best, dict):
+                return None
+            if best.get("results_sha256") or is_paper_campaign(self.root.parent):
+                node = self.node(best.get("node"))
+                if (not node or not self.results_intact(node)
+                        or any(best.get(k) != node.get(k) for k in (*RESULT_FIELDS, "commit", "metric"))
+                        or not all(node["gates"].get(g, {}).get("ok") for g in GATES)):
+                    return None
+            return best
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
 
     def better(self, value: float, than: float | None) -> bool:
@@ -183,11 +222,14 @@ class ExperimentTree:
             return False, "未通过关卡：" + ", ".join(missing)
         if node["metric"] is None:
             return False, "没有有效主指标"
+        if not self.results_intact(node):
+            return False, "正式结果缺失或与节点登记的 SHA-256 不一致"
         current = self.best()
         if current and not self.better(node["metric"], current.get("metric")):
             return False, f"主指标 {node['metric']} 未优于当前最佳 {current.get('metric')}（{self.direction}）"
         best = {"node": node_id, "commit": node["commit"], "metric": node["metric"],
                 "direction": self.direction, "promoted_at": _now()}
+        best.update({k: node[k] for k in RESULT_FIELDS if k in node})
         tmp = self.best_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(best, ensure_ascii=False, indent=1))
         tmp.replace(self.best_path)

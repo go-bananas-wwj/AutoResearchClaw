@@ -450,34 +450,157 @@ def sandbox_project(sandbox: Any, mode: str) -> Path:
     return sandbox.workdir / f"{prefix}_{sandbox._run_counter}"
 
 
+def _result_scalars(data: dict, *, strict: bool = False) -> dict:
+    """Flatten finite numerical leaves, leaving arrays in the original result file."""
+    rows = {}
+
+    def visit(value: dict, prefix: str) -> None:
+        for key, item in value.items():
+            name = prefix + str(key)
+            if isinstance(item, dict):
+                visit(item, name + "/")
+            elif isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item):
+                if strict and name in rows:
+                    raise ValueError(f"结果路径重复：{name}")
+                rows[name] = item
+
+    if isinstance(data, dict):
+        visit(data, "")
+    return rows
+
+
+def _with_metrics(result: Any, metrics: dict) -> Any:
+    if dataclasses.is_dataclass(result):
+        return dataclasses.replace(result, metrics=metrics)
+    result.metrics = metrics
+    return result
+
+
 def read_sandbox_metrics(sandbox: Any, result: Any, mode: str, project: Path | None = None) -> Any:
-    """Merge only results emitted by this sandbox invocation, including Unicode keys."""
+    """Compatibility reader for dry-runs and non-delegated projects."""
     if project is None:
         project = sandbox_project(sandbox, mode)
     path = project / "results.json"
     if path.is_file() and not path.is_symlink():
         try:
-            data = json.loads(path.read_text())
-            def flatten(value: Any, prefix: str = "") -> dict:
-                if not isinstance(value, dict):
-                    return {}
-                rows = {}
-                for key, item in value.items():
-                    name = (prefix + "/" if prefix else "") + str(key)
-                    if isinstance(item, dict):
-                        rows.update(flatten(item, name))
-                    elif isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item):
-                        rows[name] = item
-                return rows
-            # SandboxResult 是 frozen dataclass：返回替换后的副本，不能原地赋值
-            merged = {**(result.metrics or {}), **flatten(data)}
-            if dataclasses.is_dataclass(result):
-                result = dataclasses.replace(result, metrics=merged)
-            else:
-                result.metrics = merged
-        except (ValueError, OSError):
+            rows = _result_scalars(json.loads(path.read_text()))
+            return _with_metrics(result, {**(result.metrics or {}), **rows})
+        except (ValueError, OSError, OverflowError):
             pass
     return result
+
+
+def _strict_result_object(raw: bytes | str) -> dict:
+    def unique(pairs: list) -> dict:
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("JSON 含重复键")
+        return data
+
+    def finite(text: str) -> float:
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError("JSON 含非有限数值")
+        return value
+
+    data = json.loads(raw, object_pairs_hook=unique, parse_constant=finite, parse_float=finite)
+    if not isinstance(data, dict):
+        raise ValueError("须为 JSON 对象")
+    return data
+
+
+def _check_stdout_metric(stdout: str, key: str, value: float, rows: dict, plan: dict) -> None:
+    """Check explicit values, not parse_metrics' aliases of the last baseline or seed."""
+    from researchclaw.pipeline.experiment_tree import primary_value
+
+    def check(name: str, reported: Any) -> None:
+        expected = rows.get(name)
+        if name in (key, "metrics/" + key):
+            expected = value
+        elif expected is None and primary_value({name: 0}, key, plan) is not None:
+            expected = value
+        if expected is None:
+            return
+        if isinstance(reported, bool) or not isinstance(reported, (int, float)) or reported != expected:
+            raise ValueError(f"stdout 的 {name} 与 results.json 不一致，须直接输出同一数值")
+
+    label = re.compile(r"^((?:[^\s:=]+/)?" + re.escape(key) + r")\s*[:=]\s*(\S+)\s*$")
+    condition = re.compile(r"^condition=(\S+)\s+" + re.escape(key) + r"\s*[:=]\s*(\S+)\s*$")
+    for line in stdout.splitlines():
+        line = line.strip()
+        if line.startswith("METRICS {"):
+            report = _strict_result_object(line[len("METRICS "):])
+            for name, scalar in _result_scalars(report, strict=True).items():
+                if name == key or name.endswith("/" + key):
+                    check(name, scalar)
+            for scope in (report, report.get("metrics")):
+                if isinstance(scope, dict) and key in scope:
+                    check(key, scope[key])
+        elif match := label.fullmatch(line):
+            check(match[1], float(match[2]))
+        elif match := condition.fullmatch(line):
+            check(match[1] + "/" + key, float(match[2]))
+
+
+def accept_formal_result(result: Any, project: Path, *, config: Any, run_dir: Path, plan: dict,
+                         metric_key: str, tree: Any, node: str | None, accepted_dir: Path,
+                         output_dir: Path) -> tuple[Any, str, bytes | None]:
+    """Validate an actual run before promoting its exact result, shared by stages 12 and 13."""
+    from researchclaw.pipeline.experiment_tree import is_paper_campaign, primary_value, result_path
+
+    strict = is_paper_campaign(run_dir)
+    raw = None
+    failure = ""
+    if strict:
+        result = _with_metrics(result, {})
+        try:
+            if not node or tree.node(node) is None:
+                return result, "正式运行缺少已验收的实验节点", None
+            if result.returncode != 0 or result.timed_out:
+                failure = execution_failure(result, metric_key, plan=plan)
+            else:
+                path = project / "results.json"
+                if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(run_dir.resolve()):
+                    raise ValueError("缺少本次运行生成的常规文件")
+                raw = path.read_bytes()
+                rows = _result_scalars(_strict_result_object(raw), strict=True)
+                value = primary_value(rows, metric_key, plan)
+                if value is None:
+                    raise ValueError(f"无法唯一确定主方法的有限主指标 {metric_key}，请在顶层给出汇总值")
+                if rows.get("metrics/" + metric_key, value) != value:
+                    raise ValueError(f"顶层与 metrics 内的 {metric_key} 不一致")
+                _check_stdout_metric(result.stdout or "", metric_key, value, rows, plan)
+                result = _with_metrics(result, rows)
+        except (ValueError, OSError, OverflowError, RecursionError, RuntimeError) as exc:
+            failure = f"正式结果 results.json 校验失败：{exc}"
+    else:
+        result = read_sandbox_metrics(None, result, config.experiment.mode, project=project)
+
+    failure = (failure or execution_failure(result, metric_key, plan=plan)
+               or formal_data_failure(project, plan, config, run_dir, accepted_dir, output_dir, node))
+    if node:
+        binding = {}
+        if strict and not failure:
+            # Detached jobs already use this path. Foreground sandboxes have a transient workdir.
+            canonical = result_path(run_dir, node)
+            try:
+                if canonical != project / "results.json":
+                    canonical.parent.mkdir(parents=True, exist_ok=True)
+                    if (canonical.is_symlink() or canonical.parent.is_symlink()
+                            or not canonical.resolve().is_relative_to(run_dir.resolve())):
+                        raise ValueError("结果目录无效")
+                    canonical.write_bytes(raw)
+                binding = {"metric_key": metric_key, "results_sha256": hashlib.sha256(raw).hexdigest()}
+            except (ValueError, OSError, RuntimeError) as exc:
+                failure = f"正式结果 results.json 归档失败：{exc}"
+        if not failure:
+            recorded = tree.set_metric(node, primary_value(result.metrics, metric_key, plan), **binding)
+            if strict and not tree.results_intact(recorded):
+                failure = "正式结果 results.json 在登记前发生变化"
+        tree.gate(node, "formal", not failure, failure)
+        if not failure:
+            tree.promote(node)
+    return result, failure, raw
 
 
 def safe_experiment_config(exp: Any) -> dict:

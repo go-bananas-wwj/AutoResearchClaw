@@ -275,6 +275,10 @@ def _execute_experiment_run(
     runs_dir = stage_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
     mode = config.experiment.mode
+    from researchclaw.pipeline.experiment_tree import is_paper_campaign
+    if is_paper_campaign(run_dir) and (mode not in ("sandbox", "docker") or not config.experiment.execution_check.enabled):
+        return StageResult(stage=Stage.EXPERIMENT_RUN, status=StageStatus.FAILED, artifacts=(), evidence_refs=(),
+                           error="委托项目需要启用正式结果和代码验收的实验沙箱")
 
     # ── ColliderAgent physics mode ─────────────────────────────────────
     if mode == "collider_agent":
@@ -461,21 +465,13 @@ def _execute_experiment_run(
             result = sandbox.run(
                 code_text, timeout_sec=config.experiment.time_budget_sec
             )
+        raw_results = None
         if config.experiment.execution_check.enabled:
-            from researchclaw.pipeline.execution_contract import (
-                read_sandbox_metrics, execution_failure, formal_data_failure, _tree,
-            )
-            result = read_sandbox_metrics(sandbox, result, mode, project=_formal_project)
-            failure = execution_failure(result, config.experiment.metric_key, plan=accepted_plan) or formal_data_failure(
-                _formal_project, accepted_plan, config, run_dir, Path(exp_dir_path).parent, stage_dir, _formal_node)
-            if _formal_node:
-                # 实验树：正式运行结果写入同一节点；全部关卡通过且主指标改进才成为 best
-                _t = _tree(run_dir, config)
-                _t.gate(_formal_node, "formal", not failure, failure)
-                if not failure:
-                    from researchclaw.pipeline.experiment_tree import primary_value
-                    _t.set_metric(_formal_node, primary_value(result.metrics, config.experiment.metric_key, accepted_plan))
-                    _t.promote(_formal_node)
+            from researchclaw.pipeline.execution_contract import accept_formal_result, _tree
+            result, failure, raw_results = accept_formal_result(
+                result, _formal_project, config=config, run_dir=run_dir, plan=accepted_plan,
+                metric_key=config.experiment.metric_key, tree=_tree(run_dir, config), node=_formal_node,
+                accepted_dir=Path(exp_dir_path).parent, output_dir=stage_dir)
             if failure:
                 from researchclaw.pipeline.execution_contract import record_formal_failure
                 record_formal_failure(run_dir, Path(exp_dir_path).parent if exp_dir_path else None, failure, result)
@@ -489,9 +485,11 @@ def _execute_experiment_run(
         # Try to read structured results.json from sandbox working dir
         structured_results: dict[str, Any] | None = None
         results_json_path = _formal_project / "results.json" if _formal_project is not None else None
-        if results_json_path is not None and results_json_path.is_file() and not results_json_path.is_symlink():
+        if raw_results is not None or (
+                results_json_path is not None and results_json_path.is_file() and not results_json_path.is_symlink()):
             try:
-                raw_results = results_json_path.read_bytes()
+                if raw_results is None:
+                    raw_results = results_json_path.read_bytes()
                 structured_results = json.loads(raw_results)
                 (runs_dir / "results.json").write_bytes(raw_results)
             except (json.JSONDecodeError, OSError):
@@ -558,6 +556,9 @@ def _execute_experiment_run(
         }
         if structured_results is not None:
             run_payload["structured_results"] = structured_results
+            if raw_results is not None:
+                import hashlib
+                run_payload["results_sha256"] = hashlib.sha256(raw_results).hexdigest()
         # Auto-generate results.json from parsed metrics if sandbox didn't produce one
         if structured_results is None and effective_metrics:
             auto_results = {"source": "stdout_parsed", "metrics": effective_metrics}

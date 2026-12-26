@@ -22,7 +22,7 @@ def _write(path, data):
     path.write_text(json.dumps(data))
 
 
-def _fixture(tmp_path, monkeypatch):
+def _fixture(tmp_path, monkeypatch, *, campaign=False):
     run = tmp_path / "rc-20260101-010101-abcdef"
     base = tmp_path / "store"
     raw = base / "runs" / run.name
@@ -34,6 +34,10 @@ def _fixture(tmp_path, monkeypatch):
     host.save()
     plan = {"execution": {"validation_level": "real", "datasets": [
         {"kind": "local", "id": "D", "path": str(raw)}]}}
+    if campaign:
+        from researchclaw.worker import jobs
+        jobs.write_job(run, {"paper_campaign": True, "auto_approve": True})
+        plan.update(proposed_methods=[{"id": "P"}], baselines=["B"])
     (run / "stage-09").mkdir(parents=True)
     (run / "stage-09/exp_plan.yaml").write_text(yaml.safe_dump(plan))
     exp = ExperimentConfig(mode="sandbox", metric_key="score", metric_direction="minimize", max_iterations=1,
@@ -227,3 +231,126 @@ def test_stage14_only_uses_unambiguous_declared_baseline(tmp_path, monkeypatch, 
         assert comparisons[0]["baseline"] == "Z" and comparisons[0]["method"] == "A"
     else:
         assert not comparisons
+
+
+def _detached_json(monkeypatch, sample, raw, stdout):
+    from researchclaw.experiment.sandbox import parse_metrics
+
+    def detached(project_dir, *, run_key, state_root, timeout_sec):
+        out = state_root / run_key
+        out.mkdir(parents=True, exist_ok=True)
+        _write(out / "data_manifest.json", [{"id": "D", "path": str(sample)}])
+        if raw is not None:
+            (out / "results.json").write_bytes(raw)
+        return SandboxResult(0, stdout, "", 5.0, parse_metrics(stdout))
+
+    monkeypatch.setattr("researchclaw.experiment.factory.create_sandbox",
+                        lambda *args: SimpleNamespace(run_project_detached=detached))
+
+
+@pytest.mark.parametrize(("raw", "stdout"), [
+    (None, "score: 1"),
+    (b"{", "score: 1"),
+    (b"[]", "score: 1"),
+    (b'{"extra": 2}', "score: 1"),
+    (b'{"score": true}', "score: 1"),
+    (b'{"score": NaN}', "score: 1"),
+    (b'{"score": 1e999}', "score: 1"),
+    (b'{"score": 2, "score": 1}', "score: 1"),
+    (b'{"score": 2, "metrics": {"score": 1}}', "score: 2"),
+    (b'{"other": {"score": 1}}', "score: 1"),
+    (b'{"B": {"score": 1}}', "score: 1"),
+    (b'{"score": 2}', "score: 1"),
+    (b'{"metrics": {"score": 2}}', 'METRICS {"score": 1}'),
+    (b'{"P": {"score": 2}, "B": {"score": 1}}', "score: 1"),
+    (b'{"P": {"score": 2}}', "P/score: 1"),
+    (b'{"P": {"score": 2}}', "condition=P score: 1"),
+    (b'{"conditions": {"P": {"score": 2}}}', 'METRICS {"metrics": {"score": 1}}'),
+])
+def test_campaign_cannot_promote_unverified_stdout(tmp_path, monkeypatch, raw, stdout):
+    run, sample, cfg, plan, node = _fixture(tmp_path, monkeypatch, campaign=True)
+    _detached_json(monkeypatch, sample, raw, stdout)
+    stage = run / "stage-12"
+    result = _execution._execute_experiment_run(stage, run, cfg, AdapterBundle())
+    assert result.status == StageStatus.FAILED and "results.json" in result.error
+    tree = ec._tree(run, cfg)
+    assert not tree.node(node)["gates"]["formal"]["ok"] and not tree.best()
+    assert not (stage / "runs/results.json").exists()
+    assert json.loads((stage / "runs/run-1.json").read_text())["metrics"] == {}
+
+
+def test_campaign_result_is_bound_to_the_exact_formal_json(tmp_path, monkeypatch):
+    import hashlib
+    from researchclaw.pipeline.experiment_tree import result_path
+
+    run, sample, cfg, plan, node = _fixture(tmp_path, monkeypatch, campaign=True)
+    raw = b'{"conditions": {"B": {"score": 5}, "P": {"score": 2}}, "trials": [3,1]}\n'
+    _detached_json(monkeypatch, sample, raw, 'METRICS {"score": 2}\ncondition=B score: 5')
+    stage = run / "stage-12"
+    result = _execution._execute_experiment_run(stage, run, cfg, AdapterBundle())
+    assert result.status == StageStatus.DONE
+    tree = ec._tree(run, cfg)
+    best = tree.best()
+    stored = result_path(run, node)
+    for record in (best, tree.node(node)):
+        assert record["metric"] == 2 and record["metric_key"] == "score"
+        assert record["results_sha256"] == hashlib.sha256(raw).hexdigest()
+        assert record["results_path"] == stored.relative_to(run).as_posix()
+    assert (stage / "runs/results.json").read_bytes() == raw
+    run1 = json.loads((stage / "runs/run-1.json").read_text())
+    assert run1["results_sha256"] == best["results_sha256"]
+    assert run1["metrics"] == {"conditions/B/score": 5, "conditions/P/score": 2}
+    stored.write_bytes(raw + b" ")
+    assert not tree.best()
+    assert not tree.promote(node)[0]
+    stored.write_bytes(raw)
+    assert tree.best()
+    _write(tree.best_path, {**best, "metric": 9})
+    assert not tree.best()
+
+
+def test_campaign_foreground_result_is_archived_for_later_verification(tmp_path, monkeypatch):
+    from researchclaw.pipeline.experiment_tree import result_path
+    run, sample, cfg, plan, node = _fixture(tmp_path, monkeypatch, campaign=True)
+    stage = run / "stage-12"
+    result = _execution._execute_experiment_run(stage, run, cfg, AdapterBundle())
+    assert result.status == StageStatus.DONE
+    assert result_path(run, node).read_bytes() == (stage / "runs/results.json").read_bytes()
+    assert ec._tree(run, cfg).best()["metric"] == 2
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_campaign_round_rejects_conflicting_stdout(tmp_path, monkeypatch, conflict):
+    from researchclaw.research_loop.round import Round
+    run, sample, cfg, plan, node = _fixture(tmp_path, monkeypatch, campaign=True)
+    tree = ec._tree(run, cfg)
+    round_ = Round(1, run_dir=run, config=cfg, llm=None, charter={"primary_metric": {"key": "score"}},
+                   spec={}, exec_plan=plan, plan_text="", tree=tree, final_round=False)
+    accepted = json.loads((run / "stage-10/execution_acceptance.json").read_text())
+    _write(round_.dir / "execution_acceptance.json", accepted)
+    _detached_json(monkeypatch, sample, b'{"metrics": {"score": 2}}', "score: 1" if conflict else "")
+    metrics, failure, project, result = round_._formal(node)
+    assert bool(failure) == conflict
+    assert bool(tree.best()) != conflict
+    if conflict:
+        assert "stdout" in failure and metrics == {}
+    else:
+        assert tree.best()["metric"] == 2 and tree.best()["results_sha256"]
+
+
+def test_unknown_single_metric_requires_no_declared_methods():
+    from researchclaw.pipeline.experiment_tree import primary_value
+    assert primary_value({"other/score": 7}, "score", {"proposed_methods": ["P"], "baselines": ["B"]}) is None
+    assert primary_value({"other/score": 7}, "score", {"baselines": ["B"]}) is None
+    assert primary_value({"other/score": 7}, "score", {}) == 7
+
+
+
+def test_non_campaign_legacy_result_still_accepts_stdout(tmp_path, monkeypatch):
+    run, sample, cfg, plan, node = _fixture(tmp_path, monkeypatch)
+    _detached_json(monkeypatch, sample, None, "score: 2")
+    stage = run / "stage-12"
+    result = _execution._execute_experiment_run(stage, run, cfg, AdapterBundle())
+    assert result.status == StageStatus.DONE
+    assert ec._tree(run, cfg).best()["metric"] == 2
+    assert json.loads((stage / "runs/results.json").read_text())["source"] == "stdout_parsed"
