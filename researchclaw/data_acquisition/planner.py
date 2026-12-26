@@ -250,6 +250,8 @@ catalogue_history 是宿主实测的历次目录摘要，只有完全相同参�
             from researchclaw.worker.execution import load_job_config
             config = load_job_config(read_job(run_dir))
             from researchclaw.data_acquisition.sources import preview_processed
+            proposal["review_scope"] = "acquisition_v2"
+            proposal.pop("product_probe", None)
             proposal.pop("product_schema_preview", None)
             previews = {}
             for idx, request in enumerate(proposal["acquisitions"]):

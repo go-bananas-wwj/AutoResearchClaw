@@ -118,7 +118,7 @@ def build_spec(plan: dict, brief: dict, resources: dict, *, metric_key: str, met
         "datasets": execution.get("datasets") or [],
         "real_data": [d for d in resources.get("real_data", [])],
         "method_requirements": requirements,
-        **{k: plan[k] for k in ("benchmark_protocol", "protocol_review") if k in plan},
+        **{k: plan[k] for k in ("benchmark_protocol", "protocol_review", "protocol_actions") if k in plan},
         "baselines": plan.get("baselines"),
         "ablations": plan.get("ablations"),
         "entrypoint": plan.get("entrypoint") or "main.py",

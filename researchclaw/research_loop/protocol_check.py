@@ -51,7 +51,7 @@ def _approved(run_dir: Path) -> tuple[dict, dict]:
     if not isinstance(benchmark, (dict, list, str)) or not benchmark or not str(benchmark).strip():
         raise ValueError("委托项目缺少 benchmark_protocol")
     payload = protocol_review.materials(run_dir, plan)
-    key = fingerprint([protocol_review.SYSTEM + protocol_review.PRE_ACQUISITION, payload])
+    key = fingerprint([protocol_review.instructions_for(payload), payload])
     receipt = _object(run_dir / "protocol_reviews" / key / "review.json")
     # Earlier delegated plans did not embed the receipt. Only the original
     # server-owned review for these exact sources can be used in that case.

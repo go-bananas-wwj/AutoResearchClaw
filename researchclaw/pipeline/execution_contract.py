@@ -49,6 +49,10 @@ def confirmed_method(run_dir: Path, plan: dict) -> dict:
             if proposal.get("protocol_review", {}).get("verdict") == "proceed":
                 source["benchmark_protocol"] = proposal["benchmark_protocol"]
                 source["protocol_review"] = proposal["protocol_review"]
+                if proposal.get("review_scope") == "acquisition_v2":
+                    report = proposal["protocol_review"]
+                    source["required_protocol_actions"] = {"stop_rule": report["stop_rule"],
+                        **{f"issue-{i}": issue for i, issue in enumerate(report["issues"], 1)}}
         return source
     return plan
 
@@ -278,6 +282,18 @@ def _plan_chat(llm: Any, system: str, user: str, max_tokens: int, *, soft: bool 
         raise ExecutionContractError(f"规划模型调用未完成：{exc}") from exc
 
 
+def _protocol_errors(plan: dict, source: dict) -> list[str]:
+    required = source.get("required_protocol_actions")
+    if not required:
+        return []
+    actions = plan.get("protocol_actions")
+    if not isinstance(actions, dict) or set(actions) != set(required):
+        return ["protocol_actions 必须逐项覆盖且仅覆盖：" + ", ".join(required)]
+    return [f"{key}: 须冻结实施细节、正式证据字段和拒绝条件" for key, action in actions.items()
+            if not isinstance(action, dict) or not all(isinstance(action.get(field), str) and action[field].strip()
+                for field in ("procedure", "result_key", "reject_if"))]
+
+
 def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
     ensure_real_data(config, run_dir, llm)
     resources = measure_resources(config, run_dir)
@@ -306,7 +322,10 @@ def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
     advice = repair_advice(run_dir, 9)
     if advice:
         errors = [*errors, advice]
-    for attempt in range(config.experiment.execution_check.max_plan_repairs + 1):
+    attempts = config.experiment.execution_check.max_plan_repairs + 1
+    if source.get("required_protocol_actions"):
+        attempts = max(attempts, 5)
+    for attempt in range(attempts):
         emit("plan", f"编写可执行实验计划 · 第 {attempt+1} 轮", run_dir=run_dir,
              phase="planning", status="running", model=config.llm.primary_model)
         try:
@@ -316,6 +335,13 @@ def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
 必须执行 benchmark_protocol 和 protocol_review 的数据门槛、独立验证和停止条件。
 将各条件写成可测方法要求，正式 results.json 须给出逐条实际数值和通过状态，无法验证时停止并保留原因。
 不要将预审通过理解成效果已验证。宿主原样加入预审要求，不要复制长篇输入。"""
+            if source.get("required_protocol_actions"):
+                instruction += """
+数据获取获准不等于方法通过。required_protocol_actions 的每一个键（含 stop_rule）对应
+protocol_actions 中同名一项，值为 {"procedure":"已冻结的具体定义、参数、实施或量化核验步骤",
+"result_key":"正式结果中报告该实测检查的字段路径","reject_if":"明确拒绝条件"}。不可列为未来工作。
+implementation 意见现在冻结解决，empirical 意见规定实测程序、独立性与失败条件。不得用模拟或占位符替代。
+涉及多项细节时用同一结构化结果对象逐项报告，反映到 method_requirements 及其 acceptance_test。"""
             response = _plan_chat(llm, instruction, json.dumps(
                 {"confirmed_method": source, "original_plan": original, "current_plan": plan,
                  "measured_resources": resources, "previous_errors": errors,
@@ -338,6 +364,7 @@ def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
                 spec = build_spec(plan, source, resources, metric_key=config.experiment.metric_key,
                                   metric_direction=config.experiment.metric_direction)
                 errors += validate_spec(spec, plan)
+                errors += _protocol_errors(plan, source)
         except (ValueError, TypeError) as exc:
             errors = [str(exc)]
         write_json(run_dir / "stage-09" / f"execution_plan_review_{next_index+attempt}.json",
@@ -350,6 +377,8 @@ def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
             # every confirmed scientific mechanism survived scope reduction.
             review = _plan_chat(llm, """核对确认方法与实施计划。逐项检查核心机制和终点是否被偷换/遗漏，
 资源和数据文字是否与实测值一致。允许如实标注的合成 pilot，但不得声称已验证真实场景。
+如有 required_protocol_actions，逐条审查 protocol_actions 是否充分落实到可执行计划，须解决每项 implementation，
+对每项 empirical 和 stop_rule 规定能复现的量化检测和失败标准。此类委托不能降为模拟 pilot，缺失均阻断。
 如有 protocol_review，必须把预审实测门槛、参考独立性和停止条件作为必需终点；仅原样列出、无具体检验步骤视为遗漏。
 确认材料可以保留原长期研究目标与预算；只核对本轮计划预算，不要求篡改历史确认材料。
 这是实施可行性与方法覆盖检查，不是论文发表或新颖性审查。

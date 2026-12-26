@@ -244,3 +244,19 @@ def test_redirect_refreshes_lineage_even_when_last_plan_was_not_submitted(tmp_pa
     assert new["availability"]["parent"] == run.name
     assert new["revision"] == 2 and not new["run_id"]
     assert service.snapshot(data["session_id"])["run_id"] == run.name
+
+
+def test_acquisition_allows_conditions_but_requires_pre_run_actions():
+    from researchclaw.research_loop.protocol_review import validate, instructions_for, ACQUISITION
+    from researchclaw.pipeline.execution_contract import _protocol_errors
+    payload = {"protocol": {"review_scope": "acquisition_v2", "source": "a real sample"}}
+    issue = {"severity": "empirical", "problem": "coverage", "test": "measure", "evidence": "real sample"}
+    report = {"verdict": "proceed", "issues": [issue], "assessment": "inspect", "stop_rule": "no support"}
+    assert instructions_for(payload) == ACQUISITION
+    assert validate(report, payload) == ""
+    assert validate({**report, "issues": [{**issue, "severity": "major"}]}, payload)
+    source = {"required_protocol_actions": {"issue-1": issue, "stop_rule": "no support"}}
+    assert _protocol_errors({}, source)
+    action = {"procedure": "count", "result_key": "count", "reject_if": "empty"}
+    assert _protocol_errors({"protocol_actions": {"issue-1": action}}, source)
+    assert not _protocol_errors({"protocol_actions": {"issue-1": action, "stop_rule": action}}, source)
