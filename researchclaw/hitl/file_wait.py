@@ -17,6 +17,7 @@ import logging
 import time
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from researchclaw.hitl.intervention import (
     HumanAction,
@@ -44,9 +45,13 @@ def write_response(hitl_dir: Path, human_input: HumanInput) -> Path:
     """Write a response file (used by ``attach``, ``approve``, etc)."""
     hitl_dir.mkdir(parents=True, exist_ok=True)
     path = hitl_dir / "response.json"
-    path.write_text(
-        json.dumps(human_input.to_dict(), indent=2), encoding="utf-8"
-    )
+    # Publish only complete decisions, even when a worker is already polling.
+    pending = hitl_dir / f".response-{uuid4().hex}.tmp"
+    try:
+        pending.write_text(json.dumps(human_input.to_dict(), indent=2), encoding="utf-8")
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
     return path
 
 
@@ -66,14 +71,16 @@ def poll_for_response(
     Args:
         hitl_dir: The hitl/ directory under run_dir.
         poll_interval_sec: How often to check (default 2s).
-        timeout_sec: Max wait time (default 24h).
+        timeout_sec: Max wait time (default 24h). Zero waits until response or cancellation.
         auto_proceed_on_timeout: If True, auto-approve on timeout.
 
     Returns:
         HumanInput from the response file.
     """
     response_path = hitl_dir / "response.json"
-    deadline = time.monotonic() + timeout_sec
+    from researchclaw.worker.jobs import cancel_requested
+
+    deadline = None if timeout_sec == 0 else time.monotonic() + timeout_sec
 
     logger.info(
         "Polling for response at %s (timeout=%ds)",
@@ -84,11 +91,15 @@ def poll_for_response(
     consecutive_errors = 0
     max_consecutive_errors = 5
 
-    while time.monotonic() < deadline:
+    while deadline is None or time.monotonic() < deadline:
+        if cancel_requested(hitl_dir.parent):
+            return HumanInput(action=HumanAction.ABORT, message="run cancelled")
         # Atomic read attempt — skip exists() check to avoid TOCTOU race
         try:
             raw = response_path.read_text(encoding="utf-8")
             data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("Expected a response object")
             human_input = HumanInput.from_dict(data)
             # Clean up response file after reading
             response_path.unlink(missing_ok=True)
@@ -107,7 +118,7 @@ def poll_for_response(
             response_path.unlink(missing_ok=True)
             if consecutive_errors >= max_consecutive_errors:
                 logger.error("Too many invalid response files — aborting poll")
-                break
+                return HumanInput(action=HumanAction.ABORT, message="invalid responses")
         except OSError:
             pass  # File access issue — retry
 

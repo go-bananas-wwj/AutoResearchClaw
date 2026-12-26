@@ -61,6 +61,34 @@ class TestFileWait:
         data = json.loads(path.read_text())
         assert data["action"] == "approve"
 
+    def test_wait_across_days(self, tmp_path, monkeypatch):
+        hitl = tmp_path / "hitl"
+        clock = [0]
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+        def advance(_):
+            clock[0] += 172800
+            write_response(hitl, HumanInput(action=HumanAction.REJECT))
+
+        monkeypatch.setattr(time, "sleep", advance)
+        result = poll_for_response(hitl, timeout_sec=0)
+        assert result.action == HumanAction.REJECT
+
+    def test_stop_while_waiting(self, tmp_path, monkeypatch):
+        from researchclaw.worker.jobs import request_cancel
+
+        monkeypatch.setattr(time, "sleep", lambda _: request_cancel(tmp_path))
+        result = poll_for_response(tmp_path / "hitl", timeout_sec=0)
+        assert result.action == HumanAction.ABORT
+        assert result.message == "run cancelled"
+
+    def test_invalid_responses_never_auto_approve(self, tmp_path, monkeypatch):
+        hitl = tmp_path / "hitl"
+        hitl.mkdir()
+        monkeypatch.setattr(time, "sleep", lambda _: (hitl / "response.json").write_text("[]"))
+        result = poll_for_response(hitl, timeout_sec=1, auto_proceed_on_timeout=True)
+        assert result.action == HumanAction.ABORT
+
     def test_poll_finds_existing_response(self, tmp_path: Path) -> None:
         hitl_dir = tmp_path / "hitl"
         write_response(hitl_dir, HumanInput(action=HumanAction.APPROVE))

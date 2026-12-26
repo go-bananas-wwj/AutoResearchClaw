@@ -116,7 +116,7 @@ hitl:
     on_quality_drop: true
     channels: ["terminal"]
   timeouts:
-    default_human_timeout_sec: 86400
+    default_human_timeout_sec: 0  # 文件门控等待人工回复或主动停止，跨天不自动中止
     auto_proceed_on_timeout: false
 
 server:
