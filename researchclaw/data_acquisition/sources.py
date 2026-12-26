@@ -13,11 +13,12 @@ jobs instead of paying twice.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -45,6 +46,23 @@ class Context:
     should_stop: Callable[[], bool]
     emit: Callable[[str, str], None]
     poll_sec: float = 300.0
+    estimate: dict[str, Any] | None = None
+    submitted_pairs: set[tuple[str, str, str]] = field(default_factory=set)
+    file_ids: set[str] = field(default_factory=set)
+
+    def check_stop(self) -> None:
+        if self.should_stop():
+            raise InterruptedError("运行已被停止")
+
+    def register(self, entry_id: str, path: Path, **metadata: Any) -> None:
+        """Count only files associated with this request, including verified cache hits."""
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"数据文件缺失或为空：{entry_id}")
+        previous = self.manifest.get(entry_id)
+        if not previous or previous.get("path") != str(path.relative_to(self.manifest.root)):
+            self.manifest.add_file(entry_id, path, **metadata)
+        # Preserve the recorded hash on reuse. Manifest.verify checks it again.
+        self.file_ids.add(entry_id)
 
 
 def _sleep(ctx: Context, seconds: float) -> None:
@@ -124,13 +142,20 @@ class Hyp3:
             self._all = found
         return self._all
 
-    def submit(self, name: str, pairs: list[tuple[str, str]], looks: str) -> None:
+    def submit(self, name: str, pairs: list[tuple[str, str]], looks: str,
+               *, should_stop: Callable[[], bool],
+               on_submitted: Callable[[list[tuple[str, str]]], None] | None = None) -> None:
         for start in range(0, len(pairs), 100):
+            chunk = pairs[start:start + 100]
             batch = [{"job_type": "INSAR_ISCE_BURST", "name": name,
-                      "job_parameters": {"granules": list(p), "looks": looks}} for p in pairs[start:start + 100]]
+                      "job_parameters": {"granules": list(p), "looks": looks}} for p in chunk]
+            if should_stop():
+                raise InterruptedError("运行已被停止")
             resp = self.http.post(f"{HYP3}/jobs", json={"jobs": batch}, timeout=300)
             if resp.status_code >= 400:
                 raise RuntimeError(f"HyP3 提交失败 HTTP {resp.status_code}: {resp.text[:500]}")
+            if on_submitted:
+                on_submitted(chunk)
 
     def credits(self) -> int:
         resp = self.http.get(f"{HYP3}/user", timeout=60)
@@ -156,38 +181,79 @@ class AsfInsarBurst:
     def estimate(self, params: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
         plan = self.plan(params, target)
         pairs = sum(len(v["pairs"]) for v in plan.values())
-        return {"bursts": {b: {"scenes": len(v["scenes"]), "pairs": len(v["pairs"])} for b, v in plan.items()},
+        return {"bursts": {b: {"scenes": len(v.get("scenes", [])), "pairs": len(v["pairs"]),
+                               "granule_pairs": [list(p) for p in v["pairs"]]} for b, v in plan.items()},
+                "looks": params.get("looks", "10x2"),
                 "credits": pairs, "gb": round(pairs * 0.025, 2)}
+
+    def _selection(self, params: dict[str, Any], ctx: Context) -> dict[tuple[str, str], str]:
+        # Standalone callers may prepare a context directly. The planner always
+        # supplies its validated estimate, including on a resumed execution.
+        if ctx.estimate is None:
+            ctx.estimate = self.estimate(params, ctx.target)
+        if ctx.estimate.get("looks") != params.get("looks", "10x2"):
+            raise ValueError("HyP3 处理参数与检索估算不一致，请重新预审")
+        wanted = {}
+        for burst, item in ctx.estimate.get("bursts", {}).items():
+            pairs = item.get("granule_pairs") or []
+            if len(pairs) != item.get("pairs"):
+                raise ValueError("HyP3 缺少已估算的完整影像对清单，请重新预审")
+            for pair in pairs:
+                if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(g, str) and g for g in pair):
+                    raise ValueError("HyP3 影像对格式无效")
+                wanted[tuple(pair)] = burst
+        if not wanted or len(wanted) != ctx.estimate.get("credits"):
+            raise ValueError("HyP3 影像对清单为空或与预审预算不一致")
+        return wanted
 
     def submit(self, params: dict[str, Any], ctx: Context) -> None:
         """Phase 1 (all targets before any waiting): submit missing HyP3 jobs."""
-        self.acquire(params, ctx, submit_only=True)
-
-    def acquire(self, params: dict[str, Any], ctx: Context, *, submit_only: bool = False) -> dict[str, Any]:
+        ctx.check_stop()
         looks = params.get("looks", "10x2")
-        plan = self.plan(params, ctx.target)
+        wanted = self._selection(params, ctx)
+        # Acknowledged submissions survive a stage archive. A temporary hole
+        # in the remote list is not authorization to pay for the pair again.
+        receipts = ctx.manifest.manifest_dir / "hyp3_submissions.jsonl"
+        if not ctx.submitted_pairs and receipts.is_file():
+            for line in receipts.read_text(encoding="utf-8").splitlines():
+                saved = json.loads(line)
+                ctx.submitted_pairs.update((saved["looks"], *p) for p in saved["pairs"])
+
+        def record(chunk: list[tuple[str, str]]) -> None:
+            receipts.parent.mkdir(parents=True, exist_ok=True)
+            with receipts.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({"looks": looks, "pairs": chunk, "at": time.time()}) + "\n")
+            ctx.submitted_pairs.update((looks, *pair) for pair in chunk)
+
+        if all((looks, *pair) in ctx.submitted_pairs for pair in wanted):
+            return
         hyp3 = Hyp3(earthdata_token())
         known = {tuple(j["job_parameters"]["granules"]): j for j in hyp3.all_jobs()
                  if j.get("status_code") != "FAILED" and j["job_parameters"].get("looks", "20x4") == looks}
-        for burst, item in plan.items():
-            missing = [p for p in item["pairs"] if tuple(p) not in known]
-            if missing:
-                if hyp3.credits() < len(missing):
-                    raise RuntimeError(f"HyP3 credits 不足：{burst} 需要 {len(missing)}")
-                hyp3.submit(f"rc-{burst}", missing, looks)
-                ctx.emit("提交 HyP3 处理", f"{burst}：{len(missing)} 对")
-        if submit_only:
-            return {}
-        wanted = {tuple(p): burst for burst, item in plan.items() for p in item["pairs"]}
-        if not wanted:
-            raise ValueError("HyP3 未检索到有效影像对")
+        pending: dict[str, list[tuple[str, str]]] = {}
+        for pair, burst in wanted.items():
+            if pair not in known and (looks, *pair) not in ctx.submitted_pairs:
+                pending.setdefault(burst, []).append(pair)
+        for burst, missing in pending.items():
+            ctx.check_stop()
+            if hyp3.credits() < len(missing):
+                raise RuntimeError(f"HyP3 credits 不足：{burst} 需要 {len(missing)}")
+            ctx.check_stop()
+            hyp3.submit(f"rc-{burst}", missing, looks, should_stop=ctx.should_stop, on_submitted=record)
+            ctx.emit("提交 HyP3 处理", f"{burst}：{len(missing)} 对")
+
+    def acquire(self, params: dict[str, Any], ctx: Context) -> dict[str, Any]:
+        """Phase 2 only collects the reviewed pairs. Delayed listings cannot trigger another purchase."""
+        ctx.check_stop()
+        looks = params.get("looks", "10x2")
+        wanted = self._selection(params, ctx)
+        hyp3 = Hyp3(earthdata_token())
         collected = set()
         stalled = 0
-        previous = None
+        high_water = {}
         priority = {"SUCCEEDED": 3, "RUNNING": 2, "PENDING": 1}
         while True:
-            if ctx.should_stop():
-                raise InterruptedError("运行已被停止")
+            ctx.check_stop()
             jobs = {}
             for candidate in hyp3.all_jobs(refresh=True):
                 params_used = candidate["job_parameters"]
@@ -198,9 +264,9 @@ class AsfInsarBurst:
                 if priority.get(candidate["status_code"], 0) > priority.get(jobs.get(pair, {}).get("status_code"), -1):
                     jobs[pair] = candidate
             counts: dict[str, int] = {}
+            progressed = False
             for pair in wanted:
-                if ctx.should_stop():
-                    raise InterruptedError("运行已被停止")
+                ctx.check_stop()
                 job = jobs.get(pair)
                 status = job["status_code"] if job else "UNLISTED"
                 if status == "SUCCEEDED" and pair not in collected:
@@ -211,12 +277,15 @@ class AsfInsarBurst:
                     else:
                         status = "INCOMPLETE"
                 counts[status] = counts.get(status, 0) + 1
+                rank = priority.get(status, 0)
+                if rank > high_water.get(pair, -1):
+                    high_water[pair] = rank
+                    progressed = True
             ctx.manifest.save()
             ctx.emit("HyP3 进度", str(counts))
             if len(collected) == len(wanted):
                 return {"pairs": len(wanted), "counts": counts}
-            stalled = stalled + 1 if counts == previous else 0
-            previous = counts
+            stalled = 0 if progressed else stalled + 1
             if stalled >= 36 or (stalled >= 2 and not any(k in counts for k in ("PENDING", "RUNNING"))):
                 raise RuntimeError(f"HyP3 影像对未收齐：{len(collected)}/{len(wanted)}，{counts}")
             _sleep(ctx, min(ctx.poll_sec, 60))
@@ -249,11 +318,11 @@ class AsfInsarBurst:
             zpath.unlink(missing_ok=True)
         for path in sorted(product_dir.iterdir()):
             entry_id = f"{ctx.target['id']}/{burst}/{pair_id}/{path.name}"
-            if path.name != ".complete" and entry_id not in ctx.manifest:
-                ctx.manifest.add_file(entry_id, path, source_url=info["url"], kind="insar_product",
-                                      license="Contains modified Copernicus Sentinel data; ASF HyP3",
-                                      target=ctx.target["id"], burst=burst, granules=list(pair),
-                                      hyp3_job_id=job["job_id"], looks=looks)
+            if path.name.endswith(INSAR_KEEP):
+                ctx.register(entry_id, path, source_url=info["url"].split("?")[0], kind="insar_product",
+                             license="Contains modified Copernicus Sentinel data; ASF HyP3",
+                             target=ctx.target["id"], burst=burst, granules=list(pair),
+                             hyp3_job_id=job["job_id"], looks=looks)
         return any(p.stat().st_size > 0 for p in product_dir.glob("*.tif"))
 
 
@@ -279,24 +348,45 @@ class PlanetaryComputer:
         if params.get("collection") not in collections:
             raise ValueError(f"Planetary Computer 不存在集合 {params.get('collection')!r}")
         items = self._items(params, target)
-        return {"items": len(items), "credits": 0, "gb": round(len(items) * 0.05, 2)}
+        if not items:
+            raise ValueError("STAC 未检索到符合条件的条目")
+        asset = params.get("asset", "data")
+        selected = {}
+        for item in items:
+            key = item.get("id")
+            href = (item.get("assets", {}).get(asset) or {}).get("href")
+            if (not key or key in selected or item.get("collection", params["collection"]) != params["collection"]
+                    or not isinstance(href, str) or not href.startswith("https://")):
+                raise ValueError(f"STAC 条目 {key!r} 重复、集合不符或缺少有效资产 {asset!r}")
+            # Only the public asset identity belongs in proposals and receipts.
+            selected[key] = href.partition("?")[0]
+        return {"items": len(selected), "credits": 0, "gb": round(len(selected) * 0.05, 2),
+                "collection": params["collection"], "asset": asset, "assets": selected}
 
     def acquire(self, params: dict[str, Any], ctx: Context) -> dict[str, Any]:
+        ctx.check_stop()
         collection, asset = params["collection"], params.get("asset", "data")
-        token = requests.get(f"{PC_SAS}/{collection}", timeout=60).json()["token"]
-        items = self._items(params, ctx.target)
-        for item in items:
-            href = item["assets"][asset]["href"]
-            dest = ctx.base / "shared" / "stac" / collection / Path(href.split("?")[0]).name
-            entry_id = f"{ctx.target['id']}/{collection}/{item['id']}"
-            if entry_id in ctx.manifest and dest.is_file():
-                continue
-            if ctx.should_stop():
-                raise InterruptedError("运行已被停止")
-            fetch(f"{href}?{token}", dest)
-            ctx.manifest.add_file(entry_id, dest, source_url=href, kind="stac_asset", target=ctx.target["id"],
-                                  license=f"see Planetary Computer collection {collection}", collection=collection,
-                                  item=item["id"])
+        if ctx.estimate is None:
+            ctx.estimate = self.estimate(params, ctx.target)
+        items = ctx.estimate.get("assets")
+        if (not items or len(items) != ctx.estimate.get("items") or ctx.estimate.get("asset") != asset
+                or ctx.estimate.get("collection") != collection):
+            raise ValueError("STAC 资产清单为空或与检索估算不一致，请重新预审")
+        token = None
+        for item_id, href in items.items():
+            ctx.check_stop()
+            # Different assets and items can share a basename. Never let one stand in for another.
+            identity = hashlib.sha256(f"{item_id}\0{asset}\0{href}".encode()).hexdigest()
+            dest = ctx.base / "shared" / "stac" / collection / identity / Path(href).name
+            entry_id = f"{ctx.target['id']}/{collection}/{item_id}/{asset}"
+            if not dest.is_file():
+                if token is None:
+                    token = requests.get(f"{PC_SAS}/{collection}", timeout=60).json()["token"]
+                ctx.check_stop()
+                fetch(f"{href}?{token}", dest)
+            ctx.register(entry_id, dest, source_url=href, kind="stac_asset", target=ctx.target["id"],
+                         license=f"see Planetary Computer collection {collection}", collection=collection,
+                         item=item_id, asset=asset)
             ctx.manifest.save()
         return {"items": len(items)}
 
@@ -314,15 +404,16 @@ class HttpFile:
         return {"credits": 0, "gb": round(size / 1e9, 3)}
 
     def acquire(self, params: dict[str, Any], ctx: Context) -> dict[str, Any]:
+        ctx.check_stop()
         url = params["url"]
         name = params.get("filename") or Path(url.split("?")[0]).name or "download"
         dest = ctx.base / "shared" / "http" / hashlib.sha256(url.encode()).hexdigest()[:16] / name
         entry_id = f"{ctx.target['id']}/http/{dest.parent.name}/{name}"
         if entry_id not in ctx.manifest or not dest.is_file():
             fetch(url, dest)
-            ctx.manifest.add_file(entry_id, dest, source_url=url, kind="http_file", target=ctx.target["id"],
-                                  license=params.get("license", "unspecified"))
-            ctx.manifest.save()
+        ctx.register(entry_id, dest, source_url=url, kind="http_file", target=ctx.target["id"],
+                     license=params.get("license", "unspecified"))
+        ctx.manifest.save()
         return {"files": 1}
 
 

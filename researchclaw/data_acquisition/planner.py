@@ -19,6 +19,7 @@ files are stored once under ``<base>/shared`` and listed per run in
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -82,15 +83,67 @@ def fulltext(run_dir: Path, paper_id: str) -> str:
     return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
 
 
+def _selection_hash(request: dict, target: dict, estimate: dict) -> str:
+    payload = json.dumps([request, target, estimate], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _selection_summary(estimate: dict, key: str) -> dict:
+    summary = {**estimate, "selection_sha256": key}
+    summary.pop("assets", None)
+    if "bursts" in summary:
+        summary["bursts"] = {burst: {k: v for k, v in row.items() if k != "granule_pairs"}
+                             for burst, row in summary["bursts"].items()}
+    return summary
+
+
+def _selection_receipt(run_dir: Path, request: dict, target: dict, estimate: dict) -> dict:
+    """Keep large catalogue selections on disk. Review sees counts and their binding hash."""
+    key = _selection_hash(request, target, estimate)
+    if "bursts" in estimate or "assets" in estimate:
+        path = run_dir / "stage-09" / "catalogue" / f"{key}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(estimate, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    return _selection_summary(estimate, key)
+
+
+def _load_selection(run_dir: Path, request: dict, target: dict, receipt: dict) -> dict:
+    key = receipt.get("selection_sha256")
+    if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{64}", key):
+        raise ValueError("缺少检索凭证，请重新预审")
+    estimate = {k: v for k, v in receipt.items() if k != "selection_sha256"}
+    if _selection_hash(request, target, estimate) == key:
+        return estimate  # Small estimates are stored inline.
+    if "bursts" in receipt or "asset" in receipt:
+        path = run_dir / "stage-09" / "catalogue" / f"{key}.json"
+        try:
+            estimate = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            # Recovery may have archived the snapshot. Only an identical new
+            # search can reuse the old authorization, even at the same cost.
+            tool = REGISTRY[request["tool"]]
+            estimate = tool.estimate(request.get("params") or {}, target)
+            if _selection_hash(request, target, estimate) == key:
+                _selection_receipt(run_dir, request, target, estimate)
+    if _selection_hash(request, target, estimate) != key or _selection_summary(estimate, key) != receipt:
+        raise ValueError("检索凭证与已核验的数据选择不符，请重新预审")
+    return estimate
+
+
 def validate(plan: Any, run_dir: Path, budget: dict[str, float]) -> tuple[list[str], dict[str, Any]]:
     """Return (errors, estimates); estimates come from real catalogue queries."""
     errors: list[str] = []
     estimates: dict[str, Any] = {}
     if not isinstance(plan, dict):
         return ["数据方案不是 JSON 对象"], estimates
-    targets = {t.get("id"): t for t in plan.get("targets") or [] if isinstance(t, dict)}
+    raw_targets = plan.get("targets") or []
+    targets = {t.get("id"): t for t in raw_targets if isinstance(t, dict) and isinstance(t.get("id"), str)}
     if not targets:
         errors.append("缺少研究对象 targets")
+    elif len(targets) != len(raw_targets):
+        errors.append("targets 每项须为具有唯一字符串 id 的对象")
     for tid, t in targets.items():
         if not tid or not re.fullmatch(r"[a-z0-9_-]{1,40}", str(tid)):
             errors.append(f"target id 无效：{tid!r}")
@@ -121,10 +174,15 @@ def validate(plan: Any, run_dir: Path, budget: dict[str, float]) -> tuple[list[s
             if km < sep:
                 errors.append(f"{a} 与 {b} 相距约 {km:.2f} km（< {sep} km），不能作为独立研究对象；合并或换成其他对象")
     credits = gb = 0.0
-    acquisitions = [a for a in plan.get("acquisitions") or [] if isinstance(a, dict)]
-    if not acquisitions:
+    acquisitions = plan.get("acquisitions")
+    if not isinstance(acquisitions, list) or not acquisitions:
         errors.append("缺少 acquisitions")
+        acquisitions = []
     for i, acq in enumerate(acquisitions):
+        if (not isinstance(acq, dict) or not isinstance(acq.get("tool"), str)
+                or not isinstance(acq.get("target"), str) or not isinstance(acq.get("params", {}), dict)):
+            errors.append(f"acquisitions[{i}]: 须指定工具名、目标编号及有效参数对象")
+            continue
         tool = REGISTRY.get(acq.get("tool"))
         target = targets.get(acq.get("target"))
         if tool is None:
@@ -138,7 +196,7 @@ def validate(plan: Any, run_dir: Path, budget: dict[str, float]) -> tuple[list[s
         except Exception as exc:  # noqa: BLE001 - catalogue answers are feedback for the model
             errors.append(f"acquisitions[{i}] ({acq['tool']}, {acq['target']}): 参数检索失败：{exc}")
             continue
-        estimates[str(i)] = est
+        estimates[str(i)] = _selection_receipt(run_dir, acq, target, est)
         if est.get("credits", 0) == 0 and acq["tool"] == "asf_insar_burst":
             errors.append(f"acquisitions[{i}]: 该点与时间窗内没有可组对的 Sentinel-1 burst")
         credits += est.get("credits", 0)
@@ -241,9 +299,22 @@ def draft(llm: Any, run_dir: Path, budget: dict[str, float], *, max_rounds: int 
 def execute(plan: dict[str, Any], run_dir: Path, base: Path, *, should_stop: Callable[[], bool],
             emit: Callable[[str, str], None] = lambda *a: None, poll_sec: float = 300.0) -> Path:
     """Acquire everything in the plan; returns the run's manifest dir."""
+    if should_stop():
+        raise InterruptedError("运行已被停止")
     manifest_dir = base / "runs" / run_dir.name
     manifest = Manifest(manifest_dir, files_root=base)
     targets = {t["id"]: t for t in plan["targets"]}
+    contexts = []
+    submitted: set[tuple[str, str, str]] = set()
+    for i, acq in enumerate(plan["acquisitions"]):
+        if should_stop():
+            raise InterruptedError("运行已被停止")
+        target = targets[acq["target"]]
+        estimate = _load_selection(run_dir, acq, target, plan.get("estimates", {}).get(str(i), {}))
+        contexts.append((acq, Context(base, manifest, target, should_stop, emit, poll_sec,
+                                      estimate=estimate, submitted_pairs=submitted)))
+    if not contexts:
+        raise ValueError("没有已核验的数据获取请求")
     # 清单只描述当前方案：早先作废方案的对象条目移除（文件仍在共享库，按需重新登记，不重复下载）
     stale = [e["id"] for e in manifest.data["entries"] if e.get("target") not in targets]
     for entry_id in stale:
@@ -255,17 +326,30 @@ def execute(plan: dict[str, Any], run_dir: Path, base: Path, *, should_stop: Cal
                                site=t["id"], failure_date=t.get("event_date"), claim=ref.get("claim"),
                                quote=ref.get("quote"), location={"lat": t["lat"], "lon": t["lon"]})
     manifest.save()
-    contexts = [(acq, Context(base=base, manifest=manifest, target=targets[acq["target"]], should_stop=should_stop,
-                              emit=emit, poll_sec=poll_sec)) for acq in plan["acquisitions"]]
     # 两阶段：先为所有对象提交远程处理（并行排队），再逐个等待与收集，避免对象之间串行等待
     for acq, ctx in contexts:
+        ctx.check_stop()
         tool = REGISTRY[acq["tool"]]
         if hasattr(tool, "submit"):
             tool.submit(acq.get("params") or {}, ctx)
-    for acq, ctx in contexts:
+    active_files = set()
+    for i, (acq, ctx) in enumerate(contexts):
+        ctx.check_stop()
+        before = {e["id"]: e for e in manifest.data["entries"]}
         REGISTRY[acq["tool"]].acquire(acq.get("params") or {}, ctx)
+        ctx.check_stop()
+        # Third-party tools may register directly through Manifest.add_file().
+        ctx.file_ids.update(e["id"] for e in manifest.data["entries"]
+                            if e.get("path") and e is not before.get(e["id"]))
+        if not ctx.file_ids or any(not (manifest.get(key) or {}).get("bytes") for key in ctx.file_ids):
+            raise RuntimeError(f"acquisitions[{i}] 未取得有效数据文件，不能仅凭参考条目或历史数据通过验收")
+        active_files.update(ctx.file_ids)
         manifest.save()
+    for entry in list(manifest.data["entries"]):
+        if entry.get("path") and entry["id"] not in active_files:
+            manifest.remove(entry["id"])
+    manifest.save()
     report = manifest.verify()
-    if not report["ok"]:
+    if not report["ok"] or not report["files"]:
         raise RuntimeError(f"数据校验失败：缺失 {len(report['missing'])}，哈希不符 {len(report['mismatched'])}")
     return manifest_dir
