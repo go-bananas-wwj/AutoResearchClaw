@@ -53,6 +53,8 @@ def confirmed_method(run_dir: Path, plan: dict) -> dict:
                     report = proposal["protocol_review"]
                     source["required_protocol_actions"] = {"stop_rule": report["stop_rule"],
                         **{f"issue-{i}": issue for i, issue in enumerate(report["issues"], 1)}}
+                    if proposal.get("attrition_audit"):
+                        source["required_protocol_actions"]["attrition_audit"] = proposal["attrition_audit"]
         return source
     return plan
 

@@ -208,13 +208,28 @@ def product_expired(job: dict) -> bool:
         return True
 
 
+def terminal_failures(jobs):
+    """Only explicit failed pairs with no viable or in-flight duplicate."""
+    failed, others = {}, set()
+    for job in jobs:
+        params = job["job_parameters"]
+        key = (params.get("looks", "20x4"), *params["granules"])
+        if job.get("status_code") == "FAILED" and job.get("job_id"):
+            failed[key] = job["job_id"]
+        else:
+            others.add(key)
+    return {key: value for key, value in failed.items() if key not in others}
+
+
 def preview_processed(estimates: dict, lookup: dict) -> dict:
     """Sample a matching product per group. Catalogue counts do not imply valid pixels."""
     if "jobs" not in lookup:
         lookup["jobs"] = {}
         lookup["expired"] = set()
         try:
-            for job in Hyp3(earthdata_token()).all_jobs():
+            remote = Hyp3(earthdata_token()).all_jobs()
+            lookup["terminal_failures"] = terminal_failures(remote)
+            for job in remote:
                 params = job["job_parameters"]
                 key = (params.get("looks", "20x4"), *params["granules"])
                 if product_expired(job):
@@ -232,6 +247,9 @@ def preview_processed(estimates: dict, lookup: dict) -> dict:
                         for v in sorted(variants) if v != estimates["looks"]}
         result[name] = {
             "completed_pairs": len(available),
+            "terminal_failed_pairs": [{"granules": p, "job_id": lookup["terminal_failures"][key]}
+                                      for p in row["granule_pairs"] if
+                                      (key := (estimates["looks"], *p)) in lookup.get("terminal_failures", {})],
             "expired_only": sum((estimates["looks"], *p) in lookup["expired"] and not j
                                 for p, j in zip(row["granule_pairs"], matches)),
             "other_looks_completed": {k: n for k, n in alternatives.items() if n},
@@ -258,7 +276,9 @@ class AsfInsarBurst:
                 "经 ASF HyP3 INSAR_ISCE_BURST 生成地理编码的缠绕相位、"
                 "相干性、解缠相位、连通分量、入射/方位角与 DEM（约 40 m@10x2）。参数：start,end(YYYY-MM-DD，"
                 "2014-10 之后)，directions(ASCENDING/DESCENDING 列表，可选)，full_burst_ids(可选)，"
-                "neighbours(每景与后续 1–3 景组对)，looks('10x2'|'20x4'|'5x1')。每对消耗 1 credit。")
+                "neighbours(每景与后续 1–3 景组对)，looks('10x2'|'20x4'|'5x1')。每对消耗 1 credit。"
+                "仅远端确报 FAILED 时可申请 missing_policy=exclude_terminal_failures，须说明缺失偏差、报告分母、"
+                "重新校验既定独立性与样本门槛。不得按效果选择性删除、把失败当作阴性或放宽原停止条件。")
 
     def plan(self, params: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
         groups = _bursts(params, target)
@@ -267,10 +287,25 @@ class AsfInsarBurst:
 
     def estimate(self, params: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
         plan = self.plan(params, target)
+        exclusions = []
+        if params.get("missing_policy") == "exclude_terminal_failures":
+            failures = terminal_failures(Hyp3(earthdata_token()).all_jobs())
+            for burst, item in plan.items():
+                retained = []
+                for pair in item["pairs"]:
+                    key = (params.get("looks", "10x2"), *pair)
+                    if key in failures:
+                        exclusions.append({"job_id": failures[key], "granules": list(pair),
+                                           "burst": burst, "status": "FAILED", "looks": key[0]})
+                    else:
+                        retained.append(pair)
+                item["pairs"] = retained
         pairs = sum(len(v["pairs"]) for v in plan.values())
         return {"bursts": {b: {"scenes": len(v.get("scenes", [])), "pairs": len(v["pairs"]),
                                **_acquisition_calendar(v), "granule_pairs": [list(p) for p in v["pairs"]]} for b, v in plan.items()},
                 "looks": params.get("looks", "10x2"),
+                **({"excluded_failures": exclusions, "original_pairs": pairs + len(exclusions)}
+                   if exclusions else {}),
                 "credits": pairs, "gb": round(pairs * 0.025, 2)}
 
     def _selection(self, params: dict[str, Any], ctx: Context) -> dict[tuple[str, str], str]:

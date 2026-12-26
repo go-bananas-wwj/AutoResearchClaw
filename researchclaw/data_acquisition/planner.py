@@ -261,6 +261,10 @@ catalogue_history 是宿主实测的历次目录摘要，只有完全相同参�
                 selection = _load_selection(run_dir, request, target, estimates[str(idx)])
                 previews[str(idx)] = preview_processed(selection, preview_cache)
                 for burst, status in previews[str(idx)].items():
+                    if status.get("terminal_failed_pairs"):
+                        problems.append(f"acquisitions[{idx}] {burst} 存在远端明确失败的影像对，不能按完整数据通过。"
+                                        "根据实际影响决定修订取样或申请 missing_policy=exclude_terminal_failures。"
+                                        "保持预注册样本量、停止门槛和主指标不变，补充缺失影响验证。")
                     if not status.get("expired_only"):
                         continue
                     looks = selection["looks"]
@@ -274,6 +278,9 @@ catalogue_history 是宿主实测的历次目录摘要，只有完全相同参�
                                         "由模型重新选取可用处理参数，沿用规格须保持方法与分辨率一致。")
             if previews:
                 proposal["product_schema_preview"] = previews
+            if any(e.get("excluded_failures") for e in estimates.values()) and not proposal.get("attrition_audit"):
+                problems.append("缺少 attrition_audit：说明远端失败造成的缺失风险、原始与有效分母、"
+                                "缺失敏感性检查、既定门槛的独立复核和不能继续时的处理。")
             if problems:
                 return problems, estimates
             if previews:
@@ -373,6 +380,10 @@ def execute(plan: dict[str, Any], run_dir: Path, base: Path, *, should_stop: Cal
                                       estimate=estimate, submitted_pairs=submitted)))
     if not contexts:
         raise ValueError("没有已核验的数据获取请求")
+    missing = [entry for _, ctx in contexts for entry in ctx.estimate.get("excluded_failures", [])]
+    if missing and (not plan.get("attrition_audit") or plan.get("protocol_review", {}).get("verdict") != "proceed"):
+        raise ValueError("未取得独立审核批准的缺失处理方案")
+    manifest.data["excluded_failures"] = missing
     # 清单只描述当前方案：早先作废方案的对象条目移除（文件仍在共享库，按需重新登记，不重复下载）
     stale = [e["id"] for e in manifest.data["entries"] if e.get("target") not in targets]
     for entry_id in stale:

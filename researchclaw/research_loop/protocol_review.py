@@ -65,6 +65,8 @@ def materials(run_dir: Path, plan=None):
         protocol["review_scope"] = plan["review_scope"]
         if plan.get("product_probe"):
             protocol["product_probe"] = plan["product_probe"]
+    if plan.get("attrition_audit"):
+        protocol["attrition_audit"] = plan["attrition_audit"]
     if plan.get("product_schema_preview"):
         protocol["product_schema_preview"] = plan["product_schema_preview"]
         protocol["preview_limit"] = "抽样检查已完成产品的真实压缩包目录，仅证明该样本包含的字段，未检查实际像元覆盖与质量。"

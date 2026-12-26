@@ -299,3 +299,22 @@ def test_hyp3_expired_products_do_not_shadow_accessible_look_variants(monkeypatc
     assert preview["other_looks_completed"] == {"20x4": 1}
     current = sources.preview_processed({"looks": "20x4", "bursts": groups}, cache)["burst"]
     assert current["expired_only"] == 0 and current["sample_job_id"] == "20x42099"
+
+
+def test_failed_job_filter_respects_observed_status_and_look(monkeypatch):
+    def row(a, b, status, looks="10x2"):
+        return {"job_parameters": {"granules": [a, b], "looks": looks},
+                "status_code": status, "job_id": a+b+status}
+    listing = [row("a", "b", "FAILED"), row("b", "c", "FAILED"), row("b", "c", "RUNNING"),
+               row("c", "d", "FAILED"), row("c", "d", "SUCCEEDED"), row("d", "e", "FAILED", "20x4")]
+    monkeypatch.setattr(sources, "earthdata_token", lambda: None)
+    monkeypatch.setattr(sources, "Hyp3", lambda t: SimpleNamespace(all_jobs=lambda: listing))
+    tool = sources.AsfInsarBurst()
+    pairs = [("a", "b"), ("b", "c"), ("c", "d"), ("d", "e"), ("e", "f")]
+    monkeypatch.setattr(tool, "plan", lambda *args: {"burst": {"pairs": list(pairs)}})
+    assert tool.estimate({}, {})["credits"] == 5
+    est = tool.estimate({"missing_policy": "exclude_terminal_failures"}, {})
+    assert est["credits"] == 4 and est["original_pairs"] == 5
+    assert est["bursts"]["burst"]["granule_pairs"] == [list(p) for p in pairs[1:]]
+    assert est["excluded_failures"] == [{"burst": "burst", "looks": "10x2", "job_id": "abFAILED",
+                                         "granules": ["a", "b"], "status": "FAILED"}]

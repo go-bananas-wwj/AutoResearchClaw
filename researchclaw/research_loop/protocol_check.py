@@ -143,6 +143,11 @@ def materials(run_dir: Path, config: Any) -> dict:
              else benchmark if isinstance(benchmark, list) else [benchmark])
     requirements = {f"benchmark-{n}": item for n, item in enumerate(items, 1)}
     requirements["stop_rule"] = pre["stop_rule"]
+    if protocol.get("attrition_audit"):
+        requirements["attrition_audit"] = {
+            "audit": protocol["attrition_audit"],
+            "excluded": [x for e in protocol["catalogue_estimates"].values()
+                         for x in e.get("excluded_failures", [])]}
     requirements.update({f"issue-{n}": item for n, item in enumerate(pre["issues"], 1)})
     evidence = {f"R{n}": {"path": key, "value": value} for n, (key, value) in enumerate(scalars.items(), 1)}
     for prefix, rows in (("D", data), ("E", execution)):
