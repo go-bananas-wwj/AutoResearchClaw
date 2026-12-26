@@ -190,6 +190,22 @@ def materials(run_dir: Path, config: Any, *, include_supplements: bool = True) -
     return payload
 
 
+def review_view(payload: dict) -> dict:
+    """Compress only repetitive file paths. Keep every observation, requirement and source hash."""
+    def index(rows):
+        if not isinstance(rows, list) or len(rows) <= 32:
+            return rows
+        return {"count": len(rows), "sha256": fingerprint(rows), "examples": rows[:3] + rows[-3:],
+                "scope": "文件列表仅展示首尾示例，宿主已逐项核验并保留完整清单。"}
+    evidence = {key: ({**item, "sources": index(item["sources"])}
+                      if key.startswith("D") and isinstance(item, dict) and "sources" in item else item)
+                for key, item in payload.get("evidence", {}).items()}
+    view = {**payload, "evidence": evidence}
+    if "addendum" in view and "observed_reads" in view["addendum"]:
+        view["addendum"] = {**view["addendum"], "observed_reads": index(view["addendum"]["observed_reads"])}
+    return view
+
+
 def _instructions(payload: dict) -> str:
     text = SYSTEM
     if "diagnostic" in payload:
@@ -260,7 +276,7 @@ def review(run_dir: Path, config: Any) -> dict:
     for attempt in range(1, 4):
         if cancel_requested(run_dir):
             raise InterruptedError("已请求停止")
-        reply = ask_json(LLMClient.from_rc_config(config), system, {**payload, "format_feedback": feedback},
+        reply = ask_json(LLMClient.from_rc_config(config), system, {**review_view(payload), "format_feedback": feedback},
                          max_tokens=config.experiment.research_loop.advisor_max_tokens)
         feedback = validate(reply, payload)
         write_json(root / f"attempt-{attempt}.json", {"at": now(), "error": feedback, "reply": reply})

@@ -237,7 +237,7 @@ def respond(root: Path, config, llm, decision, tree):
     payload = {"charter": read_json(loop_dir(root) / "charter.json"), "rounds": history(root),
                "required_disclosures": decision["disclosures"], "supplement_review": after,
                "diagnostic": diagnostic, "history": results_rows(root),
-               "empirical_evidence": protocol_check.materials(root, config),
+               "empirical_evidence": protocol_check.review_view(protocol_check.materials(root, config)),
                "artifact_paths": ["research_loop/response/after.json", "research_loop/charter.json",
                                   best["results_path"]],
                "review_scope": "补证后独立复审。先前未按轮次计划执行的结果只能按事后分析报告。"

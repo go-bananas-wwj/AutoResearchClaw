@@ -242,7 +242,10 @@ def watch(run_dir, *, poll=20, max_redesigns=3):
     from researchclaw.llm.client import LLMClient
     from researchclaw.worker.execution import load_job_config
 
+    from researchclaw.worker.account import account_failure, resume_if_available
+
     remaining = max_redesigns
+    restored = set()
     while True:
         job = jobs.read_job(run_dir)
         if not delegated(job):
@@ -253,6 +256,11 @@ def watch(run_dir, *, poll=20, max_redesigns=3):
         if (job["state"] != "failed" and not schema_pause(run_dir, job)) or jobs.cancel_requested(run_dir):
             return run_dir, job["state"]
         config = load_job_config(job)
+        if account_failure(job):
+            if run_dir not in restored and resume_if_available(run_dir, job, config):
+                restored.add(run_dir)
+                continue
+            return run_dir, "awaiting_balance"
         summary = read_json(run_dir / "pipeline_summary.json", {})
         if (summary.get("final_stage") in (13, 16) and job["state"] == "failed"
                 and not job.get("response_review") and (run_dir / "experiment_tree/best.json").is_file()):
