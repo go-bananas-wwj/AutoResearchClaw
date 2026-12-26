@@ -3,6 +3,7 @@
 The ledger collects every fact a paper may state, each with its origin:
 
 * ``result``    – metrics of the experiment-tree best node (node, commit, file, key);
+* ``addendum``  – supplementary measurements tied to that node and their execution receipt;
 * ``setting``   – numeric constants in the best implementation (file, line, name);
 * ``reference`` – real-data provenance such as published failure dates (DOI);
 * ``literature``– BibTeX entries the paper may cite (key, title, DOI/URL).
@@ -96,6 +97,7 @@ def build_ledger(run_dir: Path, *, data_roots: tuple[str, ...] = ()) -> dict[str
     from researchclaw.pipeline.execution_contract import digest
 
     entries: list[dict[str, Any]] = []
+    supplement = None
     best = None
     try:
         best = json.loads((run_dir / "experiment_tree" / "best.json").read_text())
@@ -134,6 +136,21 @@ def build_ledger(run_dir: Path, *, data_roots: tuple[str, ...] = ()) -> dict[str
                 entries.append({"kind": "result", "value": value, "name": key, "node": best["node"],
                                 "commit": best["commit"], "file": str(results.resolve().relative_to(run_dir.resolve()))})
             break
+        from researchclaw.research_loop.addendum import load_verified
+        supplement = load_verified(run_dir, best)
+        if supplement:
+            # Distinct provenance and kind: these measurements must never
+            # masquerade as a primary result or participate in its deltas.
+            base = f"research_loop/addendum/{best['node']}"
+            for item in supplement["evidence"]:
+                for key, value in _flatten(item["values"], max_list=MAX_LIST_LEAVES).items():
+                    entries.append({
+                        "kind": "addendum", "name": f"{item['id']}/{key}", "value": value,
+                        "node": best["node"], "commit": best["commit"], "requirement": item["id"],
+                        "file": f"{base}/supplemental_results.json",
+                        "receipt_sha256": supplement["hashes"][f"{base}/receipt.json"],
+                        "results_sha256": best["results_sha256"],
+                    })
         # 正式运行记录（阶段 12 回执）：用时、时间预算，只取主指标与最佳节点一致的那次
         for record in sorted((run_dir / "stage-12" / "runs").glob("run-*.json")):
             try:
@@ -163,6 +180,9 @@ def build_ledger(run_dir: Path, *, data_roots: tuple[str, ...] = ()) -> dict[str
             entries += _bib_entries(bib)
             break
     ledger = {"entries": entries, "best": best}
+    if supplement:
+        ledger["addendum"] = {"hashes": supplement["hashes"], "input_hash": supplement["input_hash"],
+                              "limitations": {e["id"]: e["limitations"] for e in supplement["evidence"]}}
     ledger["hash"] = digest(entries)
     (run_dir / LEDGER_FILE).write_text(json.dumps(ledger, ensure_ascii=False, indent=1), encoding="utf-8")
     return ledger

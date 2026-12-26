@@ -22,7 +22,8 @@ from typing import Any
 
 from researchclaw.pipeline.activity import emit
 from researchclaw.pipeline.execution_contract import digest
-from researchclaw.research_loop.common import ask_json, loop_dir, read_json, results_rows, write_json
+from researchclaw.research_loop.addendum import load_verified, verified_diagnostic
+from researchclaw.research_loop.common import ask_json, loop_dir, read_json, results_rows, state, write_json
 from researchclaw.research_loop.latex import compile_tex
 from researchclaw.research_loop.round import RCSTYLE
 from researchclaw.research_loop.venues import venue_profile
@@ -216,13 +217,27 @@ def validate_paper_status(status: Any) -> list[str]:
     return errors
 
 
-def _evidence_hashes(run_dir: Path) -> dict[str, str | None]:
+def _response_review(run_dir: Path) -> dict[str, Any] | None:
+    key = state(run_dir).get("response_review")
+    if not key:
+        return None
+    path = loop_dir(run_dir) / "response" / "review.json"
+    response = read_json(path)
+    if (path.is_symlink() or not isinstance(response, dict)
+            or response.get("input_hash") != key or response.get("decision") != "write"):
+        raise ValueError("缺少本次补证后的有效导师写作决策")
+    return response
+
+
+def _evidence_hashes(run_dir: Path, *, extras: tuple | None = None) -> dict[str, str | None]:
     best_path = run_dir / "experiment_tree" / "best.json"
     files = [best_path, loop_dir(run_dir) / "charter.json"]
     from researchclaw.worker.jobs import read_job
     if (read_job(run_dir) or {}).get("paper_campaign"):
         files.extend([run_dir / "stage-09" / "data_plan.json", run_dir / "stage-16" / "protocol_check.json"])
     best = read_json(best_path)
+    if _response_review(run_dir):
+        files.append(loop_dir(run_dir) / "response" / "review.json")
     node = best.get("node") if isinstance(best, dict) else None
     if isinstance(node, str) and re.fullmatch(r"n\d+", node):
         files.extend(result_candidates(run_dir, best))
@@ -231,7 +246,13 @@ def _evidence_hashes(run_dir: Path) -> dict[str, str | None]:
                  loop_dir(run_dir) / "results.tsv"):
         if path.is_file():
             files.append(path)
-    return {str(path.relative_to(run_dir)): _sha256(path) for path in files}
+    hashes = {str(path.relative_to(run_dir)): _sha256(path) for path in files}
+    if extras is None:
+        extras = (load_verified(run_dir, best), verified_diagnostic(run_dir, best))
+    for extra in extras:
+        if extra:
+            hashes.update(extra["hashes"])
+    return hashes
 
 
 def _artifact_hashes(run_dir: Path, outline: dict[str, Any], n: int) -> dict[str, str | None]:
@@ -333,7 +354,16 @@ def ledger_table(ledger: dict[str, Any], primary: str) -> dict[str, Any]:
                 for e in ledger["entries"] if e.get("kind") == "setting"]
     refs = [{"name": e["name"], "text": e.get("text"), "source": e.get("source_url")}
             for e in ledger["entries"] if e.get("kind") == "reference"]
-    return {"results": results[:220], "settings": settings[:150], "data_references": refs[:40]}
+    table: dict[str, Any] = {"results": results[:220], "settings": settings[:150], "data_references": refs[:40]}
+    if ledger.get("addendum"):
+        table["addendum"] = {
+            "use": ("只读补充验证。大纲按 addendum:<name> 标注证据。正文须区分正式结果与事后补充检验，"
+                    "披露适用范围和不利发现。不得更换主指标、修改原结果或把补证写成预注册结论。"),
+            "limitations": ledger["addendum"]["limitations"],
+            "measurements": [{"name": e["name"], "value": e["value"]} for e in ledger["entries"]
+                             if e.get("kind") == "addendum"],
+        }
+    return table
 
 
 def results_schema(value: Any, prefix: str = "", depth: int = 0, out: dict[str, str] | None = None) -> dict[str, str]:
@@ -375,8 +405,8 @@ def research_history(run_dir: Path) -> dict[str, Any]:
         rounds.append({"round": d.name, "hypothesis": plan.get("hypothesis"), "status": report.get("hypothesis_status"),
                        "summary": report.get("summary"), "decision": review.get("decision"),
                        "assessment": review.get("assessment")})
-    final = {}
-    if rounds:
+    final = _response_review(run_dir) or {}
+    if rounds and not final:
         final = read_json(loop_dir(run_dir) / "rounds" / rounds[-1]["round"] / "review.json", {}) or {}
     return {"rounds": rounds, "results_tsv": results_rows(run_dir),
             "paper_core_claim": final.get("paper_core_claim"), "must_report_limitations": final.get("must_report_limitations")}
@@ -438,9 +468,10 @@ def validate_outline(outline: dict[str, Any], *, ledger: dict[str, Any], lit_key
             for ref in c.get("evidence") or []:
                 kind, _, name = str(ref).partition(":")
                 ok = {"result": ("result", name) in names, "setting": ("setting", name) in names,
+                      "addendum": ("addendum", name) in names,
                       "data": ("reference", name) in names, "lit": name in lit_keys, "fig": name in fig_ids}.get(kind)
                 if not ok:
-                    errors.append(f"节 {s.get('id')} 的证据 {ref!r} 不存在（格式 result:/setting:/data:/lit:/fig: 加真实名字）")
+                    errors.append(f"节 {s.get('id')} 的证据 {ref!r} 不存在（请使用输入中的证据类型和真实名称）")
     return errors[:30]
 
 
@@ -449,7 +480,6 @@ class PaperWriter:
     def __init__(self, run_dir: Path, config: Any, llm: Any, tree: Any) -> None:
         self.run_dir, self.config, self.llm, self.tree = run_dir, config, llm, tree
         self.dir = paper_dir(run_dir)
-        self.evidence_hashes = _evidence_hashes(run_dir)
         self.venue = venue_profile(config.experiment.research_loop.venue)
         self.charter = read_json(loop_dir(run_dir) / "charter.json", {}) or {}
         self.primary = (self.charter.get("primary_metric") or {}).get("key") or config.experiment.metric_key
@@ -457,6 +487,11 @@ class PaperWriter:
         self.bib = bibliography(run_dir)
         (self.dir / "references_all.bib").write_text("\n\n".join(self.bib.values()) + "\n", encoding="utf-8")
         self.ledger = ledger_for(run_dir, config, self.dir / "references_all.bib")
+        diagnostic = verified_diagnostic(run_dir, self.ledger["best"])
+        self.evidence_hashes = _evidence_hashes(run_dir, extras=(self.ledger.get("addendum"), diagnostic))
+        self.diagnostic = ({"round": diagnostic["round"], "summary": diagnostic["summary"],
+                            "scope": "独立诊断仅解释数据质量与偏差，不是正式实验结果，不得据此报告指标。"}
+                           if diagnostic else None)
         self.lit = literature(run_dir, self.bib)
         self.results_path = best_results(run_dir, tree)
         data = read_json(self.results_path, {}) if self.results_path else {}
@@ -479,9 +514,13 @@ class PaperWriter:
     def inputs_digest(self) -> str:
         best = self.tree.best() or {}
         rounds = sorted((loop_dir(self.run_dir) / "rounds").glob("round-*/review.json"))
-        return digest([best, self.charter, results_rows(self.run_dir), read_json(rounds[-1]) if rounds else None,
-                       self.venue, self.ledger["entries"], self.bib, self.lit,
-                       _sha256(self.results_path) if self.results_path else None])
+        inputs = [best, self.charter, results_rows(self.run_dir), read_json(rounds[-1]) if rounds else None,
+                  self.venue, self.ledger["entries"], self.bib, self.lit,
+                  _sha256(self.results_path) if self.results_path else None]
+        response = _response_review(self.run_dir)
+        if response or self.diagnostic or self.ledger.get("addendum"):
+            inputs.extend([response, self.evidence_hashes])
+        return digest(inputs)
 
     def _save_state(self, **changes: Any) -> None:
         self.state.update(changes)
@@ -492,7 +531,7 @@ class PaperWriter:
                     "topic", "scientific_question", "hypotheses", "success_criteria", "falsification", "baselines",
                     "ablations", "negative_controls", "statistical_design", "primary_metric", "venue_fit")},
                 "research_history": research_history(self.run_dir), "ledger": ledger_table(self.ledger, self.primary),
-                "literature": self.lit}
+                "literature": self.lit, **({"independent_diagnostic": self.diagnostic} if self.diagnostic else {})}
 
     # ---- outline
     def outline(self) -> dict[str, Any]:
@@ -501,10 +540,14 @@ class PaperWriter:
             return saved
         _emit(self.run_dir, "方法论大纲")
         payload = {**self.materials(), "results_schema": self.schema}
+        system = OUTLINE_SYSTEM
+        if self.ledger.get("addendum"):
+            system += ("\n另有已绑定原始结果的补证材料。只按 addendum:<name> 引用 ledger.addendum.measurements，"
+                       "在大纲中区分正式结果与补充验证，保留限制。数据图仍只允许使用原始 results_schema。")
         errors: list[str] = []
         last = None
         for _ in range(3):
-            reply = ask_json(self.llm, OUTLINE_SYSTEM, {**payload, "previous_errors": errors, "previous_reply": last},
+            reply = ask_json(self.llm, system, {**payload, "previous_errors": errors, "previous_reply": last},
                              max_tokens=self.max_tokens)
             last = reply
             errors = [reply["_error"]] if "_error" in reply else validate_outline(
@@ -766,6 +809,7 @@ class PaperWriter:
         references = self.dir / "references.bib"
         payload = {
             "venue": self.venue, "title": outline["title"], "index_terms": outline.get("index_terms"),
+            **({"independent_diagnostic": self.diagnostic} if self.diagnostic else {}),
             "abstract": self._section_path("abstract").read_text(encoding="utf-8"),
             "sections": {s["id"]: self._section_path(s["id"]).read_text(encoding="utf-8") for s in outline["sections"]},
             "section_titles": {s["id"]: s["title"] for s in outline["sections"]},
@@ -965,7 +1009,8 @@ class PaperWriter:
         errors = validate_paper_status(status)
         if review_error:
             errors.append(review_error)
-        if key != self._review_input(outline)[1] or self.evidence_hashes != _evidence_hashes(self.run_dir):
+        final_evidence = {k: v for k, v in status["artifact_hashes"].items() if not k.startswith("research_loop/paper/")}
+        if key != self._review_input(outline)[1] or self.evidence_hashes != final_evidence:
             errors.append("稿件或证据在审稿后发生变化")
         status.update(ok=not errors, errors=errors)
         write_json(self.dir / "status.json", status)

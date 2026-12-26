@@ -119,7 +119,7 @@ def _execution(run_dir: Path, config: Any, node: dict, plan: dict) -> tuple[list
     return used, execution
 
 
-def materials(run_dir: Path, config: Any) -> dict:
+def materials(run_dir: Path, config: Any, *, include_supplements: bool = True) -> dict:
     protocol, pre = _approved(run_dir)
     plan = yaml.safe_load((run_dir / "stage-09" / "exp_plan.yaml").read_text(encoding="utf-8"))
     if not isinstance(plan, dict) or any(k in plan and plan[k] != value for k, value in (
@@ -169,9 +169,36 @@ def materials(run_dir: Path, config: Any) -> dict:
         return item
 
     details = compact(results) if len(raw) > 128_000 else results
-    return {"scientific_question": protocol["scientific_question"], "benchmark_protocol": benchmark,
-            "protocol_review": pre, "requirements": requirements, "best": best,
-            "evidence": evidence, "results": details, "result_details_omitted": omitted}
+    payload = {"scientific_question": protocol["scientific_question"], "benchmark_protocol": benchmark,
+               "protocol_review": pre, "requirements": requirements, "best": best,
+               "evidence": evidence, "results": details, "result_details_omitted": omitted}
+    if include_supplements:
+        from researchclaw.research_loop.addendum import load_verified, verified_diagnostic
+
+        diagnostic = verified_diagnostic(run_dir, best)
+        if diagnostic:
+            payload["diagnostic"] = {k: diagnostic[k] for k in ("round", "summary", "assessment", "hashes")}
+        addendum = load_verified(run_dir, best)
+        if addendum:
+            # A supplement may only extend the exact disputed observation.
+            # The original SYSTEM and payload must retain their original hash.
+            original = {k: v for k, v in payload.items() if k != "diagnostic"}
+            if addendum["input_hash"] != fingerprint([SYSTEM, config.llm.primary_model, original]):
+                raise ValueError("补证材料对应的原始复核证据已变化")
+            payload["addendum"] = {k: v for k, v in addendum.items() if k != "evidence"}
+            evidence.update({f"A{n}": row for n, row in enumerate(addendum["evidence"], 1)})
+    return payload
+
+
+def _instructions(payload: dict) -> str:
+    text = SYSTEM
+    if "diagnostic" in payload:
+        text += "\ndiagnostic 只供检查数据质量和技术偏差，不能作为正式实验指标或替代实测依据。"
+    if "addendum" in payload:
+        text += ("\nA 是独立执行的只读补充检验，脚本见 addendum.code。须评估计算是否正确、是否真正回应对应要求，"
+                 "逐项考虑 limitations。若把原待补证项判为 pass，须同时引用该项 id 对应的 A 编号。"
+                 "保留原始 R、D、E 证据与原门槛，不得用补证替换正式结果、主指标或掩盖不利结论。")
+    return text
 
 
 def validate(reply: Any, payload: dict) -> str:
@@ -197,6 +224,9 @@ def validate(reply: Any, payload: dict) -> str:
             return "每项必须提供 evidence 中实际存在的证据编号"
         if row["id"] == "stop_rule" and status == "pass" and not any(i.startswith("R") for i in refs):
             return "判定未触发停止条件须引用正式结果"
+        if (status == "pass" and row["id"] in payload.get("addendum", {}).get("requirements", [])
+                and not any(i.startswith("A") and payload["evidence"][i]["id"] == row["id"] for i in refs)):
+            return "判定补证项通过须引用对应要求的 A 编号"
         used.update(i[0] for i in refs)
         statuses.add(status)
     if required:
@@ -204,7 +234,7 @@ def validate(reply: Any, payload: dict) -> str:
     expected = "stop" if "stop" in statuses else "revise" if "revise" in statuses else "proceed"
     if reply.get("verdict") != expected:
         return "总体结论与各项检查不一致"
-    if expected == "proceed" and used != {"R", "D", "E"}:
+    if expected == "proceed" and not {"R", "D", "E"}.issubset(used):
         return "通过时须涵盖正式结果、实际数据卡及执行证据"
     return ""
 
@@ -213,7 +243,8 @@ def review(run_dir: Path, config: Any) -> dict:
     from researchclaw.llm.client import LLMClient
 
     payload = materials(run_dir, config)
-    key = fingerprint([SYSTEM, config.llm.primary_model, payload])
+    system = _instructions(payload)
+    key = fingerprint([system, config.llm.primary_model, payload])
     root = run_dir / "research_loop" / "protocol_checks" / key
     saved = read_json(root / "check.json")
     if isinstance(saved, dict) and saved.get("input_hash") == key:
@@ -229,7 +260,7 @@ def review(run_dir: Path, config: Any) -> dict:
     for attempt in range(1, 4):
         if cancel_requested(run_dir):
             raise InterruptedError("已请求停止")
-        reply = ask_json(LLMClient.from_rc_config(config), SYSTEM, {**payload, "format_feedback": feedback},
+        reply = ask_json(LLMClient.from_rc_config(config), system, {**payload, "format_feedback": feedback},
                          max_tokens=config.experiment.research_loop.advisor_max_tokens)
         feedback = validate(reply, payload)
         write_json(root / f"attempt-{attempt}.json", {"at": now(), "error": feedback, "reply": reply})
@@ -249,7 +280,7 @@ def assert_current(run_dir: Path, config: Any, receipt: dict) -> None:
     """An accepted paper cannot inherit a check from a changed protocol or winner."""
     try:
         payload = materials(run_dir, config)
-        key = fingerprint([SYSTEM, config.llm.primary_model, payload])
+        key = fingerprint([_instructions(payload), config.llm.primary_model, payload])
         if (receipt.get("verdict") != "proceed" or receipt.get("input_hash") != key
                 or receipt != read_json(run_dir / "stage-16" / "protocol_check.json")
                 or receipt != read_json(run_dir / "research_loop" / "protocol_checks" / key / "check.json")):
