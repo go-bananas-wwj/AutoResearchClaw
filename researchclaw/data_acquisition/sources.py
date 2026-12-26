@@ -179,24 +179,53 @@ class AsfInsarBurst:
         if submit_only:
             return {}
         wanted = {tuple(p): burst for burst, item in plan.items() for p in item["pairs"]}
+        if not wanted:
+            raise ValueError("HyP3 未检索到有效影像对")
+        collected = set()
+        stalled = 0
+        previous = None
+        priority = {"SUCCEEDED": 3, "RUNNING": 2, "PENDING": 1}
         while True:
-            jobs = {tuple(j["job_parameters"]["granules"]): j for j in hyp3.all_jobs(refresh=True)
-                    if tuple(j["job_parameters"]["granules"]) in wanted
-                    and j["job_parameters"].get("looks", "20x4") == looks}
+            if ctx.should_stop():
+                raise InterruptedError("运行已被停止")
+            jobs = {}
+            for candidate in hyp3.all_jobs(refresh=True):
+                params_used = candidate["job_parameters"]
+                pair = tuple(params_used["granules"])
+                if pair not in wanted or params_used.get("looks", "20x4") != looks:
+                    continue
+                # A failed historical duplicate must not hide an active or successful job.
+                if priority.get(candidate["status_code"], 0) > priority.get(jobs.get(pair, {}).get("status_code"), -1):
+                    jobs[pair] = candidate
             counts: dict[str, int] = {}
-            for pair, job in jobs.items():
-                counts[job["status_code"]] = counts.get(job["status_code"], 0) + 1
-                if job["status_code"] == "SUCCEEDED":
-                    self._collect(pair, wanted[pair], job, ctx, looks)
+            for pair in wanted:
+                if ctx.should_stop():
+                    raise InterruptedError("运行已被停止")
+                job = jobs.get(pair)
+                status = job["status_code"] if job else "UNLISTED"
+                if status == "SUCCEEDED" and pair not in collected:
+                    if self._collect(pair, wanted[pair], job, ctx, looks):
+                        collected.add(pair)
+                        if len(collected) % 10 == 0:
+                            ctx.manifest.save()
+                    else:
+                        status = "INCOMPLETE"
+                counts[status] = counts.get(status, 0) + 1
             ctx.manifest.save()
             ctx.emit("HyP3 进度", str(counts))
-            if not any(k in counts for k in ("PENDING", "RUNNING")):
+            if len(collected) == len(wanted):
                 return {"pairs": len(wanted), "counts": counts}
-            _sleep(ctx, ctx.poll_sec)
+            stalled = stalled + 1 if counts == previous else 0
+            previous = counts
+            if stalled >= 36 or (stalled >= 2 and not any(k in counts for k in ("PENDING", "RUNNING"))):
+                raise RuntimeError(f"HyP3 影像对未收齐：{len(collected)}/{len(wanted)}，{counts}")
+            _sleep(ctx, min(ctx.poll_sec, 60))
 
-    def _collect(self, pair: tuple[str, str], burst: str, job: dict[str, Any], ctx: Context, looks: str) -> None:
+    def _collect(self, pair: tuple[str, str], burst: str, job: dict[str, Any], ctx: Context, looks: str) -> bool:
         pair_id = f"{pair[0][14:22]}_{pair[1][14:22]}"
         product_dir = ctx.base / "shared" / "hyp3" / looks / burst / pair_id
+        if not job.get("files"):
+            return False
         info = job["files"][0]
         if not (product_dir / ".complete").is_file():
             zpath = ctx.base / "shared" / "hyp3" / "_downloads" / info["filename"]
@@ -205,6 +234,8 @@ class AsfInsarBurst:
                 with zipfile.ZipFile(zpath) as archive:
                     if archive.testzip():
                         raise zipfile.BadZipFile("CRC 校验失败")
+                    if not any(m.endswith(INSAR_KEEP) and m.endswith(".tif") for m in archive.namelist()):
+                        raise zipfile.BadZipFile("缺少栅格产品")
                     product_dir.mkdir(parents=True, exist_ok=True)
                     for member in archive.namelist():
                         if member.endswith(INSAR_KEEP):
@@ -213,7 +244,7 @@ class AsfInsarBurst:
             except (zipfile.BadZipFile, OSError) as exc:
                 logger.warning("product %s corrupt, will re-download: %s", pair_id, exc)
                 zpath.unlink(missing_ok=True)
-                return
+                return False
             (product_dir / ".complete").write_text(job["job_id"])
             zpath.unlink(missing_ok=True)
         for path in sorted(product_dir.iterdir()):
@@ -223,6 +254,7 @@ class AsfInsarBurst:
                                       license="Contains modified Copernicus Sentinel data; ASF HyP3",
                                       target=ctx.target["id"], burst=burst, granules=list(pair),
                                       hyp3_job_id=job["job_id"], looks=looks)
+        return any(p.stat().st_size > 0 for p in product_dir.glob("*.tif"))
 
 
 # ------------------------------------------------------------------ Planetary Computer STAC

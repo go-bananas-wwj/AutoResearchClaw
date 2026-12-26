@@ -157,7 +157,38 @@ def draft(llm: Any, run_dir: Path, budget: dict[str, float], *, max_rounds: int 
     stage = run_dir / "stage-09"
     stage.mkdir(parents=True, exist_ok=True)
     final = stage / "data_plan.json"
+    from researchclaw.worker.jobs import read_job
+    delegated = bool((read_job(run_dir) or {}).get("paper_campaign"))
     ctx = evidence(run_dir)
+    system = SYSTEM
+    if delegated:
+        origin = run_dir / "ideation_evidence" / "manifest.json"
+        if origin.is_file():
+            survey = json.loads(origin.read_text(encoding="utf-8"))
+            if survey.get("parent_campaign"):
+                ctx["prior_protocol_feedback_not_current_instructions"] = survey.get("feedback", "")
+        system += """
+另须在 JSON 中添加 benchmark_protocol，明确观测单元、独立真值或可直接检验的终点、强基线和消融、
+防止同一观测或相邻时空信息泄漏到测试集的方法、统计功效与最小有效样本数、数据质控和停止条件。
+根据科学问题选择真实可观测终点。工具无法取得外部标签时，不能仅用位置近似、同源伪标签或合成数据替代。
+优先复用已有公开产品，控制处理规模和运行时间。独立评审指出的问题须逐项修正，不能靠降低标准逃避。"""
+        max_rounds = max(max_rounds, 5)
+
+    def check_plan(proposal):
+        problems, estimates = validate(proposal, run_dir, budget)
+        if not problems and delegated:
+            if not proposal.get("benchmark_protocol"):
+                return ["缺少 benchmark_protocol"], estimates
+            from researchclaw.llm.client import LLMClient
+            from researchclaw.research_loop.protocol_review import review
+            from researchclaw.worker.execution import load_job_config
+            config = load_job_config(read_job(run_dir))
+            report = review(run_dir=run_dir, client_factory=lambda: LLMClient.from_rc_config(config),
+                            plan={**proposal, "estimates": estimates})
+            if report["verdict"] != "proceed":
+                problems.append("独立预审未通过：" + json.dumps(report, ensure_ascii=False))
+        return problems, estimates
+
     tools = {name: tool.describe for name, tool in REGISTRY.items()}
     from researchclaw.pipeline.execution_contract import digest
     # 已通过的方案存于 run_dir/.cache（恢复时 stage-09 会被归档）；复用前按当前契约重新校验，
@@ -168,7 +199,7 @@ def draft(llm: Any, run_dir: Path, budget: dict[str, float], *, max_rounds: int 
     if cache.is_file():
         saved = json.loads(cache.read_text(encoding="utf-8"))
         plan = {k: v for k, v in saved.items() if k not in ("estimates", "evidence_hash")}
-        errors, estimates = validate(plan, run_dir, budget)
+        errors, estimates = check_plan(plan)
         if not errors:
             accepted = {**plan, "estimates": estimates, "evidence_hash": saved.get("evidence_hash")}
             final.write_text(json.dumps(accepted, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -180,12 +211,12 @@ def draft(llm: Any, run_dir: Path, budget: dict[str, float], *, max_rounds: int 
         resp = llm.chat([{"role": "user", "content": json.dumps(
             {"tools": tools, "budget": budget, "evidence": ctx, "previous_plan": plan,
              "previous_errors": errors}, ensure_ascii=False)}],
-            system=SYSTEM, json_mode=True, max_tokens=32768)
+            system=system, json_mode=True, max_tokens=32768)
         try:
             if getattr(resp, "truncated", False):
                 raise ValueError("数据方案输出被截断")
             plan = json.loads(resp.content)
-            errors, estimates = validate(plan, run_dir, budget)
+            errors, estimates = check_plan(plan)
         except ValueError as exc:
             errors, estimates = [str(exc)], {}
         (stage / f"data_plan_review_{round_no}.json").write_text(json.dumps(

@@ -199,3 +199,81 @@ def test_manifest_remove_drops_stale_entry(tmp_path):
     m.save()
     again = Manifest(tmp_path)
     assert "old/reference" not in again and "new/reference" in again
+
+
+def test_delegated_protocol_is_reviewed_before_acquisition(tmp_path, monkeypatch):
+    from researchclaw.llm.client import LLMResponse
+    from researchclaw.research_loop import protocol_review
+    from researchclaw.worker import execution, jobs
+
+    run = _run_with_paper(tmp_path)
+    jobs.write_job(run, {"paper_campaign": True})
+    tool = FakeTool()
+    monkeypatch.setitem(sources.REGISTRY, "fake", tool)
+    monkeypatch.setattr(execution, "load_job_config", lambda job: None)
+    proposals = []
+
+    class LLM:
+        def chat(self, messages, **kw):
+            proposals.append(json.loads(messages[0]["content"]))
+            reply = {**PLAN, "benchmark_protocol": {"revision": len(proposals)}}
+            return LLMResponse(content=json.dumps(reply), model="m", finish_reason="stop")
+
+    def review(**kw):
+        assert not tool.acquired
+        assert kw["plan"]["estimates"]["total"]["credits"] == 3
+        return {"verdict": "stop" if len(proposals) == 1 else "proceed"}
+
+    monkeypatch.setattr(protocol_review, "review", review)
+    plan = planner.draft(LLM(), run, {"max_credits": 10, "max_gb": 1})
+    assert plan["benchmark_protocol"]["revision"] == 2
+    assert "stop" in proposals[1]["previous_errors"][0]
+    assert not tool.acquired
+
+
+def test_protocol_cache_is_bound_to_source_text_and_not_author_history(tmp_path, monkeypatch):
+    from researchclaw.research_loop import protocol_review as pr
+
+    run = _run_with_paper(tmp_path)
+    inputs = []
+
+    def fake(client, system, payload, **kwargs):
+        inputs.append(payload)
+        return {"verdict": "stop", "assessment": "insufficient", "stop_rule": "no truth",
+                "issues": [{"severity": "major", "problem": "missing", "test": "verify",
+                            "evidence": "occurred in the early morning"}]}
+
+    monkeypatch.setattr(pr, "ask_json", fake)
+    first = pr.review(run_dir=run, client_factory=object, plan=PLAN)
+    assert pr.review(run_dir=run, client_factory=object, plan=PLAN) == first
+    assert len(inputs) == 1 and set(inputs[0]) == {"protocol", "original_sources", "format_feedback"}
+    assert pr.validate({**first, "verdict": "proceed"}, inputs[0])
+    assert pr.validate(first, {"no": "source"})
+    article = run / "ideation_evidence/related work/p-1/fulltext.txt"
+    article.write_text(article.read_text() + " additional evidence")
+    second = pr.review(run_dir=run, client_factory=object, plan=PLAN)
+    assert second["input_hash"] != first["input_hash"] and len(inputs) == 2
+
+
+@pytest.mark.parametrize("outcome", ["unlisted", "corrupt", "duplicate"])
+def test_hyp3_requires_collection_of_every_requested_pair(tmp_path, monkeypatch, outcome):
+    pair = ("a", "b")
+    tool = sources.AsfInsarBurst()
+    monkeypatch.setattr(tool, "plan", lambda *a: {"burst": {"pairs": [pair]}})
+    monkeypatch.setattr(sources, "earthdata_token", lambda: "test")
+    monkeypatch.setattr(tool, "_collect", lambda *args: outcome != "corrupt")
+
+    class Remote:
+        def all_jobs(self, refresh=False):
+            if refresh and outcome == "unlisted":
+                return []
+            return [{"job_parameters": {"granules": pair, "looks": "10x2"}, "status_code": status}
+                    for status in ("SUCCEEDED", "FAILED")]
+
+    monkeypatch.setattr(sources, "Hyp3", lambda t: Remote())
+    ctx = sources.Context(tmp_path, Manifest(tmp_path), {"id": "test"}, lambda: False, lambda *a: None, 0)
+    if outcome == "duplicate":
+        assert tool.acquire({}, ctx)["counts"] == {"SUCCEEDED": 1}
+    else:
+        with pytest.raises(RuntimeError, match="未收齐"):
+            tool.acquire({}, ctx)
