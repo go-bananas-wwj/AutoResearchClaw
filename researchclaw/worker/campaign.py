@@ -70,6 +70,15 @@ def failure_material(run_dir, job):
             items.update(observed_interfaces(run_dir, current_round))
         paths += [run_dir / "research_loop/state.json", run_dir / "research_loop/paper/status.json",
                   loop / "response/after.json", loop / "response/review.json"]
+        for folder in loop.glob("diagnostics/round-*/integrity"):
+            if (folder / "receipt.json").is_file():
+                from researchclaw.research_loop.array_integrity import verify_resolution
+                verified = verify_resolution(run_dir.resolve(), folder.resolve().parent, int(folder.parent.name.split("-")[1]))
+                items["verified_contract_review"] = clean(json.dumps({
+                    "scope": "仅纠正诊断采集端未按宿主算法编码的摘要表达式，所有非身份测量、成员、配置与原始证据均复核相同。"
+                             "旧停止记录保留。请核对新旧证据及独立诊断结论，任何真实停止仍须执行。",
+                    "cause": read_json(folder / "decision.json", {}).get("reason"),
+                    "verdict": verified["verdict"], "assessment": verified["assessment"]}, ensure_ascii=False))
         for pattern in ("diagnostics/*/receipt.json", "addendum/*/attempts/*/*/failure.json", "protocol_checks/*/check.json"):
             paths += sorted(loop.glob(pattern), key=lambda p: p.stat().st_mtime)[-1:]
     for path in paths:
@@ -170,7 +179,12 @@ def repair_available(run_dir, prior, stage):
         for receipt in loop.glob("diagnostics/*/receipt.json"):
             result = read_json(receipt, {})
             if result.get("ok") is True and result.get("verdict") == "stop":
-                return False
+                if not (receipt.parent / "integrity/receipt.json").is_file():
+                    return False
+                from researchclaw.research_loop.array_integrity import verify_resolution
+                checked = verify_resolution(run_dir.resolve(), receipt.resolve().parent, result["round"])
+                if checked.get("verdict") != "proceed":
+                    return False
         if read_json(loop / "response/after.json", {}).get("verdict") == "stop":
             return False
         if read_json(loop / "response/review.json", {}).get("decision") in ("pivot", "stop"):

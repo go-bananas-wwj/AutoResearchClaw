@@ -488,12 +488,15 @@ def load_verified(run_dir, best) -> dict | None:
         _require(saved.get("ok") is True and saved.get("best") == best
                  and re.fullmatch(r"attempt-\d+", str(saved.get("attempt"))),
                  "当前诊断尚未通过或最佳节点不一致")
+        if (folder / "integrity/receipt.json").is_file():
+            from researchclaw.research_loop.array_integrity import verify_resolution
+            return verify_resolution(root, folder, n)
         return _receipt(root, n, folder / saved["attempt"], _inputs(root, n))
     except (OSError, KeyError, TypeError, AttributeError, yaml.YAMLError) as exc:
         raise ValueError("诊断证据无法复核") from exc
 
 
-def _run_attempt(root, config, llm, frozen, attempt, repair):
+def _run_attempt(root, config, llm, frozen, attempt, repair, *, reviewed_source=None):
     material, execution, card, best, _ = frozen
     prepared = _data_root(root, card, execution)
     exp = config.experiment
@@ -501,8 +504,14 @@ def _run_attempt(root, config, llm, frozen, attempt, repair):
     _require(Path(exp.execution_check.data_base).resolve() == prepared.parents[2], "数据根与运行配置不一致")
     _require(exp.metric_key == metric and exp.metric_direction == best["direction"], "当前主指标或方向与冻结条件不符")
     _stopped(root)
-    reply = _request(llm, _AUTHOR, {**material, "repair": repair}, exp.research_loop.student_max_tokens)
-    code = reply.get("code", "")
+    if reviewed_source is None:
+        material = {**material, "array_identity_contract": "content_sha256 = hashlib.sha256(np.ascontiguousarray(arr).tobytes() + str(arr.shape).encode() + str(arr.dtype).encode()).hexdigest()"}
+        reply = _request(llm, _AUTHOR, {**material, "repair": repair}, exp.research_loop.student_max_tokens)
+        code = reply.get("code", "")
+    else:
+        from researchclaw.research_loop.array_integrity import CONTRACT
+        material = {**material, "array_identity_contract": CONTRACT}
+        code = reviewed_source
     if isinstance(code, str):
         (attempt / "rc_audit.py").write_text(code, encoding="utf-8")
     _check_code(code, metric)
@@ -543,6 +552,9 @@ def run_diagnostic(run_dir, config, llm, round_number) -> dict:
     if path.exists() and _object(path).get("ok") is True:
         saved = _object(path)
         _require(re.fullmatch(r"attempt-\d+", str(saved.get("attempt"))), "诊断凭证目录无效")
+        if (folder / "integrity/receipt.json").is_file():
+            from researchclaw.research_loop.array_integrity import verify_resolution
+            return verify_resolution(root, folder, n)
         return _receipt(root, n, folder / saved["attempt"], _inputs(root, n))
     failure = {"round": n, "ok": False, "verdict": "stop", "summary": {}, "hashes": {}}
     try:
