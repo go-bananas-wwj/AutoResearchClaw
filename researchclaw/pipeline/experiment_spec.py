@@ -64,7 +64,13 @@ def manifest_summary(root: Path) -> dict[str, Any] | None:
             examples[kind].append(entry)
     # 内容哈希排除登记时间戳：重新登记同样的文件不应让"数据变了"（真实运行中每次恢复都因此重新规划）
     stable = [{k: v for k, v in e.items() if k not in ("downloaded_at", "recorded_at")} for e in entries]
-    return {"root": str(root), "manifest": str(path), "manifest_sha256": digest([stable, data["excluded_failures"]] if data.get("excluded_failures") else stable),
+    successful_jobs = {entry["hyp3_job_id"] for entry in entries if entry.get("hyp3_job_id")}
+    failed_jobs = {row["job_id"] for row in data.get("excluded_failures", []) if row.get("job_id")}
+    counts = {"downloaded_products": len(successful_jobs), "excluded_terminal_failures": len(failed_jobs),
+              "original_products": len(successful_jobs | failed_jobs)}
+    return {"root": str(root), "manifest": str(path),
+            **({"remote_product_counts": counts} if successful_jobs else {}),
+            "manifest_sha256": digest([stable, data["excluded_failures"]] if data.get("excluded_failures") else stable),
             **({"excluded_failures": data["excluded_failures"]} if data.get("excluded_failures") else {}),
             "files_root": files_root,
             "path_rule": f"文件绝对路径 = files_root + '/' + entry['path']（entry['path'] 相对 {files_root}，"

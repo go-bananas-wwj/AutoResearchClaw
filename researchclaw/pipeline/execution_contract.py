@@ -173,12 +173,13 @@ def validate_plan(plan: dict, resources: dict, source: dict) -> list[str]:
         errors.append("缺少从确认任务书提取的方法要求")
     else:
         ids = set()
-        for item in requirements:
+        for index, item in enumerate(requirements):
             if not isinstance(item, dict):
                 errors.append("方法要求必须为对象"); continue
             identity, quote = item.get("id"), item.get("source_quote")
             if not isinstance(identity, str) or not identity or identity in ids or not isinstance(quote, str) or len(quote) < 4 or quote not in source_text:
-                errors.append("方法要求 ID 重复/缺失，或 source_quote 不能逐字回指确认材料")
+                errors.append(f"方法要求 ID 重复/缺失，或 source_quote 不能逐字回指确认材料："
+                              f"method_requirements[{index}] id={identity!r} 引文={str(quote)[:100]}")
             if isinstance(identity, str):
                 ids.add(identity)
             if not item.get("description") or not item.get("acceptance_test"):
@@ -306,6 +307,14 @@ def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
     original = plan
     previous_reviews = sorted((run_dir / "stage-09").glob("execution_plan_review_*.json"), key=lambda p: p.stat().st_mtime)
     next_index = max((int(p.stem.rsplit("_", 1)[1]) for p in previous_reviews), default=-1) + 1
+    if not previous_reviews:
+        from researchclaw.worker.jobs import read_job
+        previous = (read_job(run_dir) or {}).get("campaign_repairs", [])
+        if previous and previous[-1]["stage"] == 9:
+            folder = (run_dir / previous[-1]["archive"]).resolve()
+            if folder.parent == (run_dir / "recovery_history").resolve():
+                previous_reviews = sorted((folder / "stage-09").glob("execution_plan_review_*.json"),
+                                          key=lambda p: p.stat().st_mtime)
     if previous_reviews:
         try:
             saved = json.loads(previous_reviews[-1].read_text())
@@ -324,9 +333,11 @@ def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
     advice = repair_advice(run_dir, 9)
     if advice:
         errors = [*errors, advice]
+    from researchclaw.pipeline.plan_revision import PATCH, apply_updates, bind_quotes, excerpts
+    quote_bank = excerpts(source) if source.get("required_protocol_actions") else {}
     attempts = config.experiment.execution_check.max_plan_repairs + 1
     if source.get("required_protocol_actions"):
-        attempts = max(attempts, 5)
+        attempts = max(attempts, 10)
     for attempt in range(attempts):
         emit("plan", f"编写可执行实验计划 · 第 {attempt+1} 轮", run_dir=run_dir,
              phase="planning", status="running", model=config.llm.primary_model)
@@ -344,9 +355,15 @@ protocol_actions 中同名一项，值为 {"procedure":"已冻结的具体定义
 "result_key":"正式结果中报告该实测检查的字段路径","reject_if":"明确拒绝条件"}。不可列为未来工作。
 implementation 意见现在冻结解决，empirical 意见规定实测程序、独立性与失败条件。不得用模拟或占位符替代。
 涉及多项细节时用同一结构化结果对象逐项报告，反映到 method_requirements 及其 acceptance_test。"""
+            patch = bool(quote_bank and errors and isinstance(plan, dict) and plan.get("execution"))
+            if quote_bank:
+                instruction += "\nsource_quote 优先直接填写 quote_bank 里的 Q 编号，宿主会精确还原。不得发明编号。"
+                if patch:
+                    instruction += PATCH
             response = _plan_chat(llm, instruction, json.dumps(
                 {"confirmed_method": source, "original_plan": original, "current_plan": plan,
                  "measured_resources": resources, "previous_errors": errors,
+                 **({"quote_bank": quote_bank} if quote_bank else {}),
                  "execution_target": {"metric_key": config.experiment.metric_key,
                                       "direction": config.experiment.metric_direction}}, ensure_ascii=False),
                 32768)  # This task's upper limit, never a global output floor.
@@ -356,8 +373,10 @@ implementation 意见现在冻结解决，empirical 意见规定实测程序、�
         try:
             if getattr(response, "truncated", False):
                 raise ValueError("实施计划截断")
-            plan = json.loads(response.content)
+            reply = json.loads(response.content)
+            plan = apply_updates(plan, reply) if patch else reply
             if isinstance(plan, dict) and source.get("protocol_review"):
+                bind_quotes(plan, quote_bank)
                 for key in ("benchmark_protocol", "protocol_review"):
                     plan[key] = source[key]
             errors = validate_plan(plan, resources, source) if isinstance(plan, dict) else ["计划不是对象"]

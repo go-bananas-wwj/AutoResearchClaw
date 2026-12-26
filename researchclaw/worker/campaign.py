@@ -47,7 +47,8 @@ def failure_material(run_dir, job):
     if activity.is_file():
         from collections import deque
         with activity.open() as stream:
-            for n, line in enumerate(deque(stream, maxlen=25)):
+            lines = (line for line in stream if '"phase": "recovery"' not in line)
+            for n, line in enumerate(deque(lines, maxlen=25)):
                 try:
                     row = json.loads(line)
                 except ValueError:
