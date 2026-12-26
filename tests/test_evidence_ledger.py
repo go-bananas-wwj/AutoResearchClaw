@@ -93,3 +93,24 @@ def test_campaign_ledger_refuses_unbound_snapshot(tmp_path):
     write_job(run, {'paper_campaign': True})
     with pytest.raises(ValueError, match='最佳节点'):
         build_ledger(run)
+
+
+def test_plot_and_author_use_same_bound_winner_despite_other_prefix(tmp_path):
+    from researchclaw.pipeline.experiment_tree import result_path
+    from researchclaw.research_loop.paper import best_results
+    from researchclaw.research_loop.loop import _context
+    from types import SimpleNamespace
+    import hashlib
+
+    run, _, node = _run(tmp_path)
+    tree = ExperimentTree(run, "minimize")
+    path = result_path(run, node)
+    old = run / ".formal_runs" / f"000000-{node}" / "results.json"
+    old.parent.mkdir()
+    old.write_text('{"stale": 123}')
+    path.write_text('{"metric": 0.4}')
+    tree.set_metric(node, 0.4, metric_key="metric", results_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    assert tree.promote(node)[0]
+    assert best_results(run, tree) == path
+    cfg = SimpleNamespace(experiment=SimpleNamespace(time_budget_sec=5))
+    assert "stale" not in _context(run, cfg, tree)["current_best_metrics"]

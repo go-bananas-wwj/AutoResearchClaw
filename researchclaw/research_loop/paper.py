@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from researchclaw.pipeline.experiment_tree import result_candidates
+
 import ast
 import hashlib
 import json
@@ -223,7 +225,7 @@ def _evidence_hashes(run_dir: Path) -> dict[str, str | None]:
     best = read_json(best_path)
     node = best.get("node") if isinstance(best, dict) else None
     if isinstance(node, str) and re.fullmatch(r"n\d+", node):
-        files.extend(sorted((run_dir / ".formal_runs").glob(f"*-{node}/results.json")))
+        files.extend(result_candidates(run_dir, best))
     files.extend(sorted((run_dir / "stage-12" / "runs").glob("run-*.json")))
     for path in (run_dir / "stage-04" / "references.bib", run_dir / "ideation_evidence" / "manifest.json",
                  loop_dir(run_dir) / "results.tsv"):
@@ -359,7 +361,7 @@ def best_results(run_dir: Path, tree: Any) -> Path | None:
     best = tree.best()
     if not best:
         return None
-    for path in sorted((run_dir / ".formal_runs").glob(f"*-{best['node']}/results.json")):
+    for path in result_candidates(run_dir, best):
         return path
     return None
 

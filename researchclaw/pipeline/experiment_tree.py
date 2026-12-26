@@ -31,6 +31,13 @@ def result_path(run_dir: Path, node_id: str) -> Path:
     return run_dir / ".formal_runs" / f"{run_dir.name[-6:]}-{node_id}" / "results.json"
 
 
+def result_candidates(run_dir: Path, best: dict) -> list[Path]:
+    """Do not let a different run prefix shadow a hash-bound winner."""
+    if best.get("results_sha256") or is_paper_campaign(run_dir):
+        return [result_path(run_dir, best["node"])]
+    return sorted((run_dir / ".formal_runs").glob(f"*-{best['node']}/results.json"))
+
+
 def condition_names(plan: dict | None, field: str) -> set[str]:
     """Exact condition identifiers declared by the model, including historical plan formats."""
     raw = (plan or {}).get(field)

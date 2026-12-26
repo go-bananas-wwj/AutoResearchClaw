@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from researchclaw.pipeline.experiment_tree import result_candidates
+
 import shutil
 from pathlib import Path
 from typing import Any
@@ -43,7 +45,7 @@ def _context(run_dir: Path, config: Any, tree: Any) -> dict[str, Any]:
     metrics = {}
     if best:
         node = tree.node(best["node"]) or {}
-        for path in sorted((run_dir / ".formal_runs").glob(f"*-{best['node']}/results.json")):
+        for path in result_candidates(run_dir, best):
             from researchclaw.writing.ledger import MAX_LIST_LEAVES, _flatten
             flat = _flatten(read_json(path, {}) or {}, max_list=MAX_LIST_LEAVES)
             # 先放主指标与汇总指标，逐站点/配置等细节排在后面
