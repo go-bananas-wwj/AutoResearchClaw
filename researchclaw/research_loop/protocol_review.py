@@ -68,6 +68,9 @@ def materials(run_dir: Path, plan=None):
     if plan.get("product_schema_preview"):
         protocol["product_schema_preview"] = plan["product_schema_preview"]
         protocol["preview_limit"] = "抽样检查已完成产品的真实压缩包目录，仅证明该样本包含的字段，未检查实际像元覆盖与质量。"
+    if protocol.get("product_probe"):
+        protocol["preview_limit"] = ("product_schema_preview 仅核对 ZIP 目录，product_probe 独立抽查实际栅格。"
+                                     "两者都不能推断全量有效，需实施后实测。")
     protocol.update({k: brief.get(k) for k in ("scientific_question", "metrics", "experiment_scope")})
     excerpts = {}
     for target in plan["targets"]:

@@ -276,6 +276,14 @@ catalogue_history 是宿主实测的历次目录摘要，只有完全相同参�
                 proposal["product_schema_preview"] = previews
             if problems:
                 return problems, estimates
+            if previews:
+                from researchclaw.data_acquisition.probe import probe_products
+                from researchclaw.worker.jobs import cancel_requested
+                emit("抽查已完成产品的栅格可读性", "仅限已检索的处理任务，不新增远程处理请求")
+                probe = probe_products(run_dir, config, proposal, estimates, preview_cache,
+                                       lambda: cancel_requested(run_dir))
+                proposal["product_probe"] = probe
+                emit("栅格抽查完成", f"成功 {len(probe['samples'])}，受限 {len(probe['failures'])}。抽样不替代正式验收。")
             report = review(run_dir=run_dir, client_factory=lambda: LLMClient.from_rc_config(config),
                             plan={**proposal, "estimates": estimates})
             proposal["protocol_review"] = report
