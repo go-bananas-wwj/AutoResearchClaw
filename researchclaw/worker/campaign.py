@@ -101,6 +101,39 @@ def schema_pause(run_dir, job):
             and decision.get("decision") == "schema_deficient" and decision.get("status") == "paused")
 
 
+def failure_phase(root, stage):
+    """Budget repeated failures at the same checkpoint, not successful intermediate progress."""
+    if stage == 9:
+        design = root / "stage-09"
+        if (design / "execution_resources.json").is_file():
+            return "execution_plan"
+        if (design / "data_acquisition.json").is_file():
+            return "resources"
+        if (design / "data_plan.json").is_file():
+            return "acquisition"
+        if any(design.glob("data_plan_review_*.json")):
+            return "data_plan"
+        return "design"
+    return str(stage)
+
+
+def repair_available(run_dir, prior, stage):
+    if len(prior) >= 8:
+        return False
+    phase = failure_phase(run_dir, stage)
+    count = 0
+    for receipt in prior:
+        if receipt["stage"] != stage:
+            continue
+        previous = receipt.get("phase")
+        if not previous:
+            historic = (run_dir / receipt.get("archive", "")).resolve()
+            if historic.is_dir() and historic.parent == (run_dir / "recovery_history").resolve():
+                previous = failure_phase(historic, stage)
+        count += int(previous is None or previous == phase)
+    return count < 3
+
+
 def recover(run_dir, original, decision):
     """On a terminal attempt only, archive downstream outputs and queue the exact failed stage."""
     stage = decision["stage"]
@@ -117,13 +150,14 @@ def recover(run_dir, original, decision):
                 or stage not in range(9, 24)):
             return False
         prior = job.get("campaign_repairs", [])
-        if len(prior) >= 8 or sum(item["stage"] == stage for item in prior) >= 3:
+        if not repair_available(run_dir, prior, stage):
             return False
         if any(x["input_hash"] == decision["input_hash"] for x in prior):
             return False
+        phase = failure_phase(run_dir, stage)
         history = jobs.archive_resume_outputs(run_dir, stage)
         write_json(history / "job.json", original)
-        receipt = {**decision, "archive": str(history.relative_to(run_dir))}
+        receipt = {**decision, "phase": phase, "archive": str(history.relative_to(run_dir))}
         write_json(run_dir / "repair_context.json", receipt)
         for field in ("finished_at", "started_at", "reason", "not_before", "stages_failed", "stages_done"):
             job.pop(field, None)

@@ -284,3 +284,22 @@ def test_schema_recovery_reuses_only_an_unambiguous_matching_reply(tmp_path):
     obj = {"experiment_plan": {"baselines": ["a"]}, "other": 1}
     assert _unwrap_plan(obj) == obj
     assert _unwrap_plan({"experiment_plan": {"baselines": ["a"]}}) == {"baselines": ["a"]}
+
+
+def test_distinct_planning_failures_do_not_consume_acquisition_retries(tmp_path):
+    from researchclaw.worker.campaign import repair_available
+
+    history = []
+    for i, name in enumerate(("design_response.txt", "data_plan_review_0.json", "data_plan.json")):
+        root = tmp_path / "recovery_history" / str(i)
+        (root / "stage-09").mkdir(parents=True)
+        (root / "stage-09" / name).touch()
+        history.append({"stage": 9, "archive": str(root.relative_to(tmp_path))})
+    (tmp_path / "stage-09").mkdir()
+    (tmp_path / "stage-09/data_plan.json").touch()
+    assert repair_available(tmp_path, history, 9)
+    history.extend([{"stage": 9, "phase": "acquisition"}] * 2)
+    assert not repair_available(tmp_path, history, 9)
+    (tmp_path / "stage-09/execution_resources.json").touch()
+    assert repair_available(tmp_path, history, 9)
+    assert not repair_available(tmp_path, history + [{"stage": 10}] * 3, 9)

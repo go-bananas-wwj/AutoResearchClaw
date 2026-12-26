@@ -278,6 +278,12 @@ catalogue_history 是宿主实测的历次目录摘要，只有完全相同参�
                                         "由模型重新选取可用处理参数，沿用规格须保持方法与分辨率一致。")
             if previews:
                 proposal["product_schema_preview"] = previews
+            benchmark = proposal.get("benchmark_protocol")
+            if isinstance(benchmark, dict) and benchmark.get("attrition_audit"):
+                if "attrition_audit" in proposal and proposal["attrition_audit"] != benchmark["attrition_audit"]:
+                    problems.append("顶层与 benchmark_protocol 中的 attrition_audit 不一致，请统一为同一方案")
+                else:
+                    proposal["attrition_audit"] = benchmark["attrition_audit"]
             if any(e.get("excluded_failures") for e in estimates.values()) and not proposal.get("attrition_audit"):
                 problems.append("缺少 attrition_audit：说明远端失败造成的缺失风险、原始与有效分母、"
                                 "缺失敏感性检查、既定门槛的独立复核和不能继续时的处理。")
