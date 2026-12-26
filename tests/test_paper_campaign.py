@@ -303,3 +303,17 @@ def test_distinct_planning_failures_do_not_consume_acquisition_retries(tmp_path)
     (tmp_path / "stage-09/execution_resources.json").touch()
     assert repair_available(tmp_path, history, 9)
     assert not repair_available(tmp_path, history + [{"stage": 10}] * 3, 9)
+
+
+def test_manuscript_progress_has_own_budget_but_cannot_resample_a_stop(tmp_path):
+    from researchclaw.worker.campaign import repair_available
+    from researchclaw.research_loop.common import write_json
+    path = tmp_path / "research_loop/diagnostics/round-06/receipt.json"
+    prior = [{"stage": 9, "phase": "design"}] * 8
+    assert not repair_available(tmp_path, prior, 10)
+    assert repair_available(tmp_path, prior, 16)
+    write_json(path, {"ok": True, "verdict": "stop"})
+    assert not repair_available(tmp_path, prior, 16)
+    write_json(path, {"ok": False, "verdict": "stop"})
+    assert repair_available(tmp_path, prior, 16)
+    assert not repair_available(tmp_path, prior + [{"stage": 16, "phase": "diagnostic"}] * 3, 16)

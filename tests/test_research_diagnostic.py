@@ -296,3 +296,15 @@ def test_no_resampling_when_reviewer_ignores_measured_stop(tmp_path, monkeypatch
     monkeypatch.setattr(diag, "_sandbox", sandbox)
     assert not diag.run_diagnostic(root, cfg, author, 1)["ok"]
     assert sandbox.call_count == 1
+
+
+def test_docker_allows_regex_but_not_dynamic_python(monkeypatch):
+    _image()
+    with pytest.raises(ValueError):
+        diag._check_code('def audit():\n    compile("x", "x", "exec")', "score")
+    with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix=".diagnostic-test-") as tmp:
+        root, cfg, _, _ = _case(Path(tmp))
+        code = 'import re\nPATTERN = re.compile(r"[0-9]+")\n' + _CODE
+        author, _ = _models(monkeypatch, code)
+        result = diag.run_diagnostic(root, cfg, author, 1)
+        assert result["ok"], result

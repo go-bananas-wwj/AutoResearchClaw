@@ -70,7 +70,7 @@ def failure_material(run_dir, job):
             items.update(observed_interfaces(run_dir, current_round))
         paths += [run_dir / "research_loop/state.json", run_dir / "research_loop/paper/status.json",
                   loop / "response/after.json", loop / "response/review.json"]
-        for pattern in ("diagnostics/*/receipt.json", "addendum/*/failure.json", "protocol_checks/*/check.json"):
+        for pattern in ("diagnostics/*/receipt.json", "addendum/*/attempts/*/*/failure.json", "protocol_checks/*/check.json"):
             paths += sorted(loop.glob(pattern), key=lambda p: p.stat().st_mtime)[-1:]
     for path in paths:
         if path.is_file():
@@ -147,12 +147,34 @@ def failure_phase(root, stage):
         if any(design.glob("data_plan_review_*.json")):
             return "data_plan"
         return "design"
+    if stage == 16:
+        loop = root / "research_loop"
+        if (loop / "paper/status.json").exists():
+            return "manuscript"
+        if (loop / "response/after.json").exists():
+            return "supplement_review"
+        if (loop / "addendum").exists():
+            return "supplement"
+        if (loop / "diagnostics").exists():
+            return "diagnostic"
+        return "pre_write"
     return str(stage)
 
 
 def repair_available(run_dir, prior, stage):
-    if len(prior) >= 8:
+    # Technical errors in data collection do not consume the writing budget.
+    if sum((receipt["stage"] >= 16) == (stage >= 16) for receipt in prior) >= 8:
         return False
+    if stage == 16:
+        loop = run_dir / "research_loop"
+        for receipt in loop.glob("diagnostics/*/receipt.json"):
+            result = read_json(receipt, {})
+            if result.get("ok") is True and result.get("verdict") == "stop":
+                return False
+        if read_json(loop / "response/after.json", {}).get("verdict") == "stop":
+            return False
+        if read_json(loop / "response/review.json", {}).get("decision") in ("pivot", "stop"):
+            return False
     phase = failure_phase(run_dir, stage)
     count = 0
     for receipt in prior:
