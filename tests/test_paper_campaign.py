@@ -213,3 +213,34 @@ def test_availability_only_reports_matching_authorized_products(survey, monkeypa
     result = inventory(service, data)
     assert "not-public" not in str(result)
     assert result["records"][0]["groups"]["a"]["remote_status"] == {"SUCCEEDED": 1, "not_listed": 1}
+
+
+def test_redirect_refreshes_lineage_even_when_last_plan_was_not_submitted(tmp_path, monkeypatch):
+    from researchclaw.ideation import availability
+    from researchclaw.ideation.redirect import redirect
+    from researchclaw.research_loop.common import write_json
+    from researchclaw.worker import jobs
+
+    from pathlib import Path
+    config = str(Path("config.rc-remote-sensing.yaml").resolve())
+    service = IdeationService(tmp_path / "ideation", SimpleNamespace())
+    data = service.store.create("direction", 0)
+    run = tmp_path / "rc-20260101-101010-ffffff"
+    data.update(status="completed", phase="handed_off", approved_revision=1, confirmed_card_id="r1-spark-1",
+                run_id=run.name, reviews=[{"type": "delegated_choice"}])
+    service.store.save(data)
+    root = service.store.directory(data["session_id"])
+    for name in ("fulltext", "related work"):
+        (root / name).mkdir()
+    jobs.write_job(run, dict(state="failed", auto_approve=True, paper_campaign=True, config_path=config,
+                           idempotency_key=data["session_id"] + ":1:r1-spark-1"))
+    decision = dict(stage=9, action="redesign", input_hash="hash", cause="no coverage")
+    write_json(run / "failure_reviews/hash/decision.json", decision)
+    monkeypatch.setattr(availability, "inventory", lambda service, data: {"parent": data["parent_campaign"]["run_id"]})
+    monkeypatch.setattr(IdeationService, "launch", lambda self, sid: self.jobs.update(
+        {sid: (SimpleNamespace(join=lambda: None),)}))
+    link = redirect(run, diagnosis=decision)
+    new = service.snapshot(link["session_id"])
+    assert new["availability"]["parent"] == run.name
+    assert new["revision"] == 2 and not new["run_id"]
+    assert service.snapshot(data["session_id"])["run_id"] == run.name

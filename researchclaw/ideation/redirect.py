@@ -91,6 +91,10 @@ def redirect(run_dir, *, diagnosis=None):
     origin = {"session_id": sid, "revision": int(version), "run_id": run_dir.name,
               "review": result["input_hash"], "at": now()}
     data["parent_campaign"] = origin
+    # Re-query the campaign's already approved sources. The latest failed
+    # proposal may have no catalogue or may refer to never-submitted jobs.
+    from researchclaw.ideation.availability import inventory
+    data["availability"] = inventory(service, data)
     data["reviews"].append({"type": "protocol_veto", **origin})
     check = config.experiment.execution_check
     feedback = feedback_for(data, plan, result,
