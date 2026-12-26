@@ -229,7 +229,11 @@ def draft(llm: Any, run_dir: Path, budget: dict[str, float], *, max_rounds: int 
 另须在 JSON 中添加 benchmark_protocol，明确观测单元、独立真值或可直接检验的终点、强基线和消融、
 防止同一观测或相邻时空信息泄漏到测试集的方法、统计功效与最小有效样本数、数据质控和停止条件。
 根据科学问题选择真实可观测终点。工具无法取得外部标签时，不能仅用位置近似、同源伪标签或合成数据替代。
-优先复用已有公开产品，控制处理规模和运行时间。独立评审指出的问题须逐项修正，不能靠降低标准逃避。"""
+优先复用已有公开产品，控制处理规模和运行时间。独立评审指出的问题须逐项修正，不能靠降低标准逃避。
+catalogue_history 是宿主实测的历次目录摘要，只有完全相同参数才可沿用。结合检索结果核对实际覆盖、对象数、
+可辨识性、最低样本量与质量门槛，不能把同一来源重复当作独立样本。区分已查明的事实和下载后才能确认的条件。
+同时处理 prior_issues 的累积意见。保留已修好的部分，不能因修正引文而丢失先前的设计约束。
+禁止在方案中自行提供 protocol_review、estimates 或审批状态。"""
         max_rounds = max(max_rounds, 5)
 
     def check_plan(proposal):
@@ -255,6 +259,8 @@ def draft(llm: Any, run_dir: Path, budget: dict[str, float], *, max_rounds: int 
     cache = run_dir / ".cache" / "data_plan" / f"{digest(ctx)}.json"
     plan: Any = None
     errors: list[str] = []
+    history = []
+    issues = []
     if cache.is_file():
         saved = json.loads(cache.read_text(encoding="utf-8"))
         plan = {k: v for k, v in saved.items() if k not in ("estimates", "evidence_hash")}
@@ -273,12 +279,17 @@ def draft(llm: Any, run_dir: Path, budget: dict[str, float], *, max_rounds: int 
         emit("起草真实数据方案", f"第 {round_no + 1} 轮（由模型根据任务书与已读文献决定）")
         resp = llm.chat([{"role": "user", "content": json.dumps(
             {"tools": tools, "budget": budget, "evidence": ctx, "previous_plan": plan,
-             "previous_errors": errors}, ensure_ascii=False)}],
+             "previous_errors": errors,
+             **({"catalogue_history": history, "prior_issues": issues} if delegated else {})},
+            ensure_ascii=False)}],
             system=system, json_mode=True, max_tokens=32768)
         try:
             if getattr(resp, "truncated", False):
                 raise ValueError("数据方案输出被截断")
             plan = json.loads(resp.content)
+            if isinstance(plan, dict):
+                for key in ("protocol_review", "estimates", "evidence_hash"):
+                    plan.pop(key, None)
             errors, estimates = check_plan(plan)
         except ValueError as exc:
             errors, estimates = [str(exc)], {}
@@ -292,6 +303,14 @@ def draft(llm: Any, run_dir: Path, budget: dict[str, float], *, max_rounds: int 
             cache.write_text(json.dumps(accepted, ensure_ascii=False, indent=1), encoding="utf-8")
             emit("数据方案通过宿主校验", json.dumps(estimates.get("total"), ensure_ascii=False))
             return accepted
+        if delegated and isinstance(plan, dict):
+            history.append({"targets": [{k: t.get(k) for k in ("id", "lat", "lon")}
+                                        for t in plan.get("targets") or [] if isinstance(t, dict)],
+                            "acquisitions": plan.get("acquisitions"), "estimates": estimates})
+            for issue in (plan.get("protocol_review") or {}).get("issues", []):
+                pair = {k: issue[k] for k in ("problem", "test")}
+                if pair not in issues:
+                    issues.append(pair)
         emit("数据方案需要修改", "\n".join(errors[:20]))
     raise RuntimeError("数据方案未通过校验：" + "; ".join(errors[:10]))
 

@@ -222,12 +222,17 @@ def test_delegated_protocol_is_reviewed_before_acquisition(tmp_path, monkeypatch
     def review(**kw):
         assert not tool.acquired
         assert kw["plan"]["estimates"]["total"]["credits"] == 3
-        return {"verdict": "stop" if len(proposals) == 1 else "proceed"}
+        if len(proposals) == 1:
+            return {"verdict": "stop", "issues": [{"problem": "coverage", "test": "inspect catalogue"}]}
+        return {"verdict": "proceed"}
 
     monkeypatch.setattr(protocol_review, "review", review)
     plan = planner.draft(LLM(), run, {"max_credits": 10, "max_gb": 1})
     assert plan["benchmark_protocol"]["revision"] == 2
     assert "stop" in proposals[1]["previous_errors"][0]
+    assert proposals[1]["catalogue_history"][0]["estimates"]["total"]["credits"] == 3
+    assert proposals[1]["prior_issues"][0]["test"] == "inspect catalogue"
+    assert plan["protocol_review"] == {"verdict": "proceed"}
     assert not tool.acquired
 
 
