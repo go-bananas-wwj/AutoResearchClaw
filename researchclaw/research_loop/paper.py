@@ -217,6 +217,9 @@ def validate_paper_status(status: Any) -> list[str]:
 def _evidence_hashes(run_dir: Path) -> dict[str, str | None]:
     best_path = run_dir / "experiment_tree" / "best.json"
     files = [best_path, loop_dir(run_dir) / "charter.json"]
+    from researchclaw.worker.jobs import read_job
+    if (read_job(run_dir) or {}).get("paper_campaign"):
+        files.extend([run_dir / "stage-09" / "data_plan.json", run_dir / "stage-16" / "protocol_check.json"])
     best = read_json(best_path)
     node = best.get("node") if isinstance(best, dict) else None
     if isinstance(node, str) and re.fullmatch(r"n\d+", node):

@@ -247,3 +247,20 @@ def test_export_checks_artifact_hashes_and_can_stage_without_publishing(tmp_path
     with pytest.raises(ValueError):
         pp.export_paper(run, run / "stage-22")
     assert not (run / "deliverables").exists()
+
+
+def test_campaign_paper_evidence_tracks_full_protocol_and_verdict(tmp_path):
+    from researchclaw.research_loop.paper import _evidence_hashes
+    from researchclaw.worker.jobs import write_job
+
+    paths = ["stage-09/data_plan.json", "stage-16/protocol_check.json"]
+    for name in paths:
+        path = tmp_path / name
+        path.parent.mkdir()
+        path.write_text("{}")
+    assert not set(paths).intersection(_evidence_hashes(tmp_path))
+    write_job(tmp_path, {"paper_campaign": True})
+    before = _evidence_hashes(tmp_path)
+    for name in paths:
+        (tmp_path / name).write_text('{"changed": true}')
+        assert before[name] != _evidence_hashes(tmp_path)[name]
