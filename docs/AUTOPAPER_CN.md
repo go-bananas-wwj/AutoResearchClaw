@@ -39,3 +39,15 @@ docker compose exec -T worker python -m researchclaw.worker.campaign artifacts/<
 ```
 
 模型评审的独立性来自新消息上下文与独立证据输入。当前部署仍由同一模型家族执行，不代表外部同行评议。正式发表前需要作者检查数据授权、研究诚信、结果可复现性、作者署名与目标期刊要求。系统不宣称任何稿件已达到某一分区或必然录用。
+
+## 账户中断与本地实验快照
+
+DeepSeek 返回 HTTP 402 时，监管命令先用官方余额接口只检查账户是否可用，不把余额问题交给付费模型诊断，不自动充值、不切换模型。账户不可用时返回 `awaiting_balance`。账户恢复后，在已有 worker 中重新连接原项目监管即可按原阶段续跑。每次监管连接至多处理一次余额恢复。已通过核验的原始实验、只读诊断和补证均按输入哈希复用。
+
+对已存在正式结果的委托项目，可在不调用模型的情况下导出自包含的只读快照。命令会重验文件、数据清单、实测和诊断回执。将下方的 RUN_ID 替换为项目编号。
+
+```bash
+docker compose exec -T worker python -m researchclaw.worker.snapshot artifacts/RUN_ID artifacts/reports/RUN_ID
+```
+
+打开 `artifacts/reports/RUN_ID/index.html`，完整数值见相邻的 `snapshot.json`。补做对照仅来自已核实附录，不更改主结果。若旧诊断误用数组摘要格式，只有在全部文件和原始非身份判据、计数成员逐项未变，且独立复核通过的情况下，才会采用并列保存的数组身份复核回执。原停止结论仍保存在对应轮次的历史文件中。
