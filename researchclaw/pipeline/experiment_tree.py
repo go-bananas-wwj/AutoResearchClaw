@@ -199,6 +199,19 @@ class ExperimentTree:
         except (OSError, RuntimeError):
             return False
 
+    def eligible_result(self, node: dict[str, Any]) -> bool:
+        """A historical diagnostic can be intact but never eligible as a winner."""
+        if not self.results_intact(node):
+            return False
+        if not node.get("results_sha256"):
+            return True
+        from researchclaw.pipeline.execution_contract import declared_stop, _strict_result_object
+        try:
+            report = _strict_result_object(result_path(self.root.parent, node["id"]).read_bytes())
+            return not declared_stop(report)
+        except (OSError, ValueError, TypeError, RecursionError):
+            return False
+
     def best(self) -> dict[str, Any] | None:
         try:
             best = json.loads(self.best_path.read_text())
@@ -206,7 +219,7 @@ class ExperimentTree:
                 return None
             if best.get("results_sha256") or is_paper_campaign(self.root.parent):
                 node = self.node(best.get("node"))
-                if (not node or not self.results_intact(node)
+                if (not node or not self.eligible_result(node)
                         or any(best.get(k) != node.get(k) for k in (*RESULT_FIELDS, "commit", "metric"))
                         or not all(node["gates"].get(g, {}).get("ok") for g in GATES)):
                     return None
@@ -229,7 +242,7 @@ class ExperimentTree:
             return False, "未通过关卡：" + ", ".join(missing)
         if node["metric"] is None:
             return False, "没有有效主指标"
-        if not self.results_intact(node):
+        if not self.eligible_result(node):
             return False, "正式结果缺失或与节点登记的 SHA-256 不一致"
         current = self.best()
         if current and not self.better(node["metric"], current.get("metric")):

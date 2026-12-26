@@ -29,7 +29,9 @@ def journal(run_dir: Path) -> dict[str, Any]:
             "decision": review.get("decision"), "node": meta.get("node"), "improved": meta.get("improved"),
             "failure": (meta.get("outcome") or {}).get("failure"),
             "figures": [f"research_loop/rounds/{d.name}/{f}" for f in meta.get("figures", [])],
-            "user_notes": [_text(p) for p in sorted(d.glob("advisor_note*.md"))],
+            "user_notes": [_text(p) for p in sorted(d.glob("advisor_note*.md"))
+                           if not p.name.startswith("advisor_note_independent_")],
+            "independent_review": [_text(p) for p in sorted(d.glob("advisor_note_independent_*.md"))],
         })
     return {"enabled": root.is_dir(), "state": state(run_dir) if root.is_dir() else {},
             "charter": _text(root / "charter.md"), "results": results_rows(run_dir) if root.is_dir() else [],
