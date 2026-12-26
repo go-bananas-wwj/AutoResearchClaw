@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 from researchclaw.cost_tracker import tracked_run
@@ -71,12 +72,16 @@ def validate(reply, payload):
                 yield from strings(item)
 
     sources = list(strings(payload))
+    # A catalogue can identify an item by dictionary key, not a string value.
+    # Allow exact serialized fragments as well as exact unescaped field text.
+    sources.extend(json.dumps(payload, ensure_ascii=False, separators=sep)
+                   for sep in ((", ", ": "), (",", ":")))
     for issue in issues:
         if not isinstance(issue, dict) or issue.get("severity") not in ("major", "minor"):
             return "意见结构无效"
         quote = issue.get("evidence")
         if not isinstance(quote, str) or len(quote.strip()) < 6 or not any(quote in s for s in sources):
-            return "证据必须逐字匹配一处输入原文，至少六字符"
+            return f"证据必须逐字匹配一处输入原文，至少六字符。不要附加来源前缀。不匹配：{str(quote)[:150]}"
         if not all(isinstance(issue.get(k), str) and issue[k].strip() for k in ("problem", "test")):
             return "每项意见必须说明问题与检验"
     if any(i["severity"] == "major" for i in issues) != (reply["verdict"] != "proceed"):

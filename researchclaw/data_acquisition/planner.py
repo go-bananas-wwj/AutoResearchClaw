@@ -206,6 +206,10 @@ def draft(llm: Any, run_dir: Path, budget: dict[str, float], *, max_rounds: int 
             emit("复用已通过的数据方案", "证据未变且按当前契约重新校验通过，未调用模型")
             return accepted
         emit("已保存的数据方案不再满足当前契约", "\n".join(errors[:20]))
+    from researchclaw.worker.jobs import repair_advice
+    advice = repair_advice(run_dir, 9)
+    if advice:
+        errors.append(advice)
     for round_no in range(max_rounds):
         emit("起草真实数据方案", f"第 {round_no + 1} 轮（由模型根据任务书与已读文献决定）")
         resp = llm.chat([{"role": "user", "content": json.dumps(

@@ -83,3 +83,52 @@ def test_explicit_delegation_reaches_worker_without_changing_default(tmp_path, m
     assert job['auto_approve'] is delegated
     assert job.get('to_stage') == (None if delegated else 14)
     assert load_job_config(job).experiment.research_loop.enabled is delegated
+
+
+def _failed_run(tmp_path):
+    from researchclaw.worker import jobs
+    from researchclaw.research_loop.common import write_json
+
+    job = jobs.write_job(tmp_path, dict(state="failed", materialized=True, paper_campaign=True,
+        auto_approve=True, idempotency_key="test", reason="known failure", finished_at="2026-01-01"))
+    write_json(tmp_path / "pipeline_summary.json", {"final_stage": 10, "final_status": "failed"})
+    write_json(tmp_path / "stage-10/decision.json", {"error": "known failure"})
+    write_json(tmp_path / "stage-09/experiment_spec.json", {"ok": True})
+    return job
+
+
+def test_diagnosed_repair_is_idempotent_and_scoped(tmp_path, monkeypatch):
+    from researchclaw.worker import jobs, campaign
+    job = _failed_run(tmp_path)
+    response = {"action": "repair", "cause": "defect", "correction": "repair the code",
+                "verification": "run", "evidence": "known failure"}
+    monkeypatch.setattr(campaign, "ask_json", lambda *a, **k: response)
+    decision = campaign.diagnose(run_dir=tmp_path, job=job, client_factory=object)
+    assert campaign.recover(tmp_path, job, decision)
+    assert not campaign.recover(tmp_path, job, decision)
+    assert jobs.read_job(tmp_path)["from_stage"] == 10
+    assert jobs.read_job(tmp_path)["state"] == "queued"
+    assert jobs.repair_advice(tmp_path, 9) == ""
+    assert "repair the code" in jobs.repair_advice(tmp_path, 10)
+    assert (tmp_path / "stage-09/experiment_spec.json").exists()
+    assert not (tmp_path / "stage-10").exists()
+    assert len(list(tmp_path.glob("recovery_history/*/stage-10/decision.json"))) == 1
+
+
+@pytest.mark.parametrize("case", ["stop", "not_delegated", "stale", "skip", "redesign"])
+def test_repair_refuses_unapproved_transition(tmp_path, case):
+    from researchclaw.worker import jobs, campaign
+    job = _failed_run(tmp_path)
+    decision = {"action": "repair", "stage": 10, "input_hash": "test"}
+    if case == "stop":
+        jobs.request_cancel(tmp_path)
+    elif case == "not_delegated":
+        job = jobs.update_job(tmp_path, paper_campaign=False)
+    elif case == "stale":
+        jobs.update_job(tmp_path, state="running")
+    elif case == "skip":
+        decision["stage"] = 11
+    elif case == "redesign":
+        decision["action"] = "redesign"
+    assert not campaign.recover(tmp_path, job, decision)
+    assert (tmp_path / "stage-10/decision.json").exists()

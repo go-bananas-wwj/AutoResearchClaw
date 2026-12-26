@@ -29,7 +29,7 @@ def feedback_for(data, plan, result, budget):
                   "tools": {name: tool.describe for name, tool in REGISTRY.items()}}, ensure_ascii=False)
 
 
-def redirect(run_dir):
+def redirect(run_dir, *, diagnosis=None):
     from researchclaw.llm.client import LLMClient
 
     job = jobs.read_job(run_dir)
@@ -39,9 +39,21 @@ def redirect(run_dir):
     if record.is_file():
         return read_json(record)
     config = load_job_config(job)
-    result = review(run_dir=run_dir, client_factory=lambda: LLMClient.from_rc_config(config))
-    if result["verdict"] != "stop":
-        return {"verdict": result["verdict"]}
+    plan = read_json(run_dir / "stage-09/data_plan.json")
+    if diagnosis is None:
+        result = review(run_dir=run_dir, client_factory=lambda: LLMClient.from_rc_config(config))
+        if result["verdict"] != "stop":
+            return {"verdict": result["verdict"]}
+    else:
+        if (job["state"] != "failed" or diagnosis["action"] != "redesign" or diagnosis["stage"] != 9
+                or not any(read_json(path) == diagnosis for path in run_dir.glob("failure_reviews/*/decision.json"))):
+            raise SessionError("找不到本轮转向所需的独立评审记录")
+        result = {**diagnosis, "assessment": diagnosis["cause"]}
+        if not plan:
+            # These are proposals only, never claim an unapproved request was submitted.
+            proposals = sorted((run_dir / "stage-09").glob("data_plan_review_*.json"))
+            plan = (read_json(proposals[-1], {}).get("plan") if proposals else {}) or {}
+            result["acquisition"] = "仅为历史提案，未提交处理"
     sid, version, card_id = job["idempotency_key"].split(":")
     service = IdeationService(run_dir.parent / "ideation", config, recover=False)
     parent = service.snapshot(sid)
@@ -54,6 +66,8 @@ def redirect(run_dir):
     # process, forge a user decision or rewrite the rejected study's brief.
     with jobs._locked(run_dir):
         latest = jobs.read_job(run_dir)
+        if latest != job:
+            raise SessionError("任务状态已变化")
         if latest["state"] in ("stopping", "stopped") or jobs.cancel_requested(run_dir):
             raise SessionError("项目已请求停止，不再转向")
         if latest["state"] == "running":
@@ -79,7 +93,7 @@ def redirect(run_dir):
     data["parent_campaign"] = origin
     data["reviews"].append({"type": "protocol_veto", **origin})
     check = config.experiment.execution_check
-    feedback = feedback_for(data, read_json(run_dir / "stage-09/data_plan.json"), result,
+    feedback = feedback_for(data, plan, result,
                             {"max_credits": check.data_max_credits, "max_gb": check.data_max_gb})
     service._prepare_refinement(data, feedback, automatic=True)
     service.store.save(data)

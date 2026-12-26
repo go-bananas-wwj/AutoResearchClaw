@@ -165,6 +165,10 @@ class PatchCodeAgent:
                  "## 当前工作区\n" + workspace]
         if feedback:
             parts.append("## 上次尝试未被接受，原因（只修正这些问题，仍只做本步骤）\n- " + "\n- ".join(feedback))
+        from researchclaw.worker.jobs import repair_advice
+        advice = repair_advice(self.run_dir, 10)
+        if advice:
+            parts.append(advice)
         parts.append(PROTOCOL)
         return "\n\n".join(parts)
 

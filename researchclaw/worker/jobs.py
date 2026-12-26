@@ -131,3 +131,14 @@ def archive_resume_outputs(run_dir: Path, from_stage: int) -> Path:
         "last_completed_stage": previous, "last_completed_name": Stage(previous).name if previous else "",
         "status": "running", "timestamp": now()}))
     return history
+
+
+def repair_advice(run_dir: Path, stage: int) -> str:
+    """Only use the current worker attempt's independently recorded feedback."""
+    job = read_job(run_dir) or {}
+    repairs = job.get("campaign_repairs") or []
+    if not job.get("paper_campaign") or not repairs or repairs[-1].get("stage") != stage:
+        return ""
+    decision = repairs[-1]
+    return "独立诊断意见（不能改变任务书、指标与验收）：\n" + json.dumps(
+        {key: decision[key] for key in ("cause", "correction", "verification")}, ensure_ascii=False)

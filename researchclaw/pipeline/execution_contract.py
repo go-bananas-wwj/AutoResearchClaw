@@ -295,6 +295,10 @@ def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
                      run_dir=run_dir, phase="planning", status="running")
         except (ValueError, OSError, KeyError, TypeError):
             pass
+    from researchclaw.worker.jobs import repair_advice
+    advice = repair_advice(run_dir, 9)
+    if advice:
+        errors = [*errors, advice]
     for attempt in range(config.experiment.execution_check.max_plan_repairs + 1):
         emit("plan", f"编写可执行实验计划 · 第 {attempt+1} 轮", run_dir=run_dir,
              phase="planning", status="running", model=config.llm.primary_model)
