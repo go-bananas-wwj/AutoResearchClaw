@@ -16,7 +16,7 @@ from researchclaw.worker import jobs
 from researchclaw.worker.execution import load_job_config
 
 
-def snapshot(root):
+def snapshot(root, *, verified=None):
     job = jobs.read_job(root)
     if not job or not job.get("paper_campaign"):
         raise ValueError("需要委托项目")
@@ -56,6 +56,8 @@ def snapshot(root):
     if jobs.read_job(root) != job:
         raise ValueError("状态已变化，请重新生成快照")
     # Do not export raw sources, headers, configuration or signed download links.
+    if verified is not None:
+        verified.update(evidence=evidence, base=base)
     return json.loads(clean(json.dumps(report, ensure_ascii=False, allow_nan=False), 5_000_000))
 
 
@@ -144,13 +146,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--bundle", action="store_true", help="package registered code, results and receipts")
     args = parser.parse_args()
     if args.destination.resolve().is_relative_to(args.root.resolve()):
         raise ValueError("快照只能导出到运行目录之外")
-    data = snapshot(args.root)
+    verified = {}
+    data = snapshot(args.root, verified=verified)
     args.destination.mkdir(parents=True, exist_ok=True)
     (args.destination / "index.html").write_text(render(data), encoding="utf-8")
     (args.destination / "snapshot.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.bundle:
+        from researchclaw.worker.bundle import export_bundle
+        export_bundle(args.root, args.destination, **verified)
     print(data["run_id"], data["files"], data["state"])
 
 

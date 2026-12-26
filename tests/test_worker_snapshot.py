@@ -16,3 +16,16 @@ def test_snapshot_escapes_text_and_does_not_count_repeated_comparisons():
     assert report.count('class="bar"') == 2
     assert "HTTP 402" not in report and "余额不足" in report
     assert "same_baseline_loss" in report
+
+
+def test_local_package_rejects_sensitive_and_unsafe_members(monkeypatch):
+    import pytest
+    from researchclaw.worker.bundle import safe_member
+
+    monkeypatch.setenv("FIXTURE_API_KEY", "only-a-dummy-fixture")
+    for name in ("../private", "/absolute", ".env", "folder/.config", "data/../config", "folder\\file"):
+        with pytest.raises(ValueError):
+            safe_member(name, b"plain")
+    with pytest.raises(ValueError):
+        safe_member("sample.py", b"only-a-dummy-fixture")
+    safe_member("code/entry.py", b"print('hello')")

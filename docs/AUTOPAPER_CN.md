@@ -47,7 +47,9 @@ DeepSeek 返回 HTTP 402 时，监管命令先用官方余额接口只检查账�
 对已存在正式结果的委托项目，可在不调用模型的情况下导出自包含的只读快照。命令会重验文件、数据清单、实测和诊断回执。将下方的 RUN_ID 替换为项目编号。
 
 ```bash
-docker compose exec -T worker python -m researchclaw.worker.snapshot artifacts/RUN_ID artifacts/reports/RUN_ID
+docker compose exec -T worker python -m researchclaw.worker.snapshot artifacts/RUN_ID artifacts/reports/RUN_ID --bundle
 ```
 
 打开 `artifacts/reports/RUN_ID/index.html`，完整数值见相邻的 `snapshot.json`。补做对照仅来自已核实附录，不更改主结果。若旧诊断误用数组摘要格式，只有在全部文件和原始非身份判据、计数成员逐项未变，且独立复核通过的情况下，才会采用并列保存的数组身份复核回执。原停止结论仍保存在对应轮次的历史文件中。
+
+加上 `--bundle` 可生成 `evidence.zip`。它包含正式节点源码、结果、计划与选定回执、数据清单和 SHA256SUMS。解压后可在目录内执行 `sha256sum -c SHA256SUMS` 检查一致性。包内保留本机文件路径，不含原始影像和预处理数组，只用于本地追溯。对外分享前仍应另行检查数据许可和隐私。
