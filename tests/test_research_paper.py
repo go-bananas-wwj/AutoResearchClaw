@@ -95,7 +95,9 @@ class FakeLLM:
         elif 'TikZ' in system:
             out = '\\begin{tikzpicture}\\node{a};\\end{tikzpicture}'
         elif '独立审稿人' in system:
-            out = json.dumps({'recommendation': 'minor', 'summary': 's', 'issues': []})
+            out = json.dumps({'recommendation': 'minor', 'summary': 's', 'strengths': ['clear comparison'],
+                              'issues': [{'section': 'method', 'severity': 'minor', 'kind': 'writing',
+                                          'issue': 'unexplained notation', 'change': 'define the symbol'}]})
         elif '翻译' in system:
             out = '中文 ' + messages[0]['content']
         elif system.startswith('为这篇 IEEE GRSL letter 写英文摘要'):
