@@ -354,3 +354,11 @@ def test_non_campaign_legacy_result_still_accepts_stdout(tmp_path, monkeypatch):
     assert result.status == StageStatus.DONE
     assert ec._tree(run, cfg).best()["metric"] == 2
     assert json.loads((stage / "runs/results.json").read_text())["source"] == "stdout_parsed"
+
+
+def test_declared_stop_has_priority_over_finite_metrics():
+    from researchclaw.pipeline.execution_contract import declared_stop
+    for gate in ({"passed": False}, {"audit_only": True}, {"stopped": True}):
+        assert declared_stop({"first_check": gate, "metrics": {"score": 0.9}})
+    assert not declared_stop({"first_check": {"passed": True}, "metrics": {"score": 0.9}})
+    assert not declared_stop({"falsified": True, "metrics": {"score": 0.0}})

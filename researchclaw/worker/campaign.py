@@ -24,6 +24,24 @@ redesign 仅用于方案本身无法用真实数据回答或多轮独立预审�
 "cause":"根因","correction":"下次具体应如何修正，不能给 shell 命令","verification":"如何验证修复真实有效"}。"""
 
 
+def observed_interfaces(run_dir, folder):
+    """Expose only the preparation code bound to the saved dataset card, not raw data."""
+    import hashlib
+    card = read_json(run_dir / "prep/dataset_card.json", {})
+    script = run_dir / "prep/workspace/prepare.py"
+    result = {}
+    if script.is_file() and hashlib.sha256(script.read_bytes()).hexdigest() == card.get("prepare_script_sha256"):
+        result["producer"] = clean(script.read_text(errors="replace"), 60000)
+    if card:
+        result["prepared_arrays"] = clean(json.dumps([
+            {key: entry.get(key) for key in ("dataset_id", "units", "description", "arrays")}
+            for entry in card.get("files", [])], ensure_ascii=False), 24000)
+    dry = read_json(folder / "experiment/.rc-validation/execution.json")
+    if dry:
+        result["dry_run"] = clean(json.dumps(dry, ensure_ascii=False), 12000)
+    return result
+
+
 def failure_material(run_dir, job):
     summary = read_json(run_dir / "pipeline_summary.json", {})
     stage = summary.get("final_stage")
@@ -37,7 +55,9 @@ def failure_material(run_dir, job):
     for pattern in ("data_plan_review_*.json", "execution_plan_review_*.json", "*error*.json"):
         paths += sorted(folder.glob(pattern), key=lambda p: p.stat().st_mtime)[-2:]
     if stage == 10:
-        paths.append(run_dir / "prep/record.json")
+        paths.extend([run_dir / "prep/record.json", folder / "method_acceptance.json",
+                      folder / "experiment/.rc-validation/data_receipts.json"])
+        items.update(observed_interfaces(run_dir, folder))
     if stage >= 13:
         paths += [run_dir / "research_loop/state.json", run_dir / "research_loop/paper/status.json"]
     for path in paths:

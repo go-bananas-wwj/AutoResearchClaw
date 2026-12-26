@@ -559,6 +559,26 @@ def _strict_result_object(raw: bytes | str) -> dict:
     return data
 
 
+def declared_stop(report: dict) -> str:
+    """An explicit scientific stop cannot be overridden by a logged scalar."""
+    checks = [("results", report)]
+    for key in ("first_check", "data_gate", "readiness_gate", "stop_rule"):
+        block = report.get(key)
+        if isinstance(block, dict):
+            checks.append((key, block))
+    for name, block in checks:
+        if (block.get("stopped") is True or block.get("audit_only") is True
+                or block.get("status") in ("stopped", "audit_only")
+                or (name != "results" and block.get("passed") is False)):
+            summary = {k: block[k] for k in ("reason", "status", "gates", "thresholds", "audit_only",
+                       "stopped", "passed") if k in block}
+            return (f"{name} 明确触发停止条件，仅保留诊断。核对数据准备与使用方的数组语义、"
+                    "时间单位、计数范围、验证子集与全量判据的区别；不得关闭检查、放宽阈值、"
+                    "用占位数值代替未计算指标或在确认性停止后继续训练：" +
+                    json.dumps(summary, ensure_ascii=False)[:2200])
+    return ""
+
+
 def _check_stdout_metric(stdout: str, key: str, value: float, rows: dict, plan: dict) -> None:
     """Check explicit values, not parse_metrics' aliases of the last baseline or seed."""
     from researchclaw.pipeline.experiment_tree import primary_value
@@ -613,7 +633,10 @@ def accept_formal_result(result: Any, project: Path, *, config: Any, run_dir: Pa
                 if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(run_dir.resolve()):
                     raise ValueError("缺少本次运行生成的常规文件")
                 raw = path.read_bytes()
-                rows = _result_scalars(_strict_result_object(raw), strict=True)
+                structured = _strict_result_object(raw)
+                if reason := declared_stop(structured):
+                    raise ValueError(reason)
+                rows = _result_scalars(structured, strict=True)
                 value = primary_value(rows, metric_key, plan)
                 if value is None:
                     raise ValueError(f"无法唯一确定主方法的有限主指标 {metric_key}，请在顶层给出汇总值")
@@ -807,6 +830,12 @@ def validate_workspace(workspace: Path, *, timeout: int = 180, plan: dict | None
     result = read_sandbox_metrics(sandbox, result, exp.mode)
     project = sandbox_project(sandbox, exp.mode)
     failure = execution_failure(result, exp.metric_key, plan=plan)
+    if plan and plan.get("protocol_review") and (project / "results.json").is_file():
+        try:
+            structured = _strict_result_object((project / "results.json").read_bytes())
+            failure = declared_stop(structured) or failure
+        except (ValueError, OSError, RecursionError) as exc:
+            failure = f"验收结果格式无效：{exc}"
     write_json(output / "execution.json", {"returncode": result.returncode,
         "stdout": result.stdout, "stderr": result.stderr, "metrics": result.metrics,
         "failure": failure})
@@ -855,13 +884,18 @@ def quote_in(quote: Any, text: str) -> bool:
     return bool(q) and q in " ".join(str(text or "").split())
 
 
-def audit_implementation(files: dict[str, str], plan: dict, source: dict, llm: Any) -> dict:
+def audit_implementation(files: dict[str, str], plan: dict, source: dict, llm: Any, *,
+                         observations: dict | None = None) -> dict:
     # 本地适配：经 _chat_with_prompt 调用，截断时只把本次上限翻倍重试（封顶 reasoning_max_tokens）；
     # 完整源码 + 逐字证据的审查 JSON 常超过 16k，原先截断异常直接让阶段失败。
     # 只有引文对不上而没有实质问题时，要求审查者改正引文重答（最多 2 次）：真实运行中这类审查者自身的
     # 引用失误被当成代码问题派给修复 mission，worker 无从修改而失败。
     from researchclaw.pipeline._helpers import _chat_with_prompt
     payload = {"confirmed_method": source, "plan": plan, "files": files}
+    if observations:
+        payload["observed_interfaces"] = observations
+        payload["inspection_scope"] = ("请交叉核对预处理端的写入定义、单位、主键和调用端读取与聚合的语义。"
+                                       "验证缩小的仅限算力，不能把子集输出视为正式结果或绕过停止条件。")
     for _round in range(3):
         try:
             response = _chat_with_prompt(llm, system=_AUDIT_SYSTEM, user=json.dumps(payload, ensure_ascii=False),
@@ -1080,7 +1114,11 @@ def accept_final_code(files: dict[str, str], plan: dict, config: Any, run_dir: P
     if code != 0:
         raise ExecutionContractError("最终代码未通过实际执行/方法断言，见 experiment/.rc-validation/")
     emit("review", "正在验收最终代码与方法对应关系", run_dir=run_dir, phase="validation", status="running")
-    audit = audit_implementation(files, plan, confirmed_method(run_dir, plan), llm)
+    audit_args = {}
+    if plan.get("protocol_review"):
+        from researchclaw.worker.campaign import observed_interfaces
+        audit_args["observations"] = observed_interfaces(run_dir, stage_dir)
+    audit = audit_implementation(files, plan, confirmed_method(run_dir, plan), llm, **audit_args)
     write_json(stage_dir / "method_acceptance.json", audit)
     tree.gate(node, "review", audit["ok"], "; ".join(map(str, audit["issues"])))
     if not audit["ok"]:

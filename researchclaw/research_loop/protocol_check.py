@@ -134,6 +134,8 @@ def materials(run_dir: Path, config: Any) -> dict:
     if hashlib.sha256(raw).hexdigest() != best["results_sha256"]:
         raise ValueError("正式结果与最佳节点登记的哈希不符")
     results = contract._strict_result_object(raw)
+    if reason := contract.declared_stop(results):
+        raise ValueError(reason)
     scalars = contract._result_scalars(results, strict=True)
     if primary_value(scalars, best["metric_key"], plan) != best["metric"]:
         raise ValueError("最佳节点主指标与正式结果文件不一致")
