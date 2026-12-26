@@ -78,7 +78,12 @@ class IdeaFirstBatch(IdeaSparkBatch):
             'official_references': {p: (ROOT / 'references' / p).read_text() for p in sources},
             'other_ideas': [{'title': c.get('title'), 'question': c.get('one_liner')}
                             for c in self.data.get('idea_pool', []) if c.get('skill_job_id') != job['id']]}
-        native = self.model('idea_generation', GENERATION, payload, run / 'idea_review/generation.json')
+        instructions = GENERATION
+        if self.data.get('availability'):
+            from .availability import CONSTRAINT
+            instructions += CONSTRAINT
+            payload['availability'] = self.data['availability']
+        native = self.model('idea_generation', instructions, payload, run / 'idea_review/generation.json')
         known = set(self.data['reading'])
         refs = native.get('differentiation_from_lit')
         if not all(native.get(k) for k in ('title', 'scientific_question', 'core_mechanism', 'falsification_prediction')):

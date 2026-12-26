@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import fcntl
+import json
 import threading
 from pathlib import Path
 
@@ -33,6 +34,29 @@ def advance(service, sid, revision):
         service.jobs[sid][0].join()
 
 
+class NoViableChoice(SessionError):
+    pass
+
+
+def _saved_decline(service, data):
+    """A crashed selector must not vote again on a pool it already rejected."""
+    records = data.get("usage") or []
+    if not records or records[-1].get("stage") != "paper_choice" or records[-1].get("status") != "returned":
+        return None
+    call_id = records[-1]["call_id"]
+    if not call_id.isalnum():
+        return None
+    path = service.store.directory(data["session_id"]) / "model_outputs" / (
+        f"r{data['revision']}-{call_id}-paper_choice.txt")
+    try:
+        result = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if isinstance(result, dict) and result.get("card_id") == "" and result.get("comparison"):
+        return result
+    return None
+
+
 def choose(service, data):
     cards = [c for c in data["cards"] if c.get("selection_ready")]
     if not cards:
@@ -41,13 +65,15 @@ def choose(service, data):
     payload = {"direction": data["direction"], "feedback": data["feedback"],
                "cards": cards, "synthesis": data["synthesis"],
                "available_data_tools": {name: tool.describe for name, tool in REGISTRY.items()}}
+    if data.get("availability"):
+        payload["availability"] = data["availability"]
     digest = fingerprint(payload)
     for _ in range(3):
-        result = service._json(data, threading.Event(), "paper_choice", payload)
+        result = _saved_decline(service, data) or service._json(data, threading.Event(), "paper_choice", payload)
         if not isinstance(result, dict):
             continue
         if result.get("card_id") == "" and result.get("comparison"):
-            raise SessionError("模型未推荐任何方案，已保留原始意见")
+            raise NoViableChoice(result["comparison"])
         fields = ("comparison", "metric_key", "validation", "risks")
         if (result.get("card_id") in [c["card_id"] for c in cards]
                 and result.get("direction") in ("minimize", "maximize")
@@ -75,7 +101,30 @@ async def launch(config_path, sid, revision):
         data = advance(service, sid, revision)
         if data.get("run_id"):
             return data["run_id"]
-        choice = choose(service, data)
+        for attempt in range(4):
+            try:
+                choice = choose(service, data)
+                break
+            except NoViableChoice as exc:
+                from .availability import CONSTRAINT, inventory
+                data["reviews"].append({"type": "selection_declined", "at": now(), "revision": revision,
+                                        "reason": str(exc)})
+                service.store.save(data)
+                if attempt == 3:
+                    raise
+                availability = inventory(service, data)
+                fresh = service.snapshot(sid)
+                service.store.require_revision(fresh, revision)
+                if fresh["status"] != "waiting" or fresh.get("run_id"):
+                    raise SessionError("会话状态变化，不能重新构思")
+                fresh["availability"] = availability
+                feedback = str(exc) + "\n" + CONSTRAINT
+                service._prepare_refinement(fresh, feedback, automatic=True)
+                service.store.save(fresh)
+                revision = fresh["revision"]
+                service.launch(sid)
+                service.jobs[sid][0].join()
+                data = advance(service, sid, revision)
         # This CLI has a private process. No Web request can set this authorization.
         if _app_state.get("config") is not None:
             raise SessionError("委托入口只能在独立进程使用")
@@ -97,4 +146,9 @@ if __name__ == "__main__":
     parser.add_argument("session_id")
     parser.add_argument("revision", type=int)
     args = parser.parse_args()
-    print(asyncio.run(launch(args.config, args.session_id, args.revision)))
+    from researchclaw.worker.campaign import watch
+    run_id = asyncio.run(launch(args.config, args.session_id, args.revision))
+    print(run_id, flush=True)
+    root, status = watch(Path("artifacts") / run_id)
+    print(root.name, status, flush=True)
+    raise SystemExit(0 if status == "completed" else 1)

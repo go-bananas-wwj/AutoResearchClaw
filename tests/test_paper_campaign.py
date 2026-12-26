@@ -170,3 +170,46 @@ def test_worker_and_summary_agree_on_repair(tmp_path, monkeypatch, repaired):
     assert summary["failed_attempts"] == [12]
     assert summary["stages_failed"] == outcome["stages_failed"] == int(not repaired)
     assert outcome["status"] == ("completed" if repaired else "failed")
+
+
+def test_completed_decline_is_not_revoted(survey, monkeypatch):
+    from researchclaw.ideation.campaign import NoViableChoice
+    service, data = survey
+    data["usage"] = [{"stage": "paper_choice", "status": "returned", "call_id": "abc"}]
+    out = service.store.directory(data["session_id"]) / "model_outputs"
+    out.mkdir()
+    (out / "r1-abc-paper_choice.txt").write_text('{"card_id":"","comparison":"no independent data"}')
+    monkeypatch.setattr(service, '_json', lambda *args: pytest.fail("do not resample a veto"))
+    with pytest.raises(NoViableChoice, match="no independent data"):
+        choose(service, data)
+
+
+def test_availability_only_reports_matching_authorized_products(survey, monkeypatch):
+    from researchclaw.ideation.availability import inventory
+    from researchclaw.data_acquisition import sources
+    from researchclaw.worker import jobs
+    from researchclaw.research_loop.common import write_json
+
+    service, data = survey
+    rid = "rc-20260101-123456-aaaaaa"
+    run = service.store.root.parent / rid
+    jobs.write_job(run, {"paper_campaign": True})
+    parent = service.store.create(data["direction"], 0)
+    parent["run_id"] = rid
+    service.store.save(parent)
+    data["parent_campaign"] = {"run_id": rid, "session_id": parent["session_id"]}
+    write_json(run / "stage-09/data_plan.json", {
+        "targets": [{"id": "one", "reference": {"paper_id": "source"}}],
+        "acquisitions": [{"tool": "asf_insar_burst", "params": {}, "target": "one"}]})
+    assert inventory(service, data)["records"] == []
+    data["papers"] = [{"paper_id": "source", "overview": "ok", "selected": True}]
+    monkeypatch.setattr(service, "_summary_material", lambda *a: {"pages": [1]})
+    monkeypatch.setattr(sources, "earthdata_token", lambda: None)
+    monkeypatch.setattr(sources, "Hyp3", lambda t: SimpleNamespace(all_jobs=lambda: [
+        {"job_parameters": {"granules": ["a", "b"], "looks": "10x2"},
+         "files": [{"url": "not-public"}], "status_code": "SUCCEEDED"}]))
+    monkeypatch.setattr(sources.REGISTRY["asf_insar_burst"], "estimate", lambda *a: {
+        "looks": "10x2", "bursts": {"a": {"scenes": 3, "pairs": 2, "granule_pairs": [["a","b"],["b","c"]]}}})
+    result = inventory(service, data)
+    assert "not-public" not in str(result)
+    assert result["records"][0]["groups"]["a"]["remote_status"] == {"SUCCEEDED": 1, "not_listed": 1}

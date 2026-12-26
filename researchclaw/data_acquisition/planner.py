@@ -223,6 +223,8 @@ def draft(llm: Any, run_dir: Path, budget: dict[str, float], *, max_rounds: int 
         origin = run_dir / "ideation_evidence" / "manifest.json"
         if origin.is_file():
             survey = json.loads(origin.read_text(encoding="utf-8"))
+            if survey.get("availability"):
+                ctx["available_remote_products_not_quality_evidence"] = survey["availability"]
             if survey.get("parent_campaign"):
                 ctx["prior_protocol_feedback_not_current_instructions"] = survey.get("feedback", "")
         system += """

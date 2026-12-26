@@ -635,8 +635,13 @@ You cannot execute code yourself. For arithmetic toy traces provide stdlib Pytho
             self.service._progress(self.data,self.event,'IdeaSpark：正在导入已批准全文并诊断研究瓶颈',
                 operation='ideaspark',current=0,total=target,unit='构思任务',title='')
             p1=self.seed(root/'grounding')
-            plan=self.model('batch_plan','你负责分配多个独立IdeaSpark构思任务，不生成最终卡片。根据已确认的领域诊断，提出有实质区别的切入点，不为凑数更换地名或参数。输出JSON {"focuses":["简短中文切入点"]}。少于目标也如实返回，不虚构新证据。',
-                {'target':target,'diagnosis':p1,'direction':self.data['direction']},root/'batch_plan.json',reasoning=False)
+            batch_prompt='你负责分配多个独立IdeaSpark构思任务，不生成最终卡片。根据已确认的领域诊断，提出有实质区别的切入点，不为凑数更换地名或参数。输出JSON {"focuses":["简短中文切入点"]}。少于目标也如实返回，不虚构新证据。'
+            batch_input = {'target':target,'diagnosis':p1,'direction':self.data['direction']}
+            if self.data.get('availability'):
+                from .availability import CONSTRAINT
+                batch_prompt += CONSTRAINT
+                batch_input.update(availability=self.data['availability'], feedback=self.data.get('feedback', ''))
+            plan=self.model('batch_plan',batch_prompt,batch_input,root/'batch_plan.json',reasoning=False)
             if not isinstance(plan.get('focuses'),list):raise SessionError('IdeaSpark批量任务分配未返回方向列表。')
             focuses=list(dict.fromkeys(f for f in plan['focuses'] if isinstance(f,str) and f.strip()))[:target]
             if not focuses:raise SessionError('IdeaSpark未找到可分配的独立构思方向。')
