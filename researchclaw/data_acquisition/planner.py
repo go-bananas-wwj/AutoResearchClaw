@@ -258,8 +258,22 @@ catalogue_history 是宿主实测的历次目录摘要，只有完全相同参�
                 target = next(t for t in proposal["targets"] if t["id"] == request["target"])
                 selection = _load_selection(run_dir, request, target, estimates[str(idx)])
                 previews[str(idx)] = preview_processed(selection, preview_cache)
+                for burst, status in previews[str(idx)].items():
+                    if not status.get("expired_only"):
+                        continue
+                    looks = selection["looks"]
+                    base = Path(config.experiment.execution_check.data_base) / "shared" / "hyp3"
+                    keys = [(looks, *pair) for pair in selection["bursts"][burst]["granule_pairs"]]
+                    expired = [k for k in keys if k in preview_cache["expired"] and k not in preview_cache["jobs"]]
+                    if any(not (base / looks / burst / f"{a[14:22]}_{b[14:22]}" / ".complete").is_file()
+                           for _, a, b in expired):
+                        problems.append(f"acquisitions[{idx}] {burst} {looks} 存在已过期且未缓存的产品。"
+                                        f"相同影像对其他处理规格的完成数：{status['other_looks_completed']}。"
+                                        "由模型重新选取可用处理参数，沿用规格须保持方法与分辨率一致。")
             if previews:
                 proposal["product_schema_preview"] = previews
+            if problems:
+                return problems, estimates
             report = review(run_dir=run_dir, client_factory=lambda: LLMClient.from_rc_config(config),
                             plan={**proposal, "estimates": estimates})
             proposal["protocol_review"] = report

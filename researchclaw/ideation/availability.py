@@ -43,7 +43,9 @@ def inventory(service, data):
                     for job in sources.Hyp3(sources.earthdata_token()).all_jobs():
                         args = job["job_parameters"]
                         key = (args.get("looks", "20x4"), *args["granules"])
-                        if remote.get(key) != "SUCCEEDED":
+                        if sources.product_expired(job):
+                            remote.setdefault(key, "expired")
+                        elif remote.get(key) != "SUCCEEDED":
                             remote[key] = job["status_code"]
                 params = acq["params"]
                 estimates = sources.REGISTRY[acq["tool"]].estimate(params, target)

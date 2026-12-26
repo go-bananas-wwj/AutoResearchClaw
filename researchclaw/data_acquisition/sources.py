@@ -197,23 +197,47 @@ def product_schema(info: dict) -> dict:
     return {"sample_fields": fields, "directory_sha256": hashlib.sha256(tail).hexdigest()}
 
 
+def product_expired(job: dict) -> bool:
+    from datetime import datetime, timezone
+    when = job.get("expiration_time")
+    if not when:
+        return False
+    try:
+        return datetime.fromisoformat(when.replace("Z", "+00:00")) <= datetime.now(timezone.utc)
+    except (TypeError, ValueError, AttributeError):
+        return True
+
+
 def preview_processed(estimates: dict, lookup: dict) -> dict:
     """Sample a matching product per group. Catalogue counts do not imply valid pixels."""
     if "jobs" not in lookup:
         lookup["jobs"] = {}
+        lookup["expired"] = set()
         try:
             for job in Hyp3(earthdata_token()).all_jobs():
                 params = job["job_parameters"]
-                if job.get("status_code") == "SUCCEEDED" and job.get("files"):
-                    lookup["jobs"][(params.get("looks", "20x4"), *params["granules"])] = job
+                key = (params.get("looks", "20x4"), *params["granules"])
+                if product_expired(job):
+                    lookup["expired"].add(key)
+                elif job.get("status_code") == "SUCCEEDED" and job.get("files"):
+                    lookup["jobs"].setdefault(key, job)
         except Exception as exc:
             lookup["error"] = type(exc).__name__
     result = {}
     for name, row in estimates["bursts"].items():
         matches = [lookup["jobs"].get((estimates["looks"], *pair)) for pair in row["granule_pairs"]]
         available = [job for job in matches if job]
+        variants = {key[0] for key in lookup["jobs"]}
+        alternatives = {v: sum((v, *pair) in lookup["jobs"] for pair in row["granule_pairs"])
+                        for v in sorted(variants) if v != estimates["looks"]}
+        result[name] = {
+            "completed_pairs": len(available),
+            "expired_only": sum((estimates["looks"], *p) in lookup["expired"] and not j
+                                for p, j in zip(row["granule_pairs"], matches)),
+            "other_looks_completed": {k: n for k, n in alternatives.items() if n},
+        }
         if not available:
-            result[name] = {"unavailable": lookup.get("error", "no_completed_match")}
+            result[name]["unavailable"] = lookup.get("error", "no_completed_match")
             continue
         sample = available[0]
         key = sample["job_id"]
@@ -222,7 +246,7 @@ def preview_processed(estimates: dict, lookup: dict) -> dict:
                 lookup[key] = product_schema(sample["files"][0])
             except Exception as exc:
                 lookup[key] = {"unavailable": type(exc).__name__}
-        result[name] = {"completed_pairs": len(available), "sample_job_id": key, **lookup[key]}
+        result[name].update(sample_job_id=key, expires=sample.get("expiration_time"), **lookup[key])
     return result
 
 
@@ -291,10 +315,20 @@ class AsfInsarBurst:
         if all((looks, *pair) in ctx.submitted_pairs for pair in wanted):
             return
         hyp3 = Hyp3(earthdata_token())
-        known = {tuple(j["job_parameters"]["granules"]): j for j in hyp3.all_jobs()
-                 if j.get("status_code") != "FAILED" and j["job_parameters"].get("looks", "20x4") == looks}
+        known = {}
+        for job in hyp3.all_jobs():
+            params_used = job["job_parameters"]
+            pair = tuple(params_used["granules"])
+            if params_used.get("looks", "20x4") != looks or job.get("status_code") == "FAILED":
+                continue
+            if pair not in known or product_expired(known[pair]):
+                known[pair] = job
         pending: dict[str, list[tuple[str, str]]] = {}
         for pair, burst in wanted.items():
+            if pair in known and product_expired(known[pair]):
+                folder = ctx.base / "shared" / "hyp3" / looks / burst / f"{pair[0][14:22]}_{pair[1][14:22]}"
+                if not (folder / ".complete").is_file():
+                    raise RuntimeError(f"HyP3 {burst} {looks} 产物过期且未缓存；需重新规划，不自动重复付费")
             if pair not in known and (looks, *pair) not in ctx.submitted_pairs:
                 pending.setdefault(burst, []).append(pair)
         for burst, missing in pending.items():
@@ -324,7 +358,9 @@ class AsfInsarBurst:
                 if pair not in wanted or params_used.get("looks", "20x4") != looks:
                     continue
                 # A failed historical duplicate must not hide an active or successful job.
-                if priority.get(candidate["status_code"], 0) > priority.get(jobs.get(pair, {}).get("status_code"), -1):
+                existing = jobs.get(pair)
+                if not existing or (not product_expired(candidate), priority.get(candidate["status_code"], 0)) > (
+                        not product_expired(existing), priority.get(existing["status_code"], 0)):
                     jobs[pair] = candidate
             counts: dict[str, int] = {}
             progressed = False

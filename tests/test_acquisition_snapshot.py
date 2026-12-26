@@ -281,3 +281,21 @@ def test_preview_reads_zip_directory_only(monkeypatch):
     resp.status_code = 200
     with pytest.raises(ValueError, match="Range"):
         sources.product_schema({"size": size, "url": "https://example.invalid/product"})
+
+
+def test_hyp3_expired_products_do_not_shadow_accessible_look_variants(monkeypatch):
+    def job(look, age):
+        return {"job_parameters": {"granules": ["a", "b"], "looks": look},
+                "job_id": look + age, "expiration_time": age + "-01-01T00:00:00Z",
+                "status_code": "SUCCEEDED", "files": [{}]}
+    jobs = [job("20x4", "2099"), job("10x2", "2001"), job("20x4", "2001")]
+    monkeypatch.setattr(sources, "Hyp3", lambda t: SimpleNamespace(all_jobs=lambda: jobs))
+    monkeypatch.setattr(sources, "earthdata_token", lambda: None)
+    monkeypatch.setattr(sources, "product_schema", lambda f: {"sample_fields": ["_corr.tif"]})
+    groups = {"burst": {"granule_pairs": [["a", "b"]]}}
+    cache = {}
+    preview = sources.preview_processed({"looks": "10x2", "bursts": groups}, cache)["burst"]
+    assert preview["expired_only"] == 1 and preview["completed_pairs"] == 0
+    assert preview["other_looks_completed"] == {"20x4": 1}
+    current = sources.preview_processed({"looks": "20x4", "bursts": groups}, cache)["burst"]
+    assert current["expired_only"] == 0 and current["sample_job_id"] == "20x42099"
