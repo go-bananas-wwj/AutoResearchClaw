@@ -26,12 +26,14 @@ redesign 仅用于方案本身无法用真实数据回答或多轮独立预审�
 
 def observed_interfaces(run_dir, folder):
     """Expose only the preparation code bound to the saved dataset card, not raw data."""
-    import hashlib
+    from researchclaw.pipeline.execution_contract import digest
     card = read_json(run_dir / "prep/dataset_card.json", {})
     script = run_dir / "prep/workspace/prepare.py"
     result = {}
-    if script.is_file() and hashlib.sha256(script.read_bytes()).hexdigest() == card.get("prepare_script_sha256"):
-        result["producer"] = clean(script.read_text(errors="replace"), 60000)
+    if script.is_file():
+        producer = script.read_text(encoding="utf-8", errors="replace")
+        if digest(producer) == card.get("prepare_script_sha256"):
+            result["producer"] = clean(producer, 60000)
     if card:
         result["prepared_arrays"] = clean(json.dumps([
             {key: entry.get(key) for key in ("dataset_id", "units", "description", "arrays")}
@@ -66,7 +68,10 @@ def failure_material(run_dir, job):
             current_round = loop / "rounds" / f"round-{number:02d}"
             paths.extend(current_round / path for path in ("review.json", "round.json", "method_acceptance.json"))
             items.update(observed_interfaces(run_dir, current_round))
-        paths += [run_dir / "research_loop/state.json", run_dir / "research_loop/paper/status.json"]
+        paths += [run_dir / "research_loop/state.json", run_dir / "research_loop/paper/status.json",
+                  loop / "response/after.json", loop / "response/review.json"]
+        for pattern in ("diagnostics/*/receipt.json", "addendum/*/failure.json", "protocol_checks/*/check.json"):
+            paths += sorted(loop.glob(pattern), key=lambda p: p.stat().st_mtime)[-1:]
     for path in paths:
         if path.is_file():
             items[str(path.relative_to(run_dir))] = clean(path.read_text(errors="replace"), 24000)
@@ -212,6 +217,18 @@ def watch(run_dir, *, poll=20, max_redesigns=3):
         if (job["state"] != "failed" and not schema_pause(run_dir, job)) or jobs.cancel_requested(run_dir):
             return run_dir, job["state"]
         config = load_job_config(job)
+        summary = read_json(run_dir / "pipeline_summary.json", {})
+        if (summary.get("final_stage") == 13 and job["state"] == "failed"
+                and not job.get("response_review") and (run_dir / "experiment_tree/best.json").is_file()):
+            from researchclaw.pipeline.execution_contract import _tree
+            from researchclaw.research_loop.response import assess, queue_response
+            if _tree(run_dir, config).best():
+                candidate = assess(run_dir=run_dir, config=config,
+                                   client_factory=lambda: LLMClient.from_rc_config(config))
+                if candidate:
+                    if queue_response(run_dir, job, candidate):
+                        continue
+                    return run_dir, job["state"]
         decision = diagnose(run_dir=run_dir, job=job, client_factory=lambda: LLMClient.from_rc_config(config))
         if recover(run_dir, job, decision):
             continue

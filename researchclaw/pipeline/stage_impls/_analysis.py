@@ -1139,6 +1139,14 @@ def _execute_research_decision(
                                artifacts=(), evidence_refs=(),
                                error=f"研究循环尚未批准写作（状态：{_st.get('status') or '未知'}），须先完成阶段 13")
         _rounds = sorted((loop_dir(run_dir) / "rounds").glob("round-*/review.md"))
+        if _st.get("response_review"):
+            report = loop_dir(run_dir) / "response" / "review.json"
+            review = _rj(report, {})
+            if (review.get("input_hash") != _st["response_review"] or review.get("decision") != "write"
+                    or not report.with_suffix(".md").is_file()):
+                return StageResult(stage=Stage.RESEARCH_DECISION, status=StageStatus.FAILED, artifacts=(),
+                                   error="独立补证复审与写作决定不一致")
+            _rounds.append(report.with_suffix(".md"))
         decision_md = (f"## Decision\nPROCEED\n\n研究循环结果：{_st.get('status')}（第 {_st.get('round')} 轮）\n\n"
                        + (_rounds[-1].read_text(encoding="utf-8") if _rounds else ""))
         (stage_dir / "decision.md").write_text(decision_md, encoding="utf-8")
