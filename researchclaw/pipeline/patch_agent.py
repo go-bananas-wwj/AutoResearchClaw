@@ -157,6 +157,7 @@ class PatchCodeAgent:
         spec = {k: self.spec.get(k) for k in ("topic", "scientific_question", "primary_metric",
                 "secondary_metrics", "validation_level", "datasets", "real_data", "method_requirements",
                 "baselines", "ablations", "entrypoint", "resources", "deferred_validation")}
+        spec.update({k: self.spec[k] for k in ("benchmark_protocol", "protocol_review") if k in self.spec})
         if self.spec.get("prepared_data"):  # 仅有实验准备产物时加入，旧项目提示词与缓存不变
             spec["prepared_data"] = self.spec["prepared_data"]
         parts = [f"## 当前步骤：{step}\n{instruction}",

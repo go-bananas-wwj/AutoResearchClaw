@@ -104,17 +104,35 @@ def build_ledger(run_dir: Path, *, data_roots: tuple[str, ...] = ()) -> dict[str
     if best:
         from researchclaw.pipeline.experiment_tree import ExperimentTree
         tree = ExperimentTree(run_dir, best.get("direction", "minimize"))
+        from researchclaw.worker.jobs import read_job
+        delegated = (read_job(run_dir) or {}).get("paper_campaign")
+        if delegated or best.get("results_sha256"):
+            if (not best.get("results_sha256") or not best.get("results_path") or tree.best() != best):
+                raise ValueError("最佳节点没有可验证的正式结果")
+            bound = (run_dir / best["results_path"]).resolve()
+            if not bound.is_relative_to(run_dir.resolve()):
+                raise ValueError("正式结果文件越界")
+            candidates = [bound]
+        else:
+            candidates = sorted((run_dir / ".formal_runs").glob(f"*-{best['node']}/results.json"))
+            candidates += sorted(run_dir.glob("stage-13/experiment_v*/results.json"))
         files = tree.files_at(best["commit"])
         entries += [{**row, "node": best["node"], "commit": best["commit"]} for row in _settings(files)]
-        for results in sorted((run_dir / ".formal_runs").glob(f"*-{best['node']}/results.json")) + \
-                sorted(run_dir.glob(f"stage-13/experiment_v*/results.json")):
+        for results in candidates:
             try:
-                data = json.loads(results.read_text())
+                raw = results.read_bytes()
+                if best.get("results_sha256"):
+                    import hashlib
+                    if hashlib.sha256(raw).hexdigest() != best["results_sha256"]:
+                        raise ValueError("正式结果哈希变化")
+                data = json.loads(raw)
             except (OSError, ValueError):
+                if best.get("results_sha256"):
+                    raise
                 continue
             for key, value in _flatten(data, max_list=MAX_LIST_LEAVES).items():
                 entries.append({"kind": "result", "value": value, "name": key, "node": best["node"],
-                                "commit": best["commit"], "file": str(results.relative_to(run_dir))})
+                                "commit": best["commit"], "file": str(results.resolve().relative_to(run_dir.resolve()))})
             break
         # 正式运行记录（阶段 12 回执）：用时、时间预算，只取主指标与最佳节点一致的那次
         for record in sorted((run_dir / "stage-12" / "runs").glob("run-*.json")):
@@ -188,7 +206,7 @@ def _matches(number: float, value: float) -> bool:
     return False
 
 
-_NUM = re.compile(r"(?<![\w.\\])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?%?")
+_NUM = re.compile(r"(?<![A-Za-z0-9_.\\])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?%?")
 _SKIP_COMMANDS = re.compile(r"\\(?:cite[pt]?|ref|eqref|label|includegraphics|usepackage|documentclass|"
                             r"begin|end|vspace|hspace|setlength|fontsize|bibliographystyle|bibliography|"
                             r"input|url|href)\s*(?:\[[^\]]*\])?\{[^}]*\}")
@@ -208,10 +226,11 @@ def check_claims(text: str, ledger: dict[str, Any], *, small_int_exempt: int = 1
     unsupported, derived, checked, cites = [], [], 0, 0
     for m in re.finditer(r"\\cite[pt]?\s*(?:\[[^\]]*\])?\{([^}]*)\}", body):
         for key in (k.strip() for k in m.group(1).split(",")):
-            cites += 1
-            if key and key not in keys:
+            if key and key in keys:
+                cites += 1
+            else:
                 unsupported.append({"kind": "citation", "value": key, "context": body[max(0, m.start() - 60):m.end() + 20]})
-    scrubbed = _SKIP_COMMANDS.sub(" ", body)
+    scrubbed = _SKIP_COMMANDS.sub(" ", body).replace(r"\%", "%")
     scrubbed = re.sub(r"(?m)^(\s*)\d+:", r"\1 ", scrubbed)  # 算法步骤编号 "11: ..." 是结构不是主张
     for m in _NUM.finditer(scrubbed):
         raw = m.group(0)

@@ -185,6 +185,7 @@ def draft(llm: Any, run_dir: Path, budget: dict[str, float], *, max_rounds: int 
             config = load_job_config(read_job(run_dir))
             report = review(run_dir=run_dir, client_factory=lambda: LLMClient.from_rc_config(config),
                             plan={**proposal, "estimates": estimates})
+            proposal["protocol_review"] = report
             if report["verdict"] != "proceed":
                 problems.append("独立预审未通过：" + json.dumps(report, ensure_ascii=False))
         return problems, estimates

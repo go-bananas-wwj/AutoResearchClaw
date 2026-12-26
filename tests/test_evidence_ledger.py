@@ -76,3 +76,20 @@ def test_run_record_and_algorithm_steps(tmp_path):
     text = '\\begin{document} 运行约 482 s 完成，预算 900 s。\n11: Compute r\n12: return\n'
     assert check_claims(text, ledger)['unsupported'] == []
     assert [u['value'] for u in check_claims('\\begin{document} 增量 11 mm', ledger)['unsupported']] == ['11']
+
+
+def test_empty_citations_and_adjacent_percentages_need_evidence():
+    report = check_claims(r'主指标为97.35\%，对照组7\%。\cite{} \cite{known,unknown}',
+                          {'entries': [{'kind': 'literature', 'key': 'known'}]})
+    assert report['citations_checked'] == 1 and report['checked'] == 2
+    assert {u['value'] for u in report['unsupported']} == {'', 'unknown', '7%', '97.35%'}
+
+
+def test_campaign_ledger_refuses_unbound_snapshot(tmp_path):
+    import pytest
+    from researchclaw.worker.jobs import write_job
+
+    run, data, node = _run(tmp_path)
+    write_job(run, {'paper_campaign': True})
+    with pytest.raises(ValueError, match='最佳节点'):
+        build_ledger(run)

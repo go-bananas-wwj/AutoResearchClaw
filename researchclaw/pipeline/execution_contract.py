@@ -41,8 +41,15 @@ def confirmed_method(run_dir: Path, plan: dict) -> dict:
     path = run_dir / "research_brief.json"
     if path.is_file():
         brief = json.loads(path.read_text())
-        return {k: brief[k] for k in ("topic", "scientific_question", "hypotheses",
-                "experiment_scope", "metrics", "datasets", "risks") if k in brief}
+        source = {k: brief[k] for k in ("topic", "scientific_question", "hypotheses",
+                  "experiment_scope", "metrics", "datasets", "risks") if k in brief}
+        data_path = run_dir / "stage-09" / "data_plan.json"
+        if data_path.is_file():
+            proposal = json.loads(data_path.read_text())
+            if proposal.get("protocol_review", {}).get("verdict") == "proceed":
+                source["benchmark_protocol"] = proposal["benchmark_protocol"]
+                source["protocol_review"] = proposal["protocol_review"]
+        return source
     return plan
 
 
@@ -303,7 +310,13 @@ def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
         emit("plan", f"编写可执行实验计划 · 第 {attempt+1} 轮", run_dir=run_dir,
              phase="planning", status="running", model=config.llm.primary_model)
         try:
-            response = _plan_chat(llm, _PLAN_SYSTEM, json.dumps(
+            instruction = _PLAN_SYSTEM
+            if source.get("protocol_review"):
+                instruction += """
+必须执行 benchmark_protocol 和 protocol_review 的数据门槛、独立验证和停止条件。
+将各条件写成可测方法要求，正式 results.json 须给出逐条实际数值和通过状态，无法验证时停止并保留原因。
+不要将预审通过理解成效果已验证。宿主原样加入预审要求，不要复制长篇输入。"""
+            response = _plan_chat(llm, instruction, json.dumps(
                 {"confirmed_method": source, "original_plan": original, "current_plan": plan,
                  "measured_resources": resources, "previous_errors": errors,
                  "execution_target": {"metric_key": config.experiment.metric_key,
@@ -316,6 +329,9 @@ def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
             if getattr(response, "truncated", False):
                 raise ValueError("实施计划截断")
             plan = json.loads(response.content)
+            if isinstance(plan, dict) and source.get("protocol_review"):
+                for key in ("benchmark_protocol", "protocol_review"):
+                    plan[key] = source[key]
             errors = validate_plan(plan, resources, source) if isinstance(plan, dict) else ["计划不是对象"]
             if isinstance(plan, dict):
                 from researchclaw.pipeline.experiment_spec import build_spec, validate_spec
@@ -334,6 +350,7 @@ def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
             # every confirmed scientific mechanism survived scope reduction.
             review = _plan_chat(llm, """核对确认方法与实施计划。逐项检查核心机制和终点是否被偷换/遗漏，
 资源和数据文字是否与实测值一致。允许如实标注的合成 pilot，但不得声称已验证真实场景。
+如有 protocol_review，必须把预审实测门槛、参考独立性和停止条件作为必需终点；仅原样列出、无具体检验步骤视为遗漏。
 确认材料可以保留原长期研究目标与预算；只核对本轮计划预算，不要求篡改历史确认材料。
 这是实施可行性与方法覆盖检查，不是论文发表或新颖性审查。
 只把核心机制缺失/偷换、不可执行的公式或接口矛盾、虚构数据/资源、遗漏必需终点作为阻断问题。
