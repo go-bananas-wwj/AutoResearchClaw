@@ -251,3 +251,33 @@ def test_each_acquisition_requires_nonempty_files_even_on_resume(tmp_path, monke
     tool.acquire.side_effect = None
     with pytest.raises(RuntimeError, match=r"acquisitions\[0\].*未取得有效"):
         _execute(tmp_path, run, plan)
+
+
+def test_calendar_binds_actual_dates_and_tracks():
+    group = {"pairs": [("one", "two")], "scenes": [
+        {"time": "2020-01-29T00:00", "granule": "one", "direction": "ASCENDING", "path": 33},
+        {"time": "2020-02-10T00:00", "granule": "two", "direction": "ASCENDING", "path": 33}]}
+    assert sources._acquisition_calendar(group) == {
+        "flight_directions": ["ASCENDING"], "orbit_paths": ["33"],
+        "pair_dates": [["2020-01-29", "2020-02-10"]]}
+
+
+def test_preview_reads_zip_directory_only(monkeypatch):
+    import io
+    from contextlib import nullcontext
+    body = io.BytesIO()
+    with zipfile.ZipFile(body, "w") as z:
+        z.writestr("example_corr.tif", b"x" * 100000)
+        z.writestr("unrelated_data", b"data")
+        z.writestr("empty_conncomp.tif", b"")
+    size = len(body.getvalue())
+    resp = SimpleNamespace(status_code=206, raw=io.BytesIO(body.getvalue()[-65536:]),
+                           headers={"Content-Range": f"bytes {size-65536}-{size-1}/{size}"})
+    call = Mock(return_value=nullcontext(resp))
+    monkeypatch.setattr(sources.requests, "get", call)
+    schema = sources.product_schema({"size": size, "url": "https://example.invalid/product"})
+    assert schema["sample_fields"] == ["_corr.tif"]
+    assert call.call_args.kwargs["headers"]["Range"] == f"bytes={size-65536}-{size-1}"
+    resp.status_code = 200
+    with pytest.raises(ValueError, match="Range"):
+        sources.product_schema({"size": size, "url": "https://example.invalid/product"})

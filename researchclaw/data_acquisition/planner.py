@@ -238,6 +238,8 @@ catalogue_history 是宿主实测的历次目录摘要，只有完全相同参�
 禁止在方案中自行提供 protocol_review、estimates 或审批状态。"""
         max_rounds = max(max_rounds, 5)
 
+    preview_cache = {}
+
     def check_plan(proposal):
         problems, estimates = validate(proposal, run_dir, budget)
         if not problems and delegated:
@@ -247,6 +249,17 @@ catalogue_history 是宿主实测的历次目录摘要，只有完全相同参�
             from researchclaw.research_loop.protocol_review import review
             from researchclaw.worker.execution import load_job_config
             config = load_job_config(read_job(run_dir))
+            from researchclaw.data_acquisition.sources import preview_processed
+            proposal.pop("product_schema_preview", None)
+            previews = {}
+            for idx, request in enumerate(proposal["acquisitions"]):
+                if request["tool"] != "asf_insar_burst":
+                    continue
+                target = next(t for t in proposal["targets"] if t["id"] == request["target"])
+                selection = _load_selection(run_dir, request, target, estimates[str(idx)])
+                previews[str(idx)] = preview_processed(selection, preview_cache)
+            if previews:
+                proposal["product_schema_preview"] = previews
             report = review(run_dir=run_dir, client_factory=lambda: LLMClient.from_rc_config(config),
                             plan={**proposal, "estimates": estimates})
             proposal["protocol_review"] = report

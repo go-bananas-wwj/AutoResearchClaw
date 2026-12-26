@@ -13,6 +13,7 @@ jobs instead of paying twice.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -163,6 +164,68 @@ class Hyp3:
         return int(resp.json().get("remaining_credits") or 0)
 
 
+def _acquisition_calendar(item: dict) -> dict:
+    """Expose real temporal support, without deciding the study's evaluation windows."""
+    scenes = item.get("scenes") or []
+    dates = {s["granule"]: s["time"][:10] for s in scenes if s.get("time") and s.get("granule")}
+    return {
+        "flight_directions": sorted({s["direction"] for s in scenes if s.get("direction")}),
+        "orbit_paths": sorted({str(s["path"]) for s in scenes if s.get("path") is not None}),
+        "pair_dates": [[dates[a], dates[b]] for a, b in item["pairs"] if a in dates and b in dates],
+    }
+
+
+def product_schema(info: dict) -> dict:
+    """Read only the ZIP directory of a completed product; never submit or extract."""
+    size = int(info["size"])
+    start = max(0, size - 65536)
+    if size <= 0 or not str(info["url"]).startswith("https://"):
+        raise ValueError("Invalid product metadata")
+    with requests.get(info["url"], headers={"Range": f"bytes={start}-{size-1}"},
+                      stream=True, timeout=20) as response:
+        if response.status_code == 206:
+            if response.headers.get("Content-Range") != f"bytes {start}-{size-1}/{size}":
+                raise ValueError("Product byte range mismatch")
+        elif response.status_code != 200 or start:
+            raise ValueError("Range preview unavailable")
+        tail = response.raw.read(size - start + 1)
+    if len(tail) != size - start:
+        raise ValueError("Product length mismatch")
+    with zipfile.ZipFile(io.BytesIO(tail)) as archive:
+        fields = sorted({suffix for name in archive.namelist() for suffix in INSAR_KEEP
+                         if name.endswith(suffix) and archive.getinfo(name).file_size > 0})
+    return {"sample_fields": fields, "directory_sha256": hashlib.sha256(tail).hexdigest()}
+
+
+def preview_processed(estimates: dict, lookup: dict) -> dict:
+    """Sample a matching product per group. Catalogue counts do not imply valid pixels."""
+    if "jobs" not in lookup:
+        lookup["jobs"] = {}
+        try:
+            for job in Hyp3(earthdata_token()).all_jobs():
+                params = job["job_parameters"]
+                if job.get("status_code") == "SUCCEEDED" and job.get("files"):
+                    lookup["jobs"][(params.get("looks", "20x4"), *params["granules"])] = job
+        except Exception as exc:
+            lookup["error"] = type(exc).__name__
+    result = {}
+    for name, row in estimates["bursts"].items():
+        matches = [lookup["jobs"].get((estimates["looks"], *pair)) for pair in row["granule_pairs"]]
+        available = [job for job in matches if job]
+        if not available:
+            result[name] = {"unavailable": lookup.get("error", "no_completed_match")}
+            continue
+        sample = available[0]
+        key = sample["job_id"]
+        if key not in lookup:
+            try:
+                lookup[key] = product_schema(sample["files"][0])
+            except Exception as exc:
+                lookup[key] = {"unavailable": type(exc).__name__}
+        result[name] = {"completed_pairs": len(available), "sample_job_id": key, **lookup[key]}
+    return result
+
+
 class AsfInsarBurst:
     """Sentinel-1 burst interferograms (wrapped phase, coherence, geometry) via ASF HyP3."""
 
@@ -182,7 +245,7 @@ class AsfInsarBurst:
         plan = self.plan(params, target)
         pairs = sum(len(v["pairs"]) for v in plan.values())
         return {"bursts": {b: {"scenes": len(v.get("scenes", [])), "pairs": len(v["pairs"]),
-                               "granule_pairs": [list(p) for p in v["pairs"]]} for b, v in plan.items()},
+                               **_acquisition_calendar(v), "granule_pairs": [list(p) for p in v["pairs"]]} for b, v in plan.items()},
                 "looks": params.get("looks", "10x2"),
                 "credits": pairs, "gb": round(pairs * 0.025, 2)}
 
