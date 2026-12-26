@@ -99,7 +99,7 @@ def run_research_loop(run_dir: Path, stage_dir: Path, config: Any, llm: Any, *, 
     if llm is None:
         raise ValueError("研究循环需要模型")
     tree = _tree(run_dir, config)
-    if tree.best() is None:
+    if tree.best() is None and not read_json(charter_mod.charter_path(run_dir), {}).get("confirmed"):
         raise ValueError("实验树没有最佳节点：先完成阶段 10–12 的首个实现与正式运行")
     spec = read_json(run_dir / "stage-09" / "experiment_spec.json", {}) or {}
     plan_text = _read_prior_artifact(run_dir, "exp_plan.yaml") or ""
@@ -141,6 +141,10 @@ def run_research_loop(run_dir: Path, stage_dir: Path, config: Any, llm: Any, *, 
         write_json(charter_mod.charter_path(run_dir), charter)
 
     max_rounds = int(charter.get("max_rounds") or config.experiment.research_loop.max_rounds)
+    from researchclaw.research_loop.technical_retry import resume_failed_round
+    repairing = resume_failed_round(run_dir, tree, max_rounds)
+    if tree.best() is None and not repairing:
+        raise ValueError("原始节点不具备确认性指标，禁止按旧成绩写作或比较")
     previous: dict[str, Any] | None = None
     st = state(run_dir)
     start = 1

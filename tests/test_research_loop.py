@@ -305,3 +305,43 @@ def test_confirmed_charter_keeps_baseline_after_improvement(tmp_path, monkeypatc
     (run / 'research_brief.json').write_text('{"topic":"changed"}')
     with pytest.raises(ValueError, match='立项依据'):
         loop.run_research_loop(run, stage, _config(), FakeLLM([]))
+
+
+@pytest.mark.parametrize("stage,has_metric,should_resume", [("gate", False, True), ("formal", True, False),
+                                                       ("formal", False, True), ("success", False, False)])
+def test_technical_retry_preserves_frozen_plan(tmp_path, stage, has_metric, should_resume):
+    from researchclaw.research_loop.technical_retry import resume_failed_round
+    from researchclaw.research_loop.common import round_dir, write_json, save_state, read_json
+    from researchclaw.worker import jobs
+
+    run, tree = _run(tmp_path)
+    import hashlib
+    from researchclaw.pipeline.experiment_tree import result_path
+    base = tree.best()["node"]
+    result = result_path(run, base)
+    result.parent.mkdir(parents=True)
+    result.write_text(json.dumps({KEY: 400}))
+    tree.set_metric(base, 400, metric_key=KEY, results_sha256=hashlib.sha256(result.read_bytes()).hexdigest())
+    assert tree.promote(base)[0]
+    latest = tree.add({"main.py": "pass"}, parent=base, action="round-3", stage=13)["id"]
+    folder = round_dir(run, 3)
+    save_state(run, round=3, status="stop")
+    write_json(folder / "plan.json", {"hypothesis": "original"})
+    write_json(folder / "round.json", {"base": base, "done": True, "outcome": {
+        "stage": stage, "failure": "gate" if stage != "success" else "",
+        "metrics": {"score": 3} if has_metric else {}}})
+    history = run / "recovery_history" / "test"
+    history.mkdir(parents=True)
+    receipt = {"stage": 13, "action": "repair", "archive": "recovery_history/test", "input_hash": "x"}
+    jobs.write_job(run, {"paper_campaign": True, "auto_approve": True, "campaign_repairs": [receipt]})
+    assert resume_failed_round(run, tree, 3) is should_resume
+    assert read_json(folder / "plan.json") == {"hypothesis": "original"}
+    assert read_json(folder / "round.json")["base"] == (latest if should_resume else base)
+    assert tree.best()["node"] == base
+    if should_resume:
+        assert read_json(history / "failed_round/round.json")["done"]
+        assert resume_failed_round(run, tree, 3)
+        write_json(folder / "round.json", {"done": True})
+        save_state(run, status="stop")
+        assert not resume_failed_round(run, tree, 3)
+        assert read_json(folder / "round.json") == {"done": True}

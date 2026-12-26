@@ -276,8 +276,15 @@ class Round:
         files = dict(self.tree.files_at(base["commit"]))
         files["rcstyle.mplstyle"] = RCSTYLE
         self._emit("实现本轮改动", plan.get("change_summary") or plan["hypothesis"])
+        retry = self.meta.get("technical_retry")
+        instruction = "只做本轮改动：" + plan["implementation_instruction"]
+        if retry:
+            from researchclaw.worker.jobs import repair_advice
+            instruction = ("这是上次未通过验收的草稿，尚无有效结果。保留正确部分，只修复技术错误，禁止更换问题、"
+                           "修改预注册条件、抹除真实停止或伪造指标。\n" + retry["failure"] + "\n" +
+                           repair_advice(self.run_dir, 13) + "\n冻结的原任务：" + plan["implementation_instruction"])
         try:
-            files = agent.step(f"round-{self.n}", "只做本轮改动：" + plan["implementation_instruction"]
+            files = agent.step(f"round-{self.n}", instruction
                                + "\n本轮假设：" + plan["hypothesis"] + "\n唯一改动的变量：" + plan["variable_changed"]
                                + "\n不得改变已确认方法的其余部分，不得削弱已有断言；新增的诊断量写进 results.json。", files)
         except PatchError as exc:

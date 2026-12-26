@@ -59,6 +59,13 @@ def failure_material(run_dir, job):
                       folder / "experiment/.rc-validation/data_receipts.json"])
         items.update(observed_interfaces(run_dir, folder))
     if stage >= 13:
+        loop = run_dir / "research_loop"
+        current = read_json(loop / "state.json", {})
+        number = current.get("round")
+        if isinstance(number, int):
+            current_round = loop / "rounds" / f"round-{number:02d}"
+            paths.extend(current_round / path for path in ("review.json", "round.json", "method_acceptance.json"))
+            items.update(observed_interfaces(run_dir, current_round))
         paths += [run_dir / "research_loop/state.json", run_dir / "research_loop/paper/status.json"]
     for path in paths:
         if path.is_file():
