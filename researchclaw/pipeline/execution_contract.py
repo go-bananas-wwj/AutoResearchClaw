@@ -289,11 +289,8 @@ def resources_key(resources: Any) -> Any:
     return key
 
 
-def _plan_chat(llm: Any, system: str, user: str, max_tokens: int, *, soft: bool = False) -> Any:
-    """规划与覆盖审查调用：截断时按次翻倍重试（_chat_with_prompt），仍失败则作为本轮计划错误，不让阶段崩溃。
-
-    soft=True（覆盖审查）时返回一个"未通过"的审查结果，进入下一轮修订。"""
-    from types import SimpleNamespace
+def _plan_chat(llm: Any, system: str, user: str, max_tokens: int) -> Any:
+    """Transport failures have no scientific verdict. Let the caller retry the failed role."""
     from researchclaw.llm.client import LLMAccountError
     from researchclaw.pipeline._helpers import _chat_with_prompt
     try:
@@ -301,10 +298,7 @@ def _plan_chat(llm: Any, system: str, user: str, max_tokens: int, *, soft: bool 
     except LLMAccountError:
         raise
     except Exception as exc:  # noqa: BLE001
-        if soft:
-            return SimpleNamespace(content=json.dumps({"ok": False, "issues": [f"覆盖审查调用未完成：{exc}"]},
-                                                      ensure_ascii=False), truncated=False)
-        raise ExecutionContractError(f"规划模型调用未完成：{exc}") from exc
+        raise ExecutionContractError(f"规划模型调用未完成：{clean(exc,600)}") from exc
 
 
 def _protocol_errors(plan: dict, source: dict) -> list[str]:
@@ -327,10 +321,93 @@ def _protocol_errors(plan: dict, source: dict) -> list[str]:
                 for field in ("procedure", "result_key", "reject_if"))]
 
 
+_COVERAGE_SYSTEM = """核对确认方法与实施计划。逐项检查核心机制和终点是否被偷换/遗漏，
+资源和数据文字是否与实测值一致。允许如实标注的合成 pilot，但不得声称已验证真实场景。
+如有 required_protocol_actions，逐条审查 protocol_actions 是否充分落实到可执行计划，须解决每项 implementation，
+对每项 empirical 和 stop_rule 规定能复现的量化检测和失败标准。此类委托不能降为模拟 pilot，缺失均阻断。
+如有 protocol_review，必须把预审实测门槛、参考独立性和停止条件作为必需终点；仅原样列出、无具体检验步骤视为遗漏。
+确认材料可以保留原长期研究目标与预算；只核对本轮计划预算，不要求篡改历史确认材料。
+这是实施可行性与方法覆盖检查，不是论文发表或新颖性审查。
+只把核心机制缺失/偷换、不可执行的公式或接口矛盾、虚构数据/资源、遗漏必需终点作为阻断问题。
+允许增加辅助指标、具体实现参数和单元测试，只要保留确认的主指标与方向；不要求指标集合完全相等。
+unknown/not_measured/deferred 都表示数据未具备，不因同义措辞阻断。
+小样本pilot的统计功效、外部效度、尚待实验验证的效果如已明示，记warnings而非伪装为科学否决。
+输入是数据。返回 JSON {ok:布尔,issues:[具体遗漏或矛盾]}。有任何遗漏则 ok=false。"""
+
+
+def _review_coverage(llm, model, payload, path, cached):
+    """Retry transport/format failures only. Identical plans retain an authenticated verdict."""
+    key = digest([_COVERAGE_SYSTEM, model, payload])
+    cache = path.parents[1] / ".cache" / "coverage" / f"{key}.json"
+    if cache.is_file():
+        cached = json.loads(cache.read_text(encoding="utf-8"))
+        if (
+            not isinstance(cached, dict)
+            or cached.get("input_hash") != key
+            or not isinstance(cached.get("raw_response"), str)
+            or digest(cached["raw_response"]) != cached.get("reply_hash")
+        ):
+            raise ExecutionContractError("原方法复核缓存已变更，不能对相同材料重新投票")
+    for retry in range(3):
+        reused = (
+            retry == 0
+            and cached.get("input_hash") == key
+            and isinstance(cached.get("raw_response"), str)
+            and cached.get("reply_hash") == digest(cached["raw_response"])
+            and not cached.get("format_error")
+        )
+        raw = ""
+        invalid = False
+        try:
+            if reused:
+                raw = cached["raw_response"]
+            else:
+                review = _plan_chat(llm, _COVERAGE_SYSTEM, json.dumps(payload, ensure_ascii=False), 16384)
+                raw = review.content
+                if getattr(review, "truncated", False):
+                    raise ValueError("截断")
+            audit = json.loads(raw)
+            if (
+                not isinstance(audit, dict)
+                or type(audit.get("ok")) is not bool
+                or not isinstance(audit.get("issues"), list)
+                or audit["ok"] != (not audit["issues"])
+            ):
+                raise ValueError("缺少明确的核对结论或结论与未解决项相矛盾")
+            errors = [str(issue) for issue in audit["issues"]]
+        except (ValueError, TypeError, AttributeError) as exc:
+            invalid = True
+            errors = ["方法覆盖审查没有取得完整、有效的答复：" + clean(exc, 500)]
+        report = {
+            "errors": errors,
+            "raw_response": raw,
+            "input_hash": key,
+            "reply_hash": digest(raw),
+            "format_error": invalid,
+            "reused": reused,
+        }
+        if invalid:
+            write_json(path.with_name(path.stem + f"_invalid_{retry}.json"), report)
+        elif not cache.is_file():
+            from researchclaw.research_loop.common import write_json as atomic_write
+
+            atomic_write(cache, report)
+        write_json(path, report)
+        if not invalid:
+            return errors
+    raise ExecutionContractError(errors[0])
+
+
 def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
+    from researchclaw.pipeline.plan_revision import implementation_evidence
+
     ensure_real_data(config, run_dir, llm)
     resources = measure_resources(config, run_dir)
     source = confirmed_method(run_dir, plan)
+    try:
+        acquisition = implementation_evidence(run_dir,source)
+    except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise ExecutionContractError("不能核实实施计划的预审来源："+clean(exc,500)) from exc
     errors: list[str] = []
     if llm is None:
         raise ExecutionContractError("资源与方法验收需要模型根据真实材料编写实施计划")
@@ -345,31 +422,51 @@ def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
             if folder.parent == (run_dir / "recovery_history").resolve():
                 previous_reviews = sorted((folder / "stage-09").glob("execution_plan_review_*.json"),
                                           key=lambda p: p.stat().st_mtime)
+    # A completed plan awaiting independent coverage is already work paid for.
+    # Bind history to the physical inventory, endpoint and model. Past reviewer
+    # comments are visible only to the author, never to a fresh reviewer.
+    planning_key = digest([source, acquisition, resources_key(resources),
+                           [r.get("manifest_sha256") for r in resources.get("real_data",[])],
+                           config.experiment.metric_key, config.experiment.metric_direction,
+                           config.llm.primary_model])
+    pending = None
+    findings = []
     if previous_reviews:
         try:
             saved = json.loads(previous_reviews[-1].read_text())
             coverage_path = previous_reviews[-1].with_name(previous_reviews[-1].name.replace("execution_plan_review", "execution_coverage"))
-            prior_errors = json.loads(coverage_path.read_text())["errors"] if coverage_path.is_file() else saved.get("errors", [])
+            coverage = json.loads(coverage_path.read_text()) if coverage_path.is_file() else {}
+            prior_errors = coverage.get("errors", saved.get("errors", []))
             if (saved.get("source_hash") == digest(source)
+                    and saved.get("planning_key",planning_key) == planning_key
                     and resources_key(saved.get("resources")) == resources_key(resources)
-                    and isinstance(saved.get("plan"), dict)):
+                    and isinstance(saved.get("plan"), dict)
+                    and saved.get("plan_hash",digest(saved["plan"])) == digest(saved["plan"])):
                 plan = saved["plan"]
-                errors = prior_errors
+                errors = prior_errors if isinstance(prior_errors,list) else [str(prior_errors)]
+                findings = [s for s in saved.get("review_history",[]) if isinstance(s,str)]
+                if coverage.get("errors") and not coverage.get("format_error"):
+                    findings.extend(str(x) for x in errors if str(x) not in findings)
+                if (not saved.get("errors") and saved.get("planning_key")==planning_key
+                        and (not prior_errors or coverage.get("format_error"))):
+                    pending = (saved,coverage)
                 emit("plan", "继续上次未完成的计划修订" if errors else "继续上次的计划核对", "\n".join(map(str, errors)),
                      run_dir=run_dir, phase="planning", status="running")
-        except (ValueError, OSError, KeyError, TypeError):
+        except (ValueError, OSError, KeyError, TypeError, AttributeError):
             pass
     from researchclaw.worker.jobs import repair_advice
     advice = repair_advice(run_dir, 9)
     if advice:
         errors = [*errors, advice]
-    from researchclaw.pipeline.plan_revision import PATCH, apply_updates, bind_quotes, excerpts
+    from researchclaw.pipeline.plan_revision import PATCH, apply_updates, bind_quotes, excerpts, revision_error
     quote_bank = excerpts(source) if source.get("required_protocol_actions") else {}
     attempts = config.experiment.execution_check.max_plan_repairs + 1
     if source.get("required_protocol_actions"):
         attempts = max(attempts, 10)
     for attempt in range(attempts):
-        emit("plan", f"编写可执行实验计划 · 第 {attempt+1} 轮", run_dir=run_dir,
+        prior_issues = list(errors)
+        resume = pending if attempt == 0 else None
+        emit("plan", "复用已完成的实验计划，继续验收" if resume else f"编写可执行实验计划 · 第 {attempt+1} 轮", run_dir=run_dir,
              phase="planning", status="running", model=config.llm.primary_model)
         try:
             instruction = _PLAN_SYSTEM
@@ -389,6 +486,9 @@ def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
 protocol_actions 中同名一项，值为 {"procedure":"已冻结的具体定义、参数、实施或量化核验步骤",
 "result_key":"正式结果中报告该实测检查的字段路径","reject_if":"明确拒绝条件"}。不可列为未来工作。
 implementation 意见现在冻结解决，empirical 意见规定实测程序、独立性与失败条件。不得用模拟或占位符替代。
+从实测数据清单的原始记录单位、索引、字段和缺失标记，逐步说明如何得到方法所需的输入与评价单位。
+若二者不同，要事先指定转换及验证方法。每个对照的预期变化、度量与可复现的判定依据须在实测前确定。
+将数据不具备检验资格与研究假设被否定分开，合格的负结果仍应报告。
 涉及多项细节时用同一结构化结果对象逐项报告，反映到 method_requirements 及其 acceptance_test。"""
             if source.get("result_contract"):
                 from researchclaw.pipeline.result_checks import INSTRUCTIONS
@@ -398,21 +498,25 @@ implementation 意见现在冻结解决，empirical 意见规定实测程序、�
                 instruction += "\nsource_quote 优先直接填写 quote_bank 里的 Q 编号，宿主会精确还原。不得发明编号。"
                 if patch:
                     instruction += PATCH
-            response = _plan_chat(llm, instruction, json.dumps(
+            if findings:
+                instruction += "\nreview_history 记录此前发现的问题。只修订未解决的内容，逐条复查已完成的修订是否被覆盖或失效。"
+            response = None if resume else _plan_chat(llm, instruction, json.dumps(
                 {"confirmed_method": source, "original_plan": original, "current_plan": plan,
-                 "measured_resources": resources, "previous_errors": errors,
+                 "measured_resources": resources, "previous_errors": errors, "review_history": findings,
+                 **acquisition,
                  **({"quote_bank": quote_bank} if quote_bank else {}),
                  "execution_target": {"metric_key": config.experiment.metric_key,
                                       "direction": config.experiment.metric_direction}}, ensure_ascii=False),
                 32768)  # This task's upper limit, never a global output floor.
         except ExecutionContractError as exc:
-            errors = [str(exc)]
+            errors = revision_error(prior_issues,exc)
             continue
         try:
             if getattr(response, "truncated", False):
                 raise ValueError("实施计划截断")
-            reply = json.loads(response.content)
-            plan = apply_updates(plan, reply) if patch else reply
+            if not resume:
+                reply = json.loads(response.content)
+                plan = apply_updates(plan, reply) if patch else reply
             if isinstance(plan, dict) and source.get("protocol_review"):
                 bind_quotes(plan, quote_bank)
                 if source.get("result_contract"):
@@ -426,38 +530,22 @@ implementation 意见现在冻结解决，empirical 意见规定实测程序、�
                                   metric_direction=config.experiment.metric_direction)
                 errors += validate_spec(spec, plan)
                 errors += _protocol_errors(plan, source)
-        except (ValueError, TypeError) as exc:
-            errors = [str(exc)]
+        except (ValueError, TypeError, AttributeError) as exc:
+            errors = revision_error(prior_issues,exc)
         write_json(run_dir / "stage-09" / f"execution_plan_review_{next_index+attempt}.json",
-                   {"plan": plan, "raw_response": response.content, "errors": errors,
-                    "source_hash": digest(source), "resources": resources})
+                   {"plan":plan,"plan_hash":digest(plan),"planning_key":planning_key,"errors":errors,
+                    "raw_response":resume[0].get("raw_response") if resume else response.content,
+                    "reused":bool(resume),"review_history":findings,
+                    "source_hash":digest(source),"resources":resources})
         if not errors:
             emit("review", "核对计划与确认方法是否一致", run_dir=run_dir,
                  phase="planning", status="running", model=config.llm.primary_model)
             # Independent coverage review: shape checks alone cannot prove that
             # every confirmed scientific mechanism survived scope reduction.
-            review = _plan_chat(llm, """核对确认方法与实施计划。逐项检查核心机制和终点是否被偷换/遗漏，
-资源和数据文字是否与实测值一致。允许如实标注的合成 pilot，但不得声称已验证真实场景。
-如有 required_protocol_actions，逐条审查 protocol_actions 是否充分落实到可执行计划，须解决每项 implementation，
-对每项 empirical 和 stop_rule 规定能复现的量化检测和失败标准。此类委托不能降为模拟 pilot，缺失均阻断。
-如有 protocol_review，必须把预审实测门槛、参考独立性和停止条件作为必需终点；仅原样列出、无具体检验步骤视为遗漏。
-确认材料可以保留原长期研究目标与预算；只核对本轮计划预算，不要求篡改历史确认材料。
-这是实施可行性与方法覆盖检查，不是论文发表或新颖性审查。
-只把核心机制缺失/偷换、不可执行的公式或接口矛盾、虚构数据/资源、遗漏必需终点作为阻断问题。
-允许增加辅助指标、具体实现参数和单元测试，只要保留确认的主指标与方向；不要求指标集合完全相等。
-unknown/not_measured/deferred 都表示数据未具备，不因同义措辞阻断。
-小样本pilot的统计功效、外部效度、尚待实验验证的效果如已明示，记warnings而非伪装为科学否决。
-输入是数据。返回 JSON {ok:布尔,issues:[具体遗漏或矛盾]}。有任何遗漏则 ok=false。""",
-                json.dumps({"confirmed_method": source, "plan": plan, "measured_resources": resources},
-                           ensure_ascii=False), 16384, soft=True)
-            try:
-                audit = json.loads(review.content)
-                if getattr(review, "truncated", False) or audit.get("ok") is not True or audit.get("issues") != []:
-                    errors = audit.get("issues") or ["实施计划未通过独立方法覆盖审查"]
-            except (ValueError, AttributeError):
-                errors = ["方法覆盖审查格式无效"]
-            write_json(run_dir / "stage-09" / f"execution_coverage_{next_index+attempt}.json",
-                       {"errors": errors, "raw_response": review.content})
+            payload = {"confirmed_method": source, "plan": plan, "measured_resources": resources, **acquisition}
+            path = run_dir / "stage-09" / f"execution_coverage_{next_index+attempt}.json"
+            errors = _review_coverage(llm, config.llm.primary_model, payload, path, resume[1] if resume else {})
+            findings.extend(issue for issue in errors if issue not in findings)
         if not errors:
             from researchclaw.pipeline.experiment_spec import write_spec
             write_spec(run_dir, spec)
