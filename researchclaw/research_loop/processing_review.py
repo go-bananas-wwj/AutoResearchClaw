@@ -218,13 +218,10 @@ def queue_changed_evidence(root, job, config, *, client_factory=None):
                 or read_json(root/"research_loop/response/after.json")!=after
                 or _tree(root,config).best()!=best or _current_proof(root,best)!=proof):
             return False
-        history = jobs.archive_resume_outputs(root, stage)
-        write_json(history / "job.json", job)
-        write_json(history / "pre_provenance_review.json", after)
-        resumed = {k: v for k, v in job.items() if k not in (
-            "reason", "started_at", "finished_at", "not_before", "stages_failed", "stages_done")}
-        jobs._write(root, {**resumed, "state": "queued", "from_stage": stage, "pid": None,
-                           "processing_checked": proof["receipt_hash"], "queued_at": jobs.now(), "updated_at": jobs.now()})
+        from researchclaw.worker.requeue import begin
+        if not begin(root, job, stage, action="processing_checked", value=proof["receipt_hash"],
+                     extra={"pre_provenance_review.json": after}):
+            return False
     jobs.append_event(root, "processing_evidence_review", input_hash=proof["receipt_hash"],stage=stage)
     return True
 

@@ -529,9 +529,13 @@ def test_technical_diagnosis_reopens_only_failed_mission_and_rechecks(tmp_path, 
     assert calls == ["check_m1"]
     assert model.calls == ["M1#0", "review:M1", "wire#0", "review:wire"]
     assert _tower(tmp_path, FakeDeepSeek()).missions["M1"].status == "merged"
+    from researchclaw.worker.implementation_recovery import verify_failure
+    history, = (tmp_path / "recovery_history").iterdir()
+    assert verify_failure(tmp_path, history, decision["tower_checkpoint"])
+    assert json.loads((history / "missions.json").read_text())["missions"][1]["status"] == "failed"
 
 
-@pytest.mark.parametrize("case", ["decision", "cancel", "context", "job", "branches", "before", "after", "replay"])
+@pytest.mark.parametrize("case", ["decision", "cancel", "context", "job", "branches", "before", "after", "replay", "bundle"])
 def test_technical_diagnosis_denies_stale_or_reused_repair(tmp_path, monkeypatch, case):
     from researchclaw.worker import campaign, jobs
     from researchclaw.research_loop.common import write_json
@@ -551,6 +555,9 @@ def test_technical_diagnosis_denies_stale_or_reused_repair(tmp_path, monkeypatch
     assert campaign.recover(tmp_path, job, decision)
     if case == "decision":
         write_json(tmp_path / "failure_reviews" / decision["input_hash"] / "decision.json", dict(decision, action="halt"))
+    elif case == "bundle":
+        bundle, = tmp_path.glob("recovery_history/*/implementation.bundle")
+        bundle.write_bytes(bundle.read_bytes()[:-50])
     elif case == "context":
         (tmp_path / "repair_context.json").unlink()
     elif case == "cancel":

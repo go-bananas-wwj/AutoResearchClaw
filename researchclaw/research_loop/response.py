@@ -166,13 +166,10 @@ def queue_response(root, job, decision):
         path = loop_dir(root) / "response/proposals" / decision["input_hash"] / "decision.json"
         if read_json(path) != decision:
             raise ValueError("未找到独立评审授权")
-        archive = jobs.archive_resume_outputs(root, stage)
-        write_json(archive / "job.json", job)
-        write_json(archive / "research_state.json", state(root))
-        renewed = {k: v for k, v in job.items() if k not in (
-            "reason", "finished_at", "started_at", "not_before", "stages_done", "stages_failed")}
-        jobs._write(root, {**renewed, "response_review": decision, "from_stage": stage, "pid": None,
-                           "state": "queued", "queued_at": jobs.now(), "updated_at": jobs.now()})
+        from researchclaw.worker.requeue import begin
+        if not begin(root, job, stage, action="response_review", value=decision,
+                     extra={"research_state.json": state(root)}):
+            return False
     jobs.append_event(root, "independent_response", evidence=decision["review_hash"])
     return True
 

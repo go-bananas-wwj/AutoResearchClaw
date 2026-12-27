@@ -158,35 +158,53 @@ def next_stage_from_checkpoint(run_dir: Path, *, first: int = 1, last: int | Non
     return completed + 1
 
 
-def archive_resume_outputs(run_dir: Path, from_stage: int) -> Path:
+def new_history(run_dir: Path) -> Path:
+    parent = run_dir / "recovery_history"
+    if parent.is_symlink():
+        raise ValueError("恢复历史不能为符号链接")
+    history = parent / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+    history.mkdir(parents=True)
+    return history
+
+
+def archive_resume_outputs(run_dir: Path, from_stage: int, *, history: Path | None = None) -> Path:
     """Preserve previous evidence while isolating the next execution attempt."""
     from researchclaw.pipeline.stages import Stage
+    from researchclaw.research_loop.common import write_json
 
-    history = run_dir / "recovery_history" / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
-    history.mkdir(parents=True)
+    if history is None:
+        history = new_history(run_dir)
+        checkpoint = run_dir / "checkpoint.json"
+        if checkpoint.is_file():
+            shutil.copy2(checkpoint, history / checkpoint.name)
+    elif (history.parent != run_dir / "recovery_history" or history.parent.is_symlink()
+          or history.is_symlink() or not history.is_dir()):
+        raise ValueError("恢复目录无效")
+
+    def preserve(path):
+        target = history / path.name
+        if target.exists() or target.is_symlink():
+            raise ValueError(f"同名归档已存在，拒绝覆盖 {path.name}")
+        path.rename(target)
+
     for path in list(run_dir.iterdir()):
         match = re.match(r"^stage-(\d{2})(?:$|_)", path.name)
         if match and int(match[1]) >= int(from_stage):
-            shutil.move(str(path), history / path.name)
-    for name in ("checkpoint.json", "pipeline_summary.json", "heartbeat.json", "experiment_repair_result.json"):
-        path = run_dir / name
-        if path.is_file():
-            shutil.copy2(path, history / name)
-            if name != "checkpoint.json":
-                path.unlink()
-    for name in ("deliverables", "experiment_summary_best.json", "experiment_diagnosis.json", "repair_prompt.txt"):
+            preserve(path)
+    for name in ("pipeline_summary.json", "heartbeat.json", "experiment_repair_result.json",
+                 "deliverables", "experiment_summary_best.json", "experiment_diagnosis.json", "repair_prompt.txt"):
         path = run_dir / name
         if path.exists():
-            shutil.move(str(path), history / name)
+            preserve(path)
     plan = run_dir / "stage-09" / "exp_plan.yaml"
-    if plan.is_file():
+    if plan.is_file() and not (history / "exp_plan_before_resume.yaml").exists():
         shutil.copy2(plan, history / "exp_plan_before_resume.yaml")
     if (run_dir / "hitl").is_dir():
-        shutil.move(str(run_dir / "hitl"), history / "hitl")
+        preserve(run_dir / "hitl")
     previous = max(0, int(from_stage) - 1)
-    (run_dir / "checkpoint.json").write_text(json.dumps({"run_id": run_dir.name,
+    write_json(run_dir / "checkpoint.json", {"run_id": run_dir.name,
         "last_completed_stage": previous, "last_completed_name": Stage(previous).name if previous else "",
-        "status": "running", "timestamp": now()}))
+        "status": "running", "timestamp": now()})
     return history
 
 

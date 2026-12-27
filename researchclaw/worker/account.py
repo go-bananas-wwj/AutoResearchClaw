@@ -7,7 +7,7 @@ from pathlib import Path
 import requests
 
 from researchclaw.pipeline.result_checks import scientific_stop
-from researchclaw.research_loop.common import read_json, write_json
+from researchclaw.research_loop.common import read_json
 from researchclaw.worker import jobs, review_state
 
 
@@ -53,14 +53,9 @@ def resume_if_available(root: Path, job: dict, config) -> bool:
                 or not review_state.current_failure(root, job, summary) or summary.get("final_status") != "failed"
                 or type(stage) is not int or not 9 <= stage <= 23):
             return False
-        history = jobs.archive_resume_outputs(root, stage)
-        write_json(history / "job.json", job)
-        updated = {key: val for key, val in job.items() if key not in
-                   ("reason", "started_at", "finished_at", "stages_done", "stages_failed", "not_before")}
-        # Commit the spent recovery with the queue entry. A watcher that dies
-        # before saving its own counters must never grant a second recovery.
-        jobs._write(root, {**updated, "state": "queued", "from_stage": stage, "pid": None,
-                           "account_restored_at": jobs.now(),
-                           "updated_at": jobs.now(), "queued_at": jobs.now()})
+        from researchclaw.worker.requeue import begin
+        history = begin(root, job, stage, action="account_restored_at", value=jobs.now())
+        if not history:
+            return False
     jobs.append_event(root, "account_restored", stage=stage, history=str(history.relative_to(root)))
     return True

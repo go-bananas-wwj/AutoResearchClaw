@@ -373,7 +373,9 @@ def ensure_prepared(config: Any, run_dir: Path, llm: Any, spec: dict, plan_text:
                           f"timed_out={result.timed_out}）"]
             else:
                 errors, rows = check_prepared(staging / "prepared", spec, raw)
-        write_json(prep / "attempt.json", {"step": step, "errors": errors, "output_tail": stdout})
+        from researchclaw.pipeline.activity import clean
+        write_json(prep / "attempt.json", {"key": key, "prepare_script_sha256": digest(files.get(SCRIPT, "")),
+                                           "step": step, "errors": errors, "output_tail": clean(stdout, 8000)})
         if not errors:
             break
         note("准备结果未通过宿主检查", "\n".join(errors), "failed")

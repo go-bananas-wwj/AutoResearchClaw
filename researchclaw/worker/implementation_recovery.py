@@ -6,9 +6,10 @@ import re
 import subprocess
 from pathlib import Path
 
+from researchclaw.data_acquisition.download import sha256_file
 from researchclaw.ideation.store import fingerprint
 from researchclaw.pipeline.activity import clean
-from researchclaw.research_loop.common import read_json
+from researchclaw.research_loop.common import read_json, write_json
 from researchclaw.worker import jobs, review_state
 
 
@@ -103,6 +104,72 @@ def verified_diagnosis(root: Path, decision: dict, checkpoint: dict) -> bool:
     )
 
 
+def preparation_error(root: Path) -> dict:
+    """Do not present a stale script or unrelated output as evidence of this failure."""
+    from researchclaw.pipeline.execution_contract import digest
+
+    prep = root / "prep"
+    record, attempt = (read_json(prep / name, {}) for name in ("record.json", "attempt.json"))
+    script = prep / "workspace/prepare.py"
+    if (
+        not isinstance(record, dict)
+        or not isinstance(attempt, dict)
+        or record.get("ok") is not False
+        or not record.get("key")
+        or record["key"] != attempt.get("key")
+        or not attempt.get("errors")
+        or not script.is_file()
+        or script.is_symlink()
+    ):
+        return {}
+    body = script.read_text(encoding="utf-8")
+    if attempt.get("prepare_script_sha256") != digest(body):
+        return {}
+    return {
+        "script": clean(body, 60000),
+        "output_tail": clean(attempt.get("output_tail"), 8000),
+        "key": record["key"],
+        "script_sha256": attempt["prepare_script_sha256"],
+    }
+
+
+def preserve_failure(root: Path, history: Path, checkpoint: dict | None) -> None:
+    """A rebase can discard the failed commits. Archive a standalone bundle before redispatch."""
+    error = preparation_error(root)
+    if error:
+        write_json(history / "preparation_error.json", error)
+    if not checkpoint:
+        return
+    state = read_json(root / ".tower/missions.json")
+    write_json(history / "missions.json", state)
+    bundle = history / "implementation.bundle"
+    subprocess.run(
+        ["git", "-C", str(root / ".tower/repo"), "bundle", "create", str(bundle.resolve()), "--branches"],
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    write_json(history / "implementation.json", {"sha256": sha256_file(bundle)})
+    if not verify_failure(root, history, checkpoint):
+        raise ValueError("实施历史与诊断时的分支不符")
+
+
+def verify_failure(root: Path, history: Path, checkpoint: dict) -> bool:
+    bundle = history / "implementation.bundle"
+    if not bundle.is_file() or bundle.is_symlink() or (history / "missions.json").is_symlink():
+        return False
+    if {"sha256": sha256_file(bundle)} != read_json(history / "implementation.json"):
+        return False
+    state = read_json(history / "missions.json")
+    result = subprocess.run(
+        ["git", "bundle", "list-heads", str(bundle.resolve())], capture_output=True, text=True, timeout=30
+    )
+    if result.returncode or not state:
+        return False
+    refs = sorted(f"{ref} {sha}" for sha, ref in (line.split() for line in result.stdout.splitlines()))
+    return bool(refs and fingerprint([root.name, state, refs]) == checkpoint["state_hash"])
+
+
 def authorized_repair(root: Path, state: dict) -> str:
     """Reopen a failed mission once. Persisting its new state consumes the authorization."""
     from researchclaw.worker.campaign import delegated
@@ -125,8 +192,13 @@ def authorized_repair(root: Path, state: dict) -> str:
     if not repairs or repairs[-1] != read_json(root / "repair_context.json"):
         return ""
     receipt = repairs[-1]
-    if not receipt.get("tower_checkpoint"):
+    if (not receipt.get("tower_checkpoint")
+            or not re.fullmatch(r"recovery_history/\d{8}-\d{6}-\d{6}", str(receipt.get("archive")))):
         return ""
     checkpoint, _ = failed_snapshot(root, state)
     decision = {k: v for k, v in receipt.items() if k not in ("archive", "phase")}
-    return decision["input_hash"] if verified_diagnosis(root, decision, checkpoint) else ""
+    history = root / receipt["archive"]
+    if (history.parent.is_symlink() or history.is_symlink() or not verified_diagnosis(root, decision, checkpoint)
+            or not verify_failure(root, history, checkpoint)):
+        return ""
+    return decision["input_hash"]
