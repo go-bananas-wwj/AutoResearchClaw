@@ -134,3 +134,42 @@ def test_failure_signature_ignores_passing_outputs():
     data = failure_signature("x\n" + json.dumps({"failure": ""}) + "\n" + ok_tests + "\n"
                              + json.dumps({"ok": False, "error": "工作目录根缺少 data_manifest.json"}))
     assert metric != data  # 方法断言都通过后，不同的失败不能因共享通过日志而被判为同一失败
+
+
+@pytest.mark.parametrize("backend", ["no_model", "patch", "tower"])
+def test_stage10_fails_closed_without_any_implementation(tmp_path,monkeypatch,backend):
+    """Exercise the real stage, not just the absence of a past fallback string."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from researchclaw.adapters import AdapterBundle
+    from researchclaw.config import RCConfig
+    from researchclaw.pipeline import experiment_prep,experiment_spec
+    from researchclaw.pipeline.stage_impls import _code_generation as cg
+    from researchclaw.pipeline.stages import StageStatus
+    from researchclaw.pipeline.patch_agent import PatchCodeAgent
+    cfg=RCConfig.from_dict({"project":{"name":"fixture"},"research":{"topic":"fixture"},
+        "runtime":{"timezone":"UTC"},"notifications":{"channel":"console"},"knowledge_base":{"root":str(tmp_path/"kb")},
+        "experiment":{"mode":"simulated","execution_check":{"enabled":False},
+                      "opencode":{"enabled":False,"required":False}},
+        "llm":{"base_url":"https://fixture.invalid", "api_key_env":"RC_FAKE"}},project_root=tmp_path,check_paths=False)
+    stage=tmp_path/"stage-10"
+    stage.mkdir()
+    (tmp_path/"stage-09").mkdir()
+    (tmp_path/"stage-09/exp_plan.yaml").write_text("execution: {}")
+    llm=None
+    attempts=[]
+    def no_files():
+        attempts.append(backend)
+        return {}
+    if backend!="no_model":
+        llm=ScriptedLLM([])
+        cfg=replace(cfg,experiment=replace(cfg.experiment,code_agent=replace(cfg.experiment.code_agent,backend=backend)))
+        monkeypatch.setattr(experiment_spec,"load_spec",lambda r:{"primary_metric":{"key":"score"}})
+        monkeypatch.setattr(experiment_prep,"ensure_prepared",lambda *a,**kw:None)
+        monkeypatch.setattr(PatchCodeAgent,"generate",lambda self:no_files())
+        monkeypatch.setattr(cg,"_tower",lambda *a:SimpleNamespace(run=no_files))
+    result=cg._execute_code_generation(stage,tmp_path,cfg,AdapterBundle(),llm=llm)
+    assert result.status==StageStatus.FAILED
+    assert "未产出实现文件" in result.error and (stage/"validation_report.md").is_file()
+    assert not (stage/"experiment/main.py").exists() and not (tmp_path/"experiment_tree/best.json").exists()
+    assert attempts==([] if backend=="no_model" else [backend])

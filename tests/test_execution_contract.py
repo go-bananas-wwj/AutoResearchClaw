@@ -391,3 +391,19 @@ def test_audit_reasks_when_only_quotes_mismatch():
         return LLMResponse(content=json.dumps(good if seen[-1] else bad), model="reviewer")
     audit = audit_implementation(files, plan, source, SimpleNamespace(chat=chat))
     assert audit["ok"] and seen == [False, True]  # 只重问审查者；空白差异不算不逐字
+
+
+def test_registered_acquisition_must_feed_real_execution_with_unique_dataset_ids(tmp_path):
+    plan,resources,source=plan_fixture()
+    source["result_contract"]="protocol_checks_v1"
+    assert any("预审" in e for e in validate_plan(plan,resources,source))
+    resources["datasets"]=[{"root":str(tmp_path)}]
+    data={"id":"A","kind":"local","path":str(tmp_path)}
+    plan["execution"].update(validation_level="real",datasets=[data])
+    assert not validate_plan(plan,resources,source)
+    plan["execution"]["datasets"].append(dict(data))
+    assert any("唯一" in e for e in validate_plan(plan,resources,source))
+    plan["execution"]["datasets"]=[{"id":"A","kind":"download","url":"https://example.invalid/placeholder"}]
+    assert any("预审" in e for e in validate_plan(plan,resources,source))
+    plan["execution"].update(gpu_count=0.5,datasets=[data])
+    assert any("gpu_count" in e for e in validate_plan(plan,resources,source))

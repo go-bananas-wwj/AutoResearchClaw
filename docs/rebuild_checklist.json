@@ -38,8 +38,8 @@
       "criterion": "不怕截断",
       "item": "已通过检查的文件/节点在恢复时按内容哈希复用",
       "verify": "测试：中断后恢复，已完成文件不再调用模型；真实 run 日志显示复用",
-      "passes": false,
-      "evidence": ""
+      "passes": true,
+      "evidence": "tests/test_patch_agent.py::test_resume_replays_finished_steps_without_model 与 tests/test_rebuild_p0_honesty.py::test_interrupted_sequential_generation_reuses_finished_files 验证断点复用。真实项目 rc-20261025-145941-c30e99 的 agent_activity.jsonl 第906至908行记录 layout 和 req:M1 复用已完成结果。"
     },
     {
       "id": "T3",
@@ -54,8 +54,8 @@
       "criterion": "实验可信",
       "item": "ExperimentSpec JSON 为指标/方向/数据/方法清单唯一真相源，阶段9静态校验",
       "verify": "测试：方向矛盾、数据路径缺失、资源越界均被阶段9拒绝；真实项目 spec 校验通过",
-      "passes": false,
-      "evidence": ""
+      "passes": true,
+      "evidence": "tests/test_experiment_spec.py 覆盖指标方向矛盾、空路径、资源清单与方法验收条件变化，tests/test_execution_contract.py 覆盖 GPU 数与运行时间越界。2026-12-27 在 rc-worker 读取 rc-20261025-145941-c30e99、rc-20261226-173513-683601 原有 experiment_spec.json、exp_plan.yaml 及作业指标，validate_spec 均返回空错误列表。"
     },
     {
       "id": "E2",
@@ -102,8 +102,8 @@
       "criterion": "诚实",
       "item": "移除阶段10合成 numpy main.py 静默回退",
       "verify": "测试：所有生成策略失败时阶段10显式失败",
-      "passes": false,
-      "evidence": ""
+      "passes": true,
+      "evidence": "tests/test_rebuild_p0_honesty.py::test_stage10_fails_closed_without_any_implementation 在无模型、patch 无文件、tower 无文件三种情况下执行真实阶段 10，均为 FAILED 且无替代 main.py 或获选节点。2026-12-27 同文件 11 项通过。"
     },
     {
       "id": "H2",

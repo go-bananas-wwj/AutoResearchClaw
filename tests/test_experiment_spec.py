@@ -88,3 +88,27 @@ def test_manifest_summary_includes_text_file_samples(tmp_path):
     (run / "data_manifest.json").write_text(_json.dumps({"files_root": str(tmp_path), "entries": entries}))
     samples = manifest_summary(run)["file_samples"]
     assert samples == {"shared/S1_A_meta.txt": "Baseline: -18.52\nHeading: -12.4\n"}  # 二进制不取样
+
+
+def test_local_path_must_be_explicit_even_when_working_directory_exists(tmp_path):
+    for path in (None, "", "  ", str(tmp_path/"missing")):
+        plan = _plan(execution={"validation_level":"real","datasets":[{"id":"r","kind":"local","path":path}]})
+        spec = build_spec(plan,{}, {},metric_key="CRPS",metric_direction="minimize")
+        assert any("数据路径" in p for p in validate_spec(spec,plan))
+
+
+def test_recovery_rejects_stale_contracts_and_task_endpoint():
+    from copy import deepcopy
+    plan = _plan(protocol_actions={"x":{"result_key":"checks/a"}})
+    base = build_spec(plan,{}, {},metric_key="CRPS",metric_direction="minimize")
+    assert not validate_spec(base,plan,metric_key="CRPS",metric_direction="minimize")
+    assert validate_spec(base,plan,metric_key="score",metric_direction="maximize")
+    for key in ("protocol_actions","method_requirements","datasets","hashes"):
+        broken=deepcopy(base)
+        broken[key]=None
+        assert validate_spec(broken,plan)
+    changed=deepcopy(base)
+    changed["method_requirements"][0]["acceptance_test"]="other"
+    assert validate_spec(changed,plan)
+    plan["execution_target"]["metric_key"]="score"
+    assert validate_spec(build_spec(plan,{}, {},metric_key="CRPS",metric_direction="minimize"),plan)

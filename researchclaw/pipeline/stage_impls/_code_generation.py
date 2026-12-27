@@ -416,7 +416,8 @@ def _execute_code_generation(
                 from researchclaw.pipeline.experiment_spec import load_spec, validate_spec
                 spec = load_spec(run_dir)
                 valid = valid and spec is not None and spec.get("hashes", {}).get("plan") == digest(existing) \
-                    and not validate_spec(spec, existing)
+                    and not validate_spec(spec, existing, metric_key=config.experiment.metric_key,
+                                          metric_direction=config.experiment.metric_direction)
             _execution_plan = existing if valid else ground_plan(existing, config, run_dir, llm)
             exp_plan = yaml.safe_dump(_execution_plan, allow_unicode=True)
         except (ExecutionContractError, ValueError, OSError) as exc:

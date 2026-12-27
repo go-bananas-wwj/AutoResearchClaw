@@ -135,7 +135,8 @@ def validate_plan(plan: dict, resources: dict, source: dict) -> list[str]:
                        ("estimated_runtime_sec", resources["time_budget_sec"] * 0.8),
                        ("memory_mb", resources["memory_limit_mb"])):
         value = execution.get(key)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0 or value > limit:
+        if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                or value < 0 or value > limit or (key=="gpu_count" and not float(value).is_integer())):
             errors.append(f"execution.{key}={value!r} 超出已测量上限 {limit}")
     if execution.get("validation_level") not in ("synthetic", "real", "mixed"):
         errors.append("须明确区分 synthetic/real/mixed 验证层级")
@@ -143,15 +144,22 @@ def validate_plan(plan: dict, resources: dict, source: dict) -> list[str]:
     if not isinstance(datasets, list) or not datasets:
         errors.append("缺少本轮实际使用的数据清单")
     else:
+        dataset_ids = set()
         for data in datasets:
-            if not isinstance(data, dict) or not data.get("id"):
-                errors.append("数据缺少 id"); continue
+            if (not isinstance(data, dict) or not isinstance(data.get("id"),str)
+                    or not data["id"].strip() or data["id"] in dataset_ids):
+                errors.append("数据缺少唯一的 id")
+                continue
+            dataset_ids.add(data["id"])
             kind = data.get("kind")
             if kind == "synthetic":
                 if not data.get("generator"):
                     errors.append("合成数据须明确生成机制")
             elif kind == "local":
-                path = Path(str(data.get("path", "")))
+                if not isinstance(data.get("path"),str) or not data["path"].strip():
+                    errors.append("本地数据必须明确指定路径")
+                    continue
+                path = Path(data["path"])
                 # 普通数据根，或带 SHA-256 清单的真实数据根（resources.real_data，提示词要求以其 root 作 path）
                 roots = [Path(d["root"]) for d in resources["datasets"]]
                 roots += [Path(d["root"]) for d in resources.get("real_data") or []]
@@ -162,7 +170,10 @@ def validate_plan(plan: dict, resources: dict, source: dict) -> list[str]:
                     errors.append("待下载数据须有具体公开 URL，并在执行验收时核对实际文件")
             else:
                 errors.append("数据 kind 必须为 synthetic/local/download")
-        kinds = {d.get("kind") for d in datasets if isinstance(d, dict)}
+        kinds = {d.get("kind") for d in datasets if isinstance(d, dict) and isinstance(d.get("kind"),str)}
+        if source.get("result_contract") and (execution.get("validation_level") == "synthetic"
+                or "local" not in kinds or "download" in kinds):
+            errors.append("已预审项目须实际读取宿主登记的本地数据，下载由数据工具完成，不能留到实验中临时下载")
         if execution.get("validation_level") == "real" and kinds == {"synthetic"}:
             errors.append("不能用纯合成数据声明真实数据验证")
     requirements = plan.get("method_requirements")
