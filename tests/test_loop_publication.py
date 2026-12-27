@@ -192,3 +192,17 @@ def test_exhausted_experiment_budget_preserves_failure_and_stops(project):
     assert not state(project.run).get("review_reopened")
     assert not (project.run / "research_loop/rounds/round-04").exists()
     assert not (project.run / "deliverables").exists() and not project.sync
+
+
+def test_unregistered_fraction_cannot_reach_delivery(project,monkeypatch):
+    initial = project.llm.chat
+    def unverified(messages,system=None,**kwargs):
+        if system in (paper.SECTION_SYSTEM,paper.FIX_SYSTEM):
+            return SimpleNamespace(content=r"The measured value is .987654 units \cite{smith2020}.")
+        return initial(messages,system=system,**kwargs)
+    monkeypatch.setattr(project.llm,"chat",unverified)
+    result=project.pipeline()[-1]
+    assert result.stage == Stage.PAPER_OUTLINE and result.status == StageStatus.FAILED
+    status=read_json(project.run/"stage-16/paper_status.json")
+    assert any(v["value"]==".987654" for v in status["unsupported"])
+    assert not (project.run/"deliverables").exists() and not project.sync

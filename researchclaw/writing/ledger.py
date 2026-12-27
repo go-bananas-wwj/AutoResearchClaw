@@ -191,7 +191,7 @@ def build_ledger(run_dir: Path, *, data_roots: tuple[str, ...] = ()) -> dict[str
 def ledger_numbers(ledger: dict[str, Any]) -> list[tuple[float, dict[str, Any]]]:
     rows = []
     for e in ledger.get("entries", []):
-        if isinstance(e.get("value"), (int, float)):
+        if type(e.get("value")) in (int, float) and math.isfinite(e["value"]):
             rows.append((float(e["value"]), e))
         if e.get("kind") == "reference" and e.get("text"):
             for part in re.findall(r"\d+(?:\.\d+)?", str(e["text"])):
@@ -200,8 +200,13 @@ def ledger_numbers(ledger: dict[str, Any]) -> list[tuple[float, dict[str, Any]]]
 
 
 def _decimals(raw: str) -> int:
-    digits = raw.rstrip("%").lstrip("+-")
-    return len(digits.split(".", 1)[1]) if "." in digits else 0
+    mantissa, _, exponent = raw.rstrip("%").lower().partition("e")
+    places = len(mantissa.partition(".")[2])
+    # Written precision, including exponents. Never grant a claim additional
+    # freedom by trying every coarser precision or changing its unit.
+    if len(exponent.lstrip("+-")) > 4:
+        return 324
+    return max(-308, min(324, places - int(exponent or 0)))
 
 
 def _derived(number: float, dp: int, scalars: list[float]) -> tuple[float, float] | None:
@@ -214,19 +219,37 @@ def _derived(number: float, dp: int, scalars: list[float]) -> tuple[float, float
     return None
 
 
-def _matches(number: float, value: float) -> bool:
-    for candidate in (value, value * 100, value / 100):
-        if candidate == number:
-            return True
-        if candidate != 0:
-            decimals = 6
-            for dp in range(decimals + 1):
-                if round(candidate, dp) == number:
-                    return True
+def _matches(number: float, value: float, dp: int, percent: bool) -> bool:
+    if not math.isfinite(number):
+        return False
+    candidates = (value, value * 100) if percent else (value,)
+    for candidate in candidates:
+        try:
+            if candidate == number or round(candidate, dp) == number:
+                return True
+        except OverflowError:
+            continue
     return False
 
 
-_NUM = re.compile(r"(?<![A-Za-z0-9_.\\])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?%?")
+_NUM = re.compile(r"(?<![A-Za-z0-9_.\\])[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?%?")
+
+
+def _nearby_operands(body, match, scalars):
+    """A difference needs both reported operands, not a coincidental pair anywhere in the run."""
+    start = max(0, match.start() - 200)
+    end = min(len(body), match.end() + 200)
+    positions = []
+    for token in _NUM.finditer(body, start, end):
+        if token.start() == match.start() or token[0].endswith("%"):
+            continue
+        if re.search(r"[。！？\n]|\.\s", body[min(match.end(), token.end()):max(match.start(),token.start())]):
+            continue
+        number, dp = float(token[0]), _decimals(token[0])
+        candidates = [x for x in scalars if _matches(number, x, dp, False)]
+        if len(candidates) == 1:
+            positions.extend(candidates)
+    return sorted(set(positions))
 _SKIP_COMMANDS = re.compile(r"\\(?:cite[pt]?|ref|eqref|label|includegraphics|usepackage|documentclass|"
                             r"begin|end|vspace|hspace|setlength|fontsize|bibliographystyle|bibliography|"
                             r"input|url|href)\s*(?:\[[^\]]*\])?\{[^}]*\}")
@@ -250,7 +273,7 @@ def check_claims(text: str, ledger: dict[str, Any], *, small_int_exempt: int = 1
                 cites += 1
             else:
                 unsupported.append({"kind": "citation", "value": key, "context": body[max(0, m.start() - 60):m.end() + 20]})
-    scrubbed = _SKIP_COMMANDS.sub(" ", body).replace(r"\%", "%")
+    scrubbed = _SKIP_COMMANDS.sub(" ", body).replace(r"\%", "%").replace("−", "-")
     scrubbed = re.sub(r"(?m)^(\s*)\d+:", r"\1 ", scrubbed)  # 算法步骤编号 "11: ..." 是结构不是主张
     for m in _NUM.finditer(scrubbed):
         raw = m.group(0)
@@ -259,14 +282,14 @@ def check_claims(text: str, ledger: dict[str, Any], *, small_int_exempt: int = 1
             number = float(raw.rstrip("%"))
         except ValueError:
             continue
-        if not percent and number.is_integer() and 0 <= number <= small_int_exempt:
+        if raw.isdigit() and 0 <= number <= small_int_exempt:
             continue
         checked += 1
-        if any(_matches(number, value) for value, _ in numbers):
-            continue
         dp = _decimals(raw)
+        if any(_matches(number, value, dp, percent) for value, _ in numbers):
+            continue
         # 整数差值太容易偶然命中，只接受带小数位的派生值
-        pair = _derived(number, dp, scalars) if not percent and dp >= 1 else None
+        pair = _derived(number, dp, _nearby_operands(scrubbed,m,scalars)) if not percent and dp >= 1 else None
         if pair:
             derived.append({"value": raw, "from": list(pair)})
         else:

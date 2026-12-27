@@ -114,3 +114,19 @@ def test_plot_and_author_use_same_bound_winner_despite_other_prefix(tmp_path):
     assert best_results(run, tree) == path
     cfg = SimpleNamespace(experiment=SimpleNamespace(time_budget_sec=5))
     assert "stale" not in _context(run, cfg, tree)["current_best_metrics"]
+
+
+def test_claims_respect_sign_decimal_precision_exponent_and_unit():
+    ledger={"entries":[{"kind":"result","value":0.4163},{"kind":"result","value":-0.9123},
+                       {"kind":"setting","value":0.005}]}
+    accepted = check_claims(r'Value .416, −.9123 or 41.63\% with rate 5e-3.',ledger)
+    assert not accepted["unsupported"] and accepted["checked"] == 4
+    wrong = check_claims(r'Data .987654, 41.63 and 0.4000, .9123, −.416, 9e+9999 and 1.0.',ledger)
+    assert {r["value"] for r in wrong["unsupported"]}=={'.987654','41.63','0.4000','.9123','-.416','9e+9999','1.0'}
+
+
+def test_inferred_differences_require_reported_operands():
+    ledger={"entries":[{"kind":"result","value":21.531},{"kind":"result","value":20.111}]}
+    assert check_claims("Difference 1.420.", ledger)["unsupported"]
+    assert check_claims("21.531 minus 20.111 equals 1.420.",ledger)["derived"]
+    assert check_claims("21.531 minus 20.111. Unrelated 1.420.",ledger)["unsupported"]
