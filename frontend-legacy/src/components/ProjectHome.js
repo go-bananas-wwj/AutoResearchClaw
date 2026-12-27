@@ -545,6 +545,26 @@ const ProjectHome = {
     }
   },
 
+  _dataProgressHtml(progress) {
+    if(!progress || !Number.isSafeInteger(progress.registered_files) || progress.registered_files < 0)return '';
+    const fields=[];
+    const total=Object.values(progress.providers || {}).reduce((out,row)=>{
+      for(const name of ['submitted_jobs','registered_products']) {
+        if(Number.isSafeInteger(row?.[name]) && row[name]>=0)out[name]=(out[name] || 0)+row[name];
+      }
+      return out;
+    },{});
+    if(total.submitted_jobs!=null)fields.push(`远端已接单 ${total.submitted_jobs.toLocaleString()} 项`);
+    if(total.registered_products!=null)fields.push(`本地已登记 ${total.registered_products.toLocaleString()} 个产品`);
+    fields.push(`原始文件 ${progress.registered_files.toLocaleString()} 个`);
+    if(Number.isSafeInteger(progress.registered_bytes) && progress.registered_bytes>=0) {
+      const n=progress.registered_bytes;
+      fields.push(n>=1e9?(n/1e9).toFixed(2)+' GB':n>=1e6?(n/1e6).toFixed(1)+' MB':n.toLocaleString()+' B');
+    }
+    if(Number.isSafeInteger(progress.prepared_files))fields.push(`准备文件 ${progress.prepared_files.toLocaleString()} 个`);
+    return `<div class="proj-material" aria-live="polite"><p class="proj-eyebrow">${progress.acquiring?'数据获取记录':'本地数据清单'}</p><p>${fields.join(' · ')}</p><p class="proj-caption">按本项目最近保存的记录统计，含复用文件。提交量与文件量不能作为有效样本数。</p></div>`;
+  },
+
   _renderWorkspace() {
     const el = document.getElementById('proj-research');
     if (!el || !this._workspace) return;
@@ -560,6 +580,7 @@ const ProjectHome = {
     const direction = {minimize:'越低越好',maximize:'越高越好'}[target.direction] || '方向待确认';
     const list = values => (Array.isArray(values) ? values : []).map(value => `<li>${this._esc(this._materialText(value))}</li>`).join('');
     el.innerHTML = `<div class="proj-section-head"><h2>研究与验证</h2><span class="proj-badge">${this._hasConfirmedIdea() ? '创新点已确认' : '研究材料'}</span></div>
+      ${this._dataProgressHtml(this._workspace.data_progress)}
       <div class="proj-research-grid"><div>
         <p class="proj-eyebrow">要检验的科学问题</p>
         <p class="proj-question">${this._esc(brief.scientific_question || '尚未保存研究任务书，请在交互页确认研究问题。')}</p>

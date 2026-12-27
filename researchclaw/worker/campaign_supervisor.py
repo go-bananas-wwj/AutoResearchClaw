@@ -113,6 +113,15 @@ def status(directory: Path) -> dict:
             raise ValueError("项目与本次委托无关联")
         result["run_id"] = rid
         result["project_state"] = attached.get("state")
+        from researchclaw.data_acquisition.progress import project_progress
+        acquisition = project_progress(experiment)
+        if acquisition:
+            result["data"] = acquisition
+        heartbeat = read_json(experiment/"heartbeat.json",{})
+        if (isinstance(heartbeat,dict) and heartbeat.get("run_id") == rid
+                and type(heartbeat.get("last_stage")) is int and 1<=heartbeat["last_stage"]<=23
+                and attached.get("state")=="running"):
+            result["current_stage"] = heartbeat["last_stage"]
         if attached.get("reason") and attached.get("state") not in jobs.ACTIVE_STATES:
             from researchclaw.pipeline.activity import clean
             result["project_reason"] = clean(str(attached["reason"]), 600)
@@ -131,6 +140,11 @@ def status(directory: Path) -> dict:
         survey = read_json(directory.parent.parent / "ideation" / sid / "session.json", {})
         if isinstance(survey, dict) and survey:
             result.update(survey_phase=survey.get("phase"), survey_status=survey.get("status"))
+            papers=survey.get("papers") or []
+            result["survey_counts"] = {"records":len(papers),
+               "overviews":sum(bool(p.get("selected") and p.get("asset_document_hash") and p.get("overview"))
+                               for p in papers if isinstance(p,dict)),
+               "read":len(survey.get("reading") or {}), "candidates":len(survey.get("cards") or [])}
     return result
 
 

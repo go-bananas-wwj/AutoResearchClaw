@@ -47,7 +47,7 @@ def _campaign_fields(service, data):
     try:
         directory = campaigns.path_for(service.store.root.parent, cid)
         view = campaigns.status(directory)
-        public_view = {k:view[k] for k in ("phase","state","run_id","last_completed_stage","project_state")
+        public_view = {k:view[k] for k in ("phase","state","run_id","last_completed_stage","project_state","current_stage")
                        if k in view}
         reason = view.get("reason") or view.get("project_reason")
         if reason:

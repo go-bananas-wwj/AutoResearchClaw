@@ -9,6 +9,7 @@ import yaml
 
 
 def workspace_evidence(root: Path) -> dict[str, Any]:
+    from researchclaw.data_acquisition.progress import project_progress
     errors: list[dict[str, str]] = []
 
     def read(relative: str, *, yaml_file: bool = False) -> Any:
@@ -62,6 +63,7 @@ def workspace_evidence(root: Path) -> dict[str, Any]:
     elif isinstance(direction, dict) and direction.get("metric_key") == key:
         target["direction"] = direction.get("direction")
     return {
+        "data_progress": project_progress(root),
         "brief": {key: brief[key] for key in ("scientific_question", "hypotheses", "experiment_scope", "metrics", "risks") if key in brief},
         "plan": {key: plan[key] for key in ("baselines", "ablations", "method_requirements", "execution", "metrics") if key in plan},
         "target": target, "resources": resources,

@@ -6,7 +6,7 @@ const IdeationView = {
   statusLabel(s) { return ({pending:'待执行',running:'进行中',handoff:'正在交接科研',waiting:'等待审核',blocked:'已暂停',interrupted:'已中断',stopped:'已停止',stopping:'停止中',completed:'已完成',needs_work:'待完善',idea_ready:'可选择',validated:'审查通过'})[s] || s; },
   campaignLabel(d) {
     return ({queued:'自动委托排队中',running:'自动委托运行中',completed:'稿件已核验',scientific_stop:'实验触发停止条件',
-      verification_failed:'交付核验未通过',registration_stopped:'复验已停止',failed:'委托未完成',stopped:'委托已停止',
+      review_stopped:'独立审查决定停止',invalid_review:'审查记录待核对',verification_failed:'交付核验未通过',registration_stopped:'复验已停止',failed:'委托未完成',stopped:'委托已停止',
       awaiting_balance:'等待账户恢复',account_resume_exhausted:'账户中断',interrupted:'委托已中断',blocked:'委托已暂停',
       awaiting_new_evidence:'等待新证据',unavailable:'委托记录不可用'})[d.campaign?.state] || '后台委托';
   },
@@ -18,6 +18,7 @@ const IdeationView = {
     if(c.reason && c.state!=='running')return c.reason;
     if(c.state==='queued')return '等待后台调度';
     if(c.state!=='running')return '请查看委托记录';
+    if(c.run_id && Number.isInteger(c.current_stage))return `正在执行阶段 ${c.current_stage}，可在项目中查看详情`;
     if(c.run_id)return Number.isInteger(c.last_completed_stage)?`已完成阶段 ${c.last_completed_stage}，可在项目中查看详情`:'已进入科研项目';
     if(d.status==='handoff')return '正在交接已选方案';
     if(d.status==='waiting')return d.phase==='idea_review'?'正在比较候选方案':'正在核对文献方向';
