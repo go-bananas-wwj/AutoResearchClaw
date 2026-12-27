@@ -809,14 +809,13 @@ def accept_formal_result(result: Any, project: Path, *, config: Any, run_dir: Pa
                 if reason:
                     from researchclaw.research_loop.common import read_json
                     from researchclaw.pipeline.experiment_prep import prepared_root
-                    approved = read_json(accepted_dir / "execution_acceptance.json", {})
                     try:
-                        if "trial_inputs" in approved:
-                            _verify_trial_inputs(approved, plan)
-                        if ("data_manifest_hashes" in approved and
-                                approved["data_manifest_hashes"] != _manifest_hashes(plan, prepared_root(config, run_dir))):
-                            raise ValueError("清单漂移")
-                    except (ValueError, OSError, TypeError, KeyError, RuntimeError):
+                        approved = read_json(accepted_dir / "execution_acceptance.json")
+                        if (not isinstance(approved, dict) or approved.get("node") != node
+                                or "trial_inputs" not in approved):
+                            raise ValueError("停止报告与验收记录不匹配")
+                        _check_frozen_inputs(approved, plan, prepared_root(config, run_dir))
+                    except (ValueError, OSError, TypeError, KeyError, RuntimeError, AttributeError):
                         structured = None
                         reason = "原输入或清单在正式执行期间已变化，保留停止报告等待复核"
                     if structured is None:
@@ -1004,11 +1003,36 @@ def _verify_trial_inputs(acceptance, plan, *, verified=None):
             raise ValueError("试跑时读取的文件内容发生变化")
 
 
+def _check_frozen_inputs(receipt, plan, prepared):
+    """An early stop can have no readback. Check even files used only by the full invocation."""
+    from researchclaw.data_acquisition.manifest import Manifest
+    from researchclaw.pipeline.experiment_spec import manifest_file
+
+    if not isinstance(receipt, dict) or receipt.get("ok") is not True:
+        raise ValueError("缺少可核验的输入批准")
+    hashes = _manifest_hashes(plan, prepared)
+    if hashes != receipt.get("data_manifest_hashes"):
+        raise ValueError("输入清单版本已改变")
+    verified = {}
+    for path in hashes:
+        base = Path(path)
+        if base.is_symlink() or (base / "data_manifest.json").is_symlink():
+            raise ValueError("输入清单路径无效")
+        manifest = Manifest(base)
+        for entry in manifest.data["entries"]:
+            if entry.get("path"):
+                location = manifest_file(base, manifest.root, entry["path"])
+                verified[location] = entry["sha256"]
+        if not manifest.verify()["ok"]:
+            raise ValueError("已登记文件缺失或哈希变化")
+    _verify_trial_inputs(receipt, plan, verified=verified)
+    if hashes != _manifest_hashes(plan, prepared):
+        raise ValueError("文件校验期间输入清单发生变化")
+
+
 def verify_formal_inputs(root: Path, config, plan: dict, accepted: Path, *, node=None) -> str | None:
     """Check the frozen node and actual registered bytes before any full execution."""
-    from researchclaw.data_acquisition.manifest import Manifest
     from researchclaw.pipeline.experiment_prep import prepared_root
-    from researchclaw.pipeline.experiment_spec import manifest_file
     from researchclaw.pipeline.experiment_tree import GATES, is_paper_campaign
     from researchclaw.pipeline.result_checks import scientific_stop
     from researchclaw.research_loop.common import read_json
@@ -1028,22 +1052,7 @@ def verify_formal_inputs(root: Path, config, plan: dict, accepted: Path, *, node
         if (not current or any(current.get("gates", {}).get(gate, {}).get("ok") is not True
                                for gate in GATES if gate != "formal")):
             raise ValueError("未取得该节点全部执行前批准")
-        hashes = _manifest_hashes(plan, prepared_root(config, root))
-        if hashes != receipt.get("data_manifest_hashes"):
-            raise ValueError("输入清单版本已改变")
-        verified = {}
-        for path in hashes:
-            base = Path(path)
-            if base.is_symlink() or (base / "data_manifest.json").is_symlink():
-                raise ValueError("输入清单路径无效")
-            manifest = Manifest(base)
-            for entry in manifest.data["entries"]:
-                if entry.get("path"):
-                    location = manifest_file(base, manifest.root, entry["path"])
-                    verified[location] = entry["sha256"]
-            if not manifest.verify()["ok"]:
-                raise ValueError("已登记文件缺失或哈希变化")
-        _verify_trial_inputs(receipt, plan, verified=verified)
+        _check_frozen_inputs(receipt, plan, prepared_root(config, root))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
         reason = f"正式执行前无法确认原始节点或数据：{exc}"
         marker = root / "formal_recovery_hold.json"

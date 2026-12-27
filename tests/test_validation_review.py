@@ -574,3 +574,52 @@ def test_input_change_during_formal_run_does_not_create_a_scientific_conclusion(
     )
     assert "输入" in failure and not scientific_stop(root)
     assert review_state.disposition(root, 12) == "awaiting_new_evidence"
+
+
+@pytest.mark.parametrize("change", ["full_only", "approval_missing", "intact"])
+def test_veto_rechecks_registered_inputs_not_read_in_the_trial(tmp_path, monkeypatch, change):
+    from researchclaw.data_acquisition.manifest import Manifest
+    from tests.test_formal_execution_evidence import _entry
+
+    root, sample, cfg, plan, _ = _fixture(tmp_path, monkeypatch, campaign=True)
+    second = sample.with_name("full-only.bin")
+    second.write_bytes(b"registered but read only during formal execution")
+    registry = Manifest(sample.parent)
+    registry.add_file("extra", second, kind="test", source_url="fixture", license="test", dataset_id="D")
+    registry.save()
+    stage = root / "stage-10"
+    files = {
+        "main.py": _entry(sample),
+        "method_checks.py": (stage / "experiment/method_checks.py").read_text(),
+    }
+    node = ec.accept_final_code(files, plan, cfg, root, stage, object())
+    assert ec.verify_formal_inputs(root, cfg, plan, stage, node=node) == node
+    receipt = stage / "execution_acceptance.json"
+    assert [r["resolved_path"] for r in read_json(receipt)["trial_inputs"]] == [str(sample)]
+    if change == "full_only":
+        second.write_bytes(b"replaced after launch")
+    elif change == "approval_missing":
+        receipt.unlink()
+        sample.write_bytes(b"modified")
+    project = root / "full"
+    write_json(project / "results.json", {"first_check": {"passed": False, "reason": "not enough evidence"}})
+    _, failure, _ = ec.accept_formal_result(
+        SandboxResult(1, "", "stopped", 1.0, {}),
+        project,
+        config=cfg,
+        run_dir=root,
+        plan=plan,
+        metric_key="score",
+        tree=ec._tree(root, cfg),
+        node=node,
+        accepted_dir=stage,
+        output_dir=root / "stage-12",
+    )
+    assert failure and not ec._tree(root, cfg).best()
+    if change == "intact":
+        assert scientific_stop(root) and outcome._stop_receipt(root)["node"] == node
+    else:
+        assert not scientific_stop(root)
+        assert review_state.disposition(root, 12) == "awaiting_new_evidence"
+        hold = read_json(root / "formal_recovery_hold.json")
+        assert hold["report_sha256"] == hashlib.sha256((project / "results.json").read_bytes()).hexdigest()
