@@ -244,6 +244,9 @@ def _evidence_hashes(run_dir: Path, *, extras: tuple | None = None) -> dict[str,
         trace = loop_dir(run_dir) / "processing_review" / node / "receipt.json"
         if trace.exists():
             files.append(trace)
+        corrections = loop_dir(run_dir) / "corrigenda" / node
+        if (corrections / "receipt.json").exists():
+            files.extend([corrections / "record.json", corrections / "receipt.json"])
     if (run_dir / "stage-14/analysis_binding.json").exists():
         files.extend(run_dir / "stage-14" / name for name in
                      ("analysis_binding.json", "analysis.md", "experiment_summary.json", "analysis_model.json"))
@@ -503,6 +506,12 @@ class PaperWriter:
         self.processing = ({"version_review": registration["report"], "sources": registration["excerpts"],
                             "scope": "仅可按事后来源追溯报告，不能写为事前登记或改动原始结果。"}
                            if registration else None)
+        if self.processing:
+            from researchclaw.research_loop.corrigendum import verify_record
+            correction = verify_record(run_dir, self.ledger["best"])
+            if correction:
+                self.processing["corrigendum"] = correction
+                self.processing["scope"] += "合并结论必须遵守更正记录，只能作为事后分析，并披露原来的状态冲突。"
         self.checked_analysis = None
         if (run_dir / "stage-14/analysis_binding.json").exists():
             from researchclaw.research_loop.result_analysis import verified_analysis

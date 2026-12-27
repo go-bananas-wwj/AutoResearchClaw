@@ -198,6 +198,15 @@ def materials(run_dir: Path, config: Any, *, include_supplements: bool = True) -
                                          "limitations": processing["report"]["limitations"],
                                          "requested": [r["id"] for r in processing["report"]["findings"]]}
                 evidence.update({f"P{i}": row for i, row in enumerate(processing["report"]["findings"], 1)})
+                from researchclaw.research_loop.corrigendum import verify_record
+                changes = verify_record(run_dir, best)
+                if changes:
+                    if changes["record"]["review_hash"] != fingerprint([_instructions(payload), config.llm.primary_model, payload]):
+                        raise ValueError("事后更正与上一轮评审输入不一致")
+                    payload["corrigendum"] = changes
+                    evidence["J1"] = changes["verification"]["job_evidence"]
+                    evidence.update({f"C{i}": row for i, row in enumerate(
+                        changes["record"]["correction"]["amendments"], 1)})
     return payload
 
 
@@ -231,6 +240,11 @@ def _instructions(payload: dict) -> str:
                  "若对 processing.requested 的检查判为 pass，必须同时引用对应 P 与此前的 A。"
                  "若缺失的记录仍无法核实且是必需门槛，保留 revise 或 stop，不得凭猜测判通过。"
                  "严格区分仅使用某一输入的消融和另行训练的同类逻辑回归，不能混用名称。")
+    if "corrigendum" in payload:
+        text += ("\nC 是原始输出保留不变的具名更正，J1 是本批实测任务参数汇总。按更正后的合并声明审核，但必须保留原始矛盾。"
+                 "逐项判断能否支持明确标为事后、非确认性的有限结论。严禁追认原有事前冻结或掩盖负结果。"
+                 "若要求本来不适用，须用版本调用链及作业证据核验；若仍是必需且不可核实的处理参数，拒绝通过。"
+                 "更正项判为 pass 时同时引用对应 C 编号；涉及处理来源的还须引用 J1、相应 P 和 A。")
     return text
 
 
@@ -263,6 +277,12 @@ def validate(reply: Any, payload: dict) -> str:
         if (status == "pass" and row["id"] in payload.get("processing", {}).get("requested", [])
                 and not any(i.startswith("P") and payload["evidence"][i]["id"] == row["id"] for i in refs)):
             return "处理链证据未引用相应 P 编号"
+        if status == "pass" and "corrigendum" in payload:
+            needed = {k for k, v in payload["evidence"].items() if k.startswith("C") and v["id"] == row["id"]}
+            if not needed.issubset(refs):
+                return "更正项缺少对应的 C 证据编号"
+            if row["id"] in payload["processing"]["requested"] and "J1" not in refs:
+                return "未核对本批作业参数 J1"
         used.update(i[0] for i in refs)
         statuses.add(status)
     if required:

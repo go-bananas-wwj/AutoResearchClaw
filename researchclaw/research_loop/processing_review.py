@@ -169,6 +169,11 @@ def queue_changed_evidence(root, job, config):
     if not best or not (root / "research_loop/processing_review" / best["node"] / "receipt.json").is_file():
         return False
     proof = load_verified(root, best)
+    from researchclaw.research_loop.corrigendum import verify_record
+    change = verify_record(root, best)
+    if change:
+        proof = {"receipt_hash": change["verification"]["record_sha256"],
+                 "review_hash": change["record"]["review_hash"]}
     if not proof or proof["receipt_hash"] == job.get("processing_checked"):
         return False
     with jobs._locked(root):
