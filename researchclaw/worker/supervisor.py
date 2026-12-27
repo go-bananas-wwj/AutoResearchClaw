@@ -148,6 +148,10 @@ class Supervisor:
         with _execution_lease(run_dir) as lease:
             if lease is None:
                 return
+            if (run_dir/"formal_recovery_hold.json").is_file():
+                jobs.update_job(run_dir, expect_state=("queued",),state="failed",pid=None,
+                                reason="正式运行记录无法核验，未重新执行",finished_at=jobs.now())
+                return
             if scientific_stop(run_dir):
                 jobs.update_job(run_dir, expect_state=("queued",), state="failed", pid=None,
                                 reason="正式结果已记录科学停止，不再执行", finished_at=jobs.now())
@@ -168,6 +172,10 @@ class Supervisor:
     def _interrupted(self, run_dir: Path, job: dict[str, Any], reason: str) -> None:
         from researchclaw.pipeline.stages import Stage
 
+        if (run_dir/"formal_recovery_hold.json").is_file():
+            jobs.update_job(run_dir, expect_state=("running","stopping"),state="failed",pid=None,
+                            reason="正式运行记录无法核验，未自动恢复",finished_at=jobs.now())
+            return
         if scientific_stop(run_dir):
             jobs.update_job(run_dir, expect_state=("running", "stopping"), state="failed", pid=None,
                             reason="正式结果已记录科学停止，不再恢复", finished_at=jobs.now())

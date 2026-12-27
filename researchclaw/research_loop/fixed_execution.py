@@ -158,8 +158,29 @@ def authorize_once(root, node):
         raise ValueError("训练前审计、独立差异审查与实际代码未绑定")
     path = root / "replication_execution.json"
     with jobs._locked(root):
-        if path.exists() or jobs.cancel_requested(root):
+        if jobs.cancel_requested(root) or (root/"formal_recovery_hold.json").exists():
             raise ValueError("唯一正式运行已登记或已取消，禁止另一次比较")
+        if path.exists():
+            # Reattachment is allowed only with a durable Docker intent or
+            # exact result. The sandbox independently checks the input hash.
+            prior = read_json(path,{})
+            key = f"{root.name[-6:]}-{node}"
+            work = root/".formal_runs"
+            finished, active = work/f"{key}.finished.json", work/f"{key}.state.json"
+            if (any(prior.get(k)!=v for k,v in binding.items()) or work.is_symlink()
+                    or prior.get("status") not in ("started","completed")):
+                raise ValueError("登记复验不属于同一轮操作")
+            from researchclaw.experiment.formal import _load, _outputs
+            if finished.is_file():
+                done = _load(finished)
+                if (done.get("outputs")==_outputs(work/key) and (
+                        prior["status"]=="started" or
+                        prior.get("results_sha256")==done["outputs"].get("results.json"))):
+                    return
+            elif (prior["status"]=="started" and active.is_file() and not active.is_symlink()
+                  and _load(active).get("binding")):
+                return
+            raise ValueError("唯一正式运行已登记但缺少容器或结果凭据，禁止另一次比较")
         write_json(path, {**binding,"status":"started","started_at":now()})
 
 
@@ -168,6 +189,9 @@ def finish_once(root, raw):
     import hashlib
     with jobs._locked(root):
         record = read_json(path)
+        if (record and record.get("status")=="completed" and raw
+                and record.get("results_sha256")==hashlib.sha256(raw).hexdigest()):
+            return
         if not record or record["status"] != "started" or not raw:
             raise ValueError("唯一正式结果未绑定原始结果文件")
         write_json(path, {**record, "status":"completed", "results_sha256":hashlib.sha256(raw).hexdigest(),

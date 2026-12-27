@@ -624,6 +624,11 @@ def execute_pipeline(
         started = _should_start(stage, from_stage, started)
         if not started:
             continue
+        if (run_dir / "formal_recovery_hold.json").is_file() and stage >= Stage.EXPERIMENT_RUN:
+            results.append(StageResult(stage=stage, status=StageStatus.FAILED,
+                                       artifacts=(), evidence_refs=("formal_recovery_hold.json",),
+                                       error="原始正式运行无法核验，保留工作区，不再启动实验"))
+            break
         if scientific_stop(run_dir):
             results.append(StageResult(stage=stage, status=StageStatus.FAILED,
                                        artifacts=(), evidence_refs=("scientific_stop.json",),
@@ -698,35 +703,9 @@ def execute_pipeline(
             except Exception:
                 pass
 
-        # ── ExperimentSpec: generate after design, validate after analysis ──
-        if stage == Stage.EXPERIMENT_DESIGN and result.status == StageStatus.DONE:
-            try:
-                from researchclaw.pipeline.experiment_spec import ExperimentSpec, MetricDef, generate_spec
-                spec_text = generate_spec(config.research.topic, "")
-                spec_path = run_dir / f"stage-{int(stage):02d}" / "experiment_spec.md"
-                spec_path.write_text(spec_text, encoding="utf-8")
-                logger.info("Experiment spec generated: %s", spec_path)
-            except Exception:
-                logger.debug("Experiment spec generation skipped")
-
-        if stage == Stage.RESULT_ANALYSIS and result.status == StageStatus.DONE:
-            try:
-                from researchclaw.pipeline.experiment_spec import parse_spec, validate_results_against_spec
-                spec_path = run_dir / "stage-09" / "experiment_spec.md"
-                if spec_path.exists():
-                    spec = parse_spec(spec_path.read_text(encoding="utf-8"))
-                    results_path = run_dir / "results.json"
-                    exp_results = {}
-                    if results_path.exists():
-                        exp_results = json.loads(results_path.read_text(encoding="utf-8"))
-                    violations = validate_results_against_spec(spec, exp_results)
-                    if violations:
-                        logger.warning("Spec violations: %s", violations)
-                        (run_dir / f"stage-{int(stage):02d}" / "spec_violations.json").write_text(
-                            json.dumps(violations, indent=2), encoding="utf-8"
-                        )
-            except Exception:
-                logger.debug("Experiment spec validation skipped")
+        # Stage 9 validates the machine-readable experiment_spec.json. Stages
+        # 12–14 use the bound experiment tree and formal receipts. A second
+        # prose spec or the run-root results.json cannot authorize a result.
 
         # ── Pitfall detection after code generation / experiment run ──
         if stage in (Stage.CODE_GENERATION, Stage.EXPERIMENT_RUN) and result.status == StageStatus.DONE:
@@ -974,6 +953,9 @@ def execute_pipeline(
             if skip_noncritical and stage in NONCRITICAL_STAGES:
                 logger.warning("Noncritical stage %s failed - skipping", stage.name)
             elif (stage == Stage.EXPERIMENT_RUN and not (run_dir / "replication.json").exists()
+                  and not (cancel_event and cancel_event.is_set())
+                  and not (run_dir / ".control/cancel").exists()
+                  and not (run_dir / "formal_recovery_hold.json").exists()
                   and not scientific_stop(run_dir) and getattr(
                 getattr(config.experiment, "repair", None), "enabled", False
             )):
@@ -1408,7 +1390,6 @@ def _package_deliverables(
             if compile_result.success:
                 logger.info("IMP-18: paper.tex compiles successfully")
                 # Keep the generated PDF
-                pdf_path = dest / tex_path.stem
                 pdf_file = dest / (tex_path.stem + ".pdf")
                 if pdf_file.exists():
                     packaged.append(f"{tex_path.stem}.pdf")

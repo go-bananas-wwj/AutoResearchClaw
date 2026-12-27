@@ -27,6 +27,8 @@ def create_sandbox(config: ExperimentConfig, workdir: Path) -> SandboxProtocol:
         docker_cfg = config.docker
 
         if not DockerSandbox.check_docker_available():
+            if getattr(getattr(config, "execution_check", None), "enabled", False):
+                raise RuntimeError("已启用执行验收但 Docker 不可用，禁止改在控制进程所在环境运行实验")
             logger.warning(
                 "Docker daemon is not reachable — "
                 "falling back to subprocess sandbox."

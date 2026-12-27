@@ -16,6 +16,8 @@ def disposition(root: Path, stage: int | None) -> str:
     """No LLM or network. Repeat under the job lock before any requeue."""
     if scientific_stop(root):
         return "scientific_stop"
+    if (root / "formal_recovery_hold.json").is_file():
+        return "awaiting_new_evidence"
     if type(stage) is not int or stage < 13:
         return ""
     loop = root / "research_loop"

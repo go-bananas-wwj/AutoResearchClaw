@@ -405,7 +405,7 @@ class DockerSandbox:
             "--rm",
             "-v", f"{self._host_visible(staging_dir)}:/workspace",
             *[arg for root in getattr(cfg, "data_mounts", ()) if Path(root).is_absolute()
-              for arg in ("-v", f"{root}:{root}:ro")],
+              for arg in ("-v", f"{self._host_visible(Path(root))}:{root}:ro")],
             "-w", "/workspace",
             f"--memory={cfg.memory_limit_mb}m",
             f"--shm-size={cfg.shm_size_mb}m",
@@ -438,38 +438,42 @@ class DockerSandbox:
             # Full network throughout — for development/debugging
             cmd.extend(_user_flag())
 
-        # Mount pre-cached datasets
-        # Priority: /opt/datasets (system) > ~/.cache/datasets (user)
-        datasets_host = Path("/opt/datasets")
-        user_datasets = Path.home() / ".cache" / "datasets"
-        if datasets_host.is_dir():
-            cmd.extend(["-v", f"{datasets_host}:/workspace/data:ro"])
-        elif user_datasets.is_dir():
-            cmd.extend(["-v", f"{user_datasets}:/workspace/data:rw"])
-        else:
-            # Create user-level cache so containers can download datasets
-            user_datasets.mkdir(parents=True, exist_ok=True)
-            cmd.extend(["-v", f"{user_datasets}:/workspace/data:rw"])
+        # Explicitly mounted projects must not inherit an unrelated writable
+        # dataset cache or a model account from the control process.
+        managed = bool(getattr(cfg, "data_mounts", ()))
+        if not managed:
+            # Mount pre-cached datasets
+            # Priority: /opt/datasets (system) > ~/.cache/datasets (user)
+            datasets_host = Path("/opt/datasets")
+            user_datasets = Path.home() / ".cache" / "datasets"
+            if datasets_host.is_dir():
+                cmd.extend(["-v", f"{datasets_host}:/workspace/data:ro"])
+            elif user_datasets.is_dir():
+                cmd.extend(["-v", f"{user_datasets}:/workspace/data:rw"])
+            else:
+                # Create user-level cache so containers can download datasets
+                user_datasets.mkdir(parents=True, exist_ok=True)
+                cmd.extend(["-v", f"{user_datasets}:/workspace/data:rw"])
 
-        # Mount HuggingFace model cache (read-only for model weights).
-        # BUG-103 fix: Don't set HF_HOME to the read-only mount — the
-        # transformers library writes token/telemetry files under HF_HOME.
-        # Instead, use HF_HUB_CACHE for read-only model access and let
-        # HF_HOME default to a writable location inside the container.
-        hf_mounted = False
-        _hf_hub_cache = "/home/researcher/.cache/huggingface/hub"
-        hf_home_env = os.environ.get("HF_HOME", "").strip()
-        if hf_home_env:
-            xdg_hf = Path(hf_home_env).resolve()
-            if xdg_hf.is_dir():
-                cmd.extend(["-v", f"{xdg_hf}:{_hf_hub_cache}:ro"])
-                cmd.extend(["-e", f"HF_HUB_CACHE={_hf_hub_cache}"])
-                hf_mounted = True
-        if not hf_mounted:
-            hf_cache_host = Path.home() / ".cache" / "huggingface"
-            if hf_cache_host.is_dir():
-                cmd.extend(["-v", f"{hf_cache_host}:{_hf_hub_cache}:ro"])
-                cmd.extend(["-e", f"HF_HUB_CACHE={_hf_hub_cache}"])
+            # Mount HuggingFace model cache (read-only for model weights).
+            # BUG-103 fix: Don't set HF_HOME to the read-only mount — the
+            # transformers library writes token/telemetry files under HF_HOME.
+            # Instead, use HF_HUB_CACHE for read-only model access and let
+            # HF_HOME default to a writable location inside the container.
+            hf_mounted = False
+            _hf_hub_cache = "/home/researcher/.cache/huggingface/hub"
+            hf_home_env = os.environ.get("HF_HOME", "").strip()
+            if hf_home_env:
+                xdg_hf = Path(hf_home_env).resolve()
+                if xdg_hf.is_dir():
+                    cmd.extend(["-v", f"{xdg_hf}:{_hf_hub_cache}:ro"])
+                    cmd.extend(["-e", f"HF_HUB_CACHE={_hf_hub_cache}"])
+                    hf_mounted = True
+            if not hf_mounted:
+                hf_cache_host = Path.home() / ".cache" / "huggingface"
+                if hf_cache_host.is_dir():
+                    cmd.extend(["-v", f"{hf_cache_host}:{_hf_hub_cache}:ro"])
+                    cmd.extend(["-e", f"HF_HUB_CACHE={_hf_hub_cache}"])
 
         # BUG-107 fix: Set TORCH_HOME to writable location so torchvision
         # can download pretrained model weights (e.g., Inception-v3 for FID).
@@ -483,7 +487,7 @@ class DockerSandbox:
 
         # Pass HF token if available (for gated model downloads)
         hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-        if hf_token:
+        if hf_token and not managed and cfg.network_policy != "none":
             cmd.extend(["-e", f"HF_TOKEN={hf_token}"])
 
         # GPU passthrough
@@ -623,91 +627,19 @@ class DockerSandbox:
         re-attached instead of launching a duplicate.  While it runs only
         ``docker inspect``/``docker logs`` are used (no model calls).
         """
-        safe = re.sub(r"[^a-zA-Z0-9_.-]", "-", run_key)[:50]
-        name = f"rc-formal-{safe}"
-        staging = state_root / safe
-        state_path = staging.parent / f"{safe}.state.json"
-        state = None
-        if state_path.is_file():
-            try:
-                state = json.loads(state_path.read_text())
-            except ValueError:
-                state = None
-        status = self._inspect(name) if state else None
-        if state is None or status is None:
-            if staging.exists():
-                shutil.rmtree(staging)
-            staging.mkdir(parents=True, exist_ok=True)
-            self._inject_harness(staging)
-            for src_item in project_dir.iterdir():
-                if src_item.name == "experiment_harness.py":
-                    continue
-                dest = staging / src_item.name
-                if src_item.is_file():
-                    dest.write_bytes(src_item.read_bytes())
-                elif src_item.is_dir() and not src_item.name.startswith((".", "__")):
-                    shutil.copytree(src_item, dest, dirs_exist_ok=True)
-            err = validate_entry_point_resolved(staging, entry_point)
-            if err or not (staging / entry_point).exists():
-                return SandboxResult(returncode=-1, stdout="", stderr=err or f"Entry point {entry_point} not found",
-                                     elapsed_sec=0.0, metrics={})
-            if self.config.network_policy in ("pip_only", "setup_only", "full"):
-                self._write_requirements_txt(staging)
-            self._remove_container(name)
-            cmd = self._build_run_command(staging, entry_point=entry_point, container_name=name,
-                                          env_overrides=env_overrides)
-            cmd = [c for c in cmd if c != "--rm"]
-            cmd.insert(cmd.index("run") + 1, "-d")
-            launched = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=120)
-            if launched.returncode != 0:
-                return SandboxResult(returncode=-1, stdout="", stderr=f"docker run -d failed: {launched.stderr}",
-                                     elapsed_sec=0.0, metrics={})
-            state = {"container": name, "started_at": time.time(), "timeout_sec": timeout_sec,
-                     "staging": str(staging), "entry_point": entry_point}
-            state_path.write_text(json.dumps(state))
-        from researchclaw.pipeline.activity import emit, run_from_path
-        activity_root = run_from_path(state_root)
-        timed_out = False
-        last_tail = ""
-        while True:
-            status = self._inspect(name)
-            if status is None or status[0] not in ("running", "created", "restarting"):
-                break
-            if time.time() - state["started_at"] > state["timeout_sec"]:
-                timed_out = True
-                self._kill_container(name)
-                break
-            tail = subprocess.run(["docker", "logs", "--tail", "15", name], capture_output=True,
-                                  text=True, errors="replace", check=False).stdout
-            if activity_root is not None and tail and tail != last_tail:
-                emit("experiment", "正式实验运行中", tail[-2000:], run_dir=activity_root,
-                     phase="experiment", status="running")
-                last_tail = tail
-            time.sleep(poll_sec)
-        status = self._inspect(name)
-        logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True,
-                              errors="replace", check=False)
-        returncode = -1 if timed_out or status is None else status[1]
-        if not self.config.keep_containers:
-            self._remove_container(name)
-        state_path.unlink(missing_ok=True)
-        metrics = parse_metrics(logs.stdout)
-        results_json_path = staging / "results.json"
-        if results_json_path.exists():
-            try:
-                structured = json.loads(results_json_path.read_text(encoding="utf-8"))
-                if isinstance(structured, dict):
-                    for k, v in structured.items():
-                        if k not in metrics:
-                            try:
-                                metrics[k] = float(v)
-                            except (TypeError, ValueError):
-                                pass
-            except (json.JSONDecodeError, OSError):
-                pass
-        return SandboxResult(returncode=returncode, stdout=logs.stdout, stderr=logs.stderr,
-                             elapsed_sec=time.time() - state["started_at"], metrics=metrics,
-                             timed_out=timed_out)
+        from researchclaw.experiment.formal import run
+        try:
+            return run(self, project_dir, run_key, state_root, entry_point, timeout_sec, poll_sec, env_overrides)
+        except ValueError as exc:
+            # Preserve the evidence if an existing job cannot be identified.
+            # A code-repair attempt must not create another observation.
+            if state_root.name == ".formal_runs" and state_root.is_dir() and not state_root.is_symlink():
+                from researchclaw.research_loop.common import write_json, now
+                from researchclaw.pipeline.activity import clean
+                marker = state_root.parent / "formal_recovery_hold.json"
+                if not marker.exists():
+                    write_json(marker, {"reason":clean(exc,600), "at":now(), "node":clean(run_key,100)})
+            raise
 
     @staticmethod
     def _inspect(name: str) -> tuple[str, int] | None:

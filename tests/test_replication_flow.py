@@ -1,9 +1,8 @@
 import json
-from pathlib import Path
 import pytest
 
 from researchclaw.ideation.store import fingerprint
-from researchclaw.worker import catalogue_gate as gate, jobs
+from researchclaw.worker import catalogue_gate as gate
 from researchclaw.research_loop.common import write_json
 from researchclaw.research_loop import fixed_execution
 
@@ -46,7 +45,20 @@ def test_only_one_formal_authorization(tmp_path, monkeypatch):
     fixed_execution.authorize_once(tmp_path,"nA")
     with pytest.raises(ValueError):
         fixed_execution.authorize_once(tmp_path,"nA")
+    from researchclaw.experiment.formal import _save, _outputs
+    key = f"{tmp_path.name[-6:]}-nA"
+    work = tmp_path/".formal_runs"
+    (work/key).mkdir(parents=True)
+    _save(work/f"{key}.state.json",{"binding":"unchanged"})
+    fixed_execution.authorize_once(tmp_path,"nA")
+    (work/key/"results.json").write_bytes(b"{}")
+    _save(work/f"{key}.finished.json",{"outputs":_outputs(work/key)})
     fixed_execution.finish_once(tmp_path,b"{}")
+    fixed_execution.authorize_once(tmp_path,"nA")
+    fixed_execution.finish_once(tmp_path,b"{}")
+    (work/key/"results.json").write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        fixed_execution.authorize_once(tmp_path,"nA")
     with pytest.raises(ValueError):
         fixed_execution.finish_once(tmp_path,b'{"x":1}')
     receipt = json.loads((tmp_path / "replication_execution.json").read_text())
