@@ -799,8 +799,10 @@ def execute_pipeline(
             _write_checkpoint(run_dir, stage, run_id, adapters=adapters)
 
         # --- Experiment diagnosis + repair after Stage 14 (result_analysis) ---
+        from researchclaw.pipeline.experiment_tree import is_paper_campaign
         if (
             stage == Stage.RESULT_ANALYSIS
+            and not is_paper_campaign(run_dir)
             and result.status == StageStatus.DONE
             and config.experiment.repair.enabled
             # Agent-based sandboxes (collider_agent / biology_agent / stat_agent)

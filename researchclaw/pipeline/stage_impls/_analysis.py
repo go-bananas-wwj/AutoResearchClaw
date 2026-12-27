@@ -27,7 +27,7 @@ from researchclaw.pipeline._helpers import (
     _synthesize_perspectives,
     _utcnow_iso,
 )
-from researchclaw.pipeline.experiment_tree import condition_names, primary_value
+from researchclaw.pipeline.experiment_tree import condition_names, is_paper_campaign, primary_value
 from researchclaw.pipeline.stages import Stage, StageStatus
 from researchclaw.prompts import PromptManager
 
@@ -75,6 +75,18 @@ def _execute_result_analysis(
     llm: LLMClient | None = None,
     prompts: PromptManager | None = None,
 ) -> StageResult:
+    if is_paper_campaign(run_dir):
+        # The legacy collector reads stage-12/runs even after a different
+        # stage-13 node has been promoted. Never mix those sources.
+        from researchclaw.research_loop.result_analysis import completed_stage, ensure_current
+
+        try:
+            ensure_current(run_dir, config, llm)
+        except (ValueError, OSError, RuntimeError) as exc:
+            return StageResult(stage=Stage.RESULT_ANALYSIS, status=StageStatus.FAILED, artifacts=(),
+                               error=f"正式结果分析未完成：{exc}")
+        return completed_stage()
+
     # 只采用当前迭代的计划，绝不从历史目录推断主方法或基线。
     try:
         plan = yaml.safe_load((run_dir / "stage-09/exp_plan.yaml").read_text())
@@ -1115,6 +1127,15 @@ def _execute_research_decision(
     llm: LLMClient | None = None,
     prompts: PromptManager | None = None,
 ) -> StageResult:
+    if is_paper_campaign(run_dir):
+        from researchclaw.research_loop.result_analysis import verified_analysis
+
+        try:
+            verified_analysis(run_dir, config)
+        except (ValueError, OSError, RuntimeError) as exc:
+            return StageResult(stage=Stage.RESEARCH_DECISION, status=StageStatus.FAILED, artifacts=(),
+                               error=f"禁止使用未核验的阶段 14 分析进入写作：{exc}")
+
     # ----------------------------------------------------------------------
     # Agent-mode requirements gate (collider_agent / biology_agent / stat_agent).
     # When the manifest declares a `requirements:` list, audit the run via

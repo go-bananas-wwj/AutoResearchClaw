@@ -68,8 +68,14 @@ def _write_loop_manuscript(run_dir: Path, config: RCConfig, adapters: AdapterBun
         from researchclaw.research_loop import protocol_check
         from researchclaw.research_loop.response import close_before_drafting
 
+        from researchclaw.research_loop.result_analysis import ensure_current
+        from researchclaw.worker.jobs import read_job
+        if (read_job(run_dir) or {}).get("processing_checked"):
+            # A legacy run can already have stage 14 from a superseded observation.
+            ensure_current(run_dir, config, llm)
         close_before_drafting(run_dir, config, llm)
         receipt = protocol_check.enforce(run_dir, config, llm, getattr(adapters, "hitl", None))
+        ensure_current(run_dir, config, llm)
         result = write_paper(run_dir, config, llm)
         if result.get("ok"):
             protocol_check.assert_current(run_dir, config, receipt)

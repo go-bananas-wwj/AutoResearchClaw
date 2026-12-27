@@ -108,8 +108,18 @@ def project(tmp_path, monkeypatch):
         return {"ok": True}
 
     monkeypatch.setattr(paper, "write_paper", write)
-    p.write = lambda: writing._write_loop_manuscript(run, cfg, AdapterBundle(), object())
-    p.stage = lambda: writing._execute_paper_outline(run / "stage-16", run, cfg, AdapterBundle(), llm=object())
+    def analysis_chat(messages, **kwargs):
+        from researchclaw.research_loop.result_analysis import SYSTEM
+        assert kwargs["system"] == SYSTEM
+        data = json.loads(messages[0]["content"])
+        return SimpleNamespace(content=json.dumps({
+            "findings": [{"text": "核对结果。", "refs": ["R0"]}],
+            "comparisons": [{"text": "保留各个对照。", "refs": list(data["evidence"])}],
+            "limitations": [{"text": "仅限当前材料。", "refs": ["R0"]}],
+        }))
+    author = SimpleNamespace(chat=analysis_chat)
+    p.write = lambda: writing._write_loop_manuscript(run, cfg, AdapterBundle(), author)
+    p.stage = lambda: writing._execute_paper_outline(run / "stage-16", run, cfg, AdapterBundle(), llm=author)
     return p
 
 
