@@ -187,6 +187,17 @@ def materials(run_dir: Path, config: Any, *, include_supplements: bool = True) -
                 raise ValueError("补证材料对应的原始复核证据已变化")
             payload["addendum"] = {k: v for k, v in addendum.items() if k != "evidence"}
             evidence.update({f"A{n}": row for n, row in enumerate(addendum["evidence"], 1)})
+            from researchclaw.research_loop.processing_review import load_verified as load_processing
+            processing = load_processing(run_dir, best)
+            if processing:
+                original_key = fingerprint([_instructions(payload), config.llm.primary_model, payload])
+                if processing["review_hash"] != original_key:
+                    raise ValueError("版本核验与补证后的原始复核不一致")
+                payload["processing"] = {"receipt_hash": processing["receipt_hash"],
+                                         "excerpts": processing["excerpts"],
+                                         "limitations": processing["report"]["limitations"],
+                                         "requested": [r["id"] for r in processing["report"]["findings"]]}
+                evidence.update({f"P{i}": row for i, row in enumerate(processing["report"]["findings"], 1)})
     return payload
 
 
@@ -214,6 +225,12 @@ def _instructions(payload: dict) -> str:
         text += ("\nA 是独立执行的只读补充检验，脚本见 addendum.code。须评估计算是否正确、是否真正回应对应要求，"
                  "逐项考虑 limitations。若把原待补证项判为 pass，须同时引用该项 id 对应的 A 编号。"
                  "保留原始 R、D、E 证据与原门槛，不得用补证替换正式结果、主指标或掩盖不利结论。")
+    if "processing" in payload:
+        text += ("\nP 为事后处理链溯源，见 processing.excerpts。须亲自检查版本、源码调用与覆盖参数。"
+                 "P 不能改写正式记录或证明事前已冻结，明确区分产品证据、软件默认值与真实作业配置。"
+                 "若对 processing.requested 的检查判为 pass，必须同时引用对应 P 与此前的 A。"
+                 "若缺失的记录仍无法核实且是必需门槛，保留 revise 或 stop，不得凭猜测判通过。"
+                 "严格区分仅使用某一输入的消融和另行训练的同类逻辑回归，不能混用名称。")
     return text
 
 
@@ -243,6 +260,9 @@ def validate(reply: Any, payload: dict) -> str:
         if (status == "pass" and row["id"] in payload.get("addendum", {}).get("requirements", [])
                 and not any(i.startswith("A") and payload["evidence"][i]["id"] == row["id"] for i in refs)):
             return "判定补证项通过须引用对应要求的 A 编号"
+        if (status == "pass" and row["id"] in payload.get("processing", {}).get("requested", [])
+                and not any(i.startswith("P") and payload["evidence"][i]["id"] == row["id"] for i in refs)):
+            return "处理链证据未引用相应 P 编号"
         used.update(i[0] for i in refs)
         statuses.add(status)
     if required:

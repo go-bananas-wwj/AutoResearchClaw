@@ -241,6 +241,12 @@ def _evidence_hashes(run_dir: Path, *, extras: tuple | None = None) -> dict[str,
     node = best.get("node") if isinstance(best, dict) else None
     if isinstance(node, str) and re.fullmatch(r"n\d+", node):
         files.extend(result_candidates(run_dir, best))
+        trace = loop_dir(run_dir) / "processing_review" / node / "receipt.json"
+        if trace.exists():
+            files.append(trace)
+    if (run_dir / "stage-14/analysis_binding.json").exists():
+        files.extend(run_dir / "stage-14" / name for name in
+                     ("analysis_binding.json", "analysis.md", "experiment_summary.json", "analysis_model.json"))
     files.extend(sorted((run_dir / "stage-12" / "runs").glob("run-*.json")))
     for path in (run_dir / "stage-04" / "references.bib", run_dir / "ideation_evidence" / "manifest.json",
                  loop_dir(run_dir) / "results.tsv"):
@@ -492,6 +498,15 @@ class PaperWriter:
         self.diagnostic = ({"round": diagnostic["round"], "summary": diagnostic["summary"],
                             "scope": "独立诊断仅解释数据质量与偏差，不是正式实验结果，不得据此报告指标。"}
                            if diagnostic else None)
+        from researchclaw.research_loop.processing_review import load_verified as load_processing
+        registration = load_processing(run_dir, self.ledger["best"]) if self.ledger.get("best") else None
+        self.processing = ({"version_review": registration["report"], "sources": registration["excerpts"],
+                            "scope": "仅可按事后来源追溯报告，不能写为事前登记或改动原始结果。"}
+                           if registration else None)
+        self.checked_analysis = None
+        if (run_dir / "stage-14/analysis_binding.json").exists():
+            from researchclaw.research_loop.result_analysis import verified_analysis
+            self.checked_analysis = verified_analysis(run_dir, config)
         self.lit = literature(run_dir, self.bib)
         self.results_path = best_results(run_dir, tree)
         data = read_json(self.results_path, {}) if self.results_path else {}
@@ -531,7 +546,9 @@ class PaperWriter:
                     "topic", "scientific_question", "hypotheses", "success_criteria", "falsification", "baselines",
                     "ablations", "negative_controls", "statistical_design", "primary_metric", "venue_fit")},
                 "research_history": research_history(self.run_dir), "ledger": ledger_table(self.ledger, self.primary),
-                "literature": self.lit, **({"independent_diagnostic": self.diagnostic} if self.diagnostic else {})}
+                "literature": self.lit, **({"independent_diagnostic": self.diagnostic} if self.diagnostic else {}),
+                **({"processing_provenance": self.processing} if self.processing else {}),
+                **({"verified_analysis": self.checked_analysis} if self.checked_analysis else {})}
 
     # ---- outline
     def outline(self) -> dict[str, Any]:
@@ -810,6 +827,7 @@ class PaperWriter:
         payload = {
             "venue": self.venue, "title": outline["title"], "index_terms": outline.get("index_terms"),
             **({"independent_diagnostic": self.diagnostic} if self.diagnostic else {}),
+            **({"processing_provenance": self.processing} if self.processing else {}),
             "abstract": self._section_path("abstract").read_text(encoding="utf-8"),
             "sections": {s["id"]: self._section_path(s["id"]).read_text(encoding="utf-8") for s in outline["sections"]},
             "section_titles": {s["id"]: s["title"] for s in outline["sections"]},
