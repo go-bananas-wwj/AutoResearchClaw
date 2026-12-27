@@ -353,9 +353,12 @@ button, a { touch-action: manipulation; }
 /* Responsive */
 @media (max-width: 768px) {
   .app {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: 64px auto minmax(0, 1fr);
   }
+  .app.has-ideation-header { grid-template-rows: auto auto minmax(0, 1fr); }
+  .header.ideation-header { min-width: 0; }
+  .header.ideation-header #ideation-header-nav { max-width: 100%; }
   .sidebar {
     border-right: none;
     border-bottom: 1px solid var(--border);

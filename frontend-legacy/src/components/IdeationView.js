@@ -224,7 +224,7 @@ const IdeationView = {
   _batchSummary(d) {
     const pool=d.idea_pool || [],jobs=d.ideaspark_batch?.jobs || [];
     const parallel=d.ideaspark_batch?.parallel,active=Object.keys(parallel?.active || {}).length;
-    return `${active?`正在并行 ${active} 个任务（上限 ${parallel.workers}） · `:''}已生成 ${pool.length} 张候选草稿 · ${(d.cards || []).length} 张${d.ideaspark_batch?.workflow==='ideas_then_neighbors_v1'?'可选择':'通过审查'} · ${jobs.filter(j=>j.status==='needs_work').length} 个任务待完善`;
+    return `${active?`正在并行 ${active} 个任务（上限 ${parallel.workers}） · `:''}已生成 ${pool.length} 张候选草稿 · ${(d.cards || []).length} 张${d.campaign_id?'已完成比较':d.ideaspark_batch?.workflow==='ideas_then_neighbors_v1'?'可选择':'通过审查'} · ${jobs.filter(j=>j.status==='needs_work').length} 个任务待完善`;
   },
   _statusStripHtml(d) {
     const running=d.status==='running',waiting=d.status==='waiting';
@@ -477,7 +477,7 @@ const IdeationView = {
   },
   _reviewState(card,d=this.data) {
     const job=(d?.ideaspark_batch?.jobs || []).find(j=>j.id===card.skill_job_id);
-    if(card.selection_ready)return {job,technical:false,label:card.neighbor_check?.status==='partial'?'可选择 · 检索有缺失':'可选择 · 相近研究已比较',reason:card.neighbor_check?.summary || '具体技术和实验方案在选定后继续。'};
+    if(card.selection_ready)return {job,technical:false,label:(d?.campaign_id?'':'可选择 · ')+(card.neighbor_check?.status==='partial'?'检索有缺失':'相近研究已比较'),reason:card.neighbor_check?.summary || '具体技术和实验方案在选定后继续。'};
     const technical=job?.status!=='running' && (!!job?.retryable || job?.failure_category==='technical');
     const label=card.audit?.verdict==='pass'?'审查通过':job?.status==='running'?'正在审查':technical?'审查中断':job?.status==='needs_work'?'方案待修改':'审查未完成';
     return {job,technical,label,reason:job?.reason || card.skill_reason || (technical?'本次技术检查没有完成，可重试。':'本方案尚无完整的审查通过记录。')};
