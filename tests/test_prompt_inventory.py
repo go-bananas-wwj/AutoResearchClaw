@@ -320,3 +320,48 @@ def test_linear_patch_refine_sends_one_copy_of_full_plan_and_workspace(tmp_path,
         _execution._execute_iterative_refine(stage, tmp_path, config, AdapterBundle(), llm=object())
     assert captured[0].count("final_required_field: 4711") == captured[0].count("unique_marker_47") == 1
     assert "inventory_sha256" in captured[0] and len(captured[0].encode()) < 100000
+
+
+def test_high_volume_review_groups_all_ids_but_keeps_authoritative_facts_outside_the_prompt():
+    from researchclaw.research_loop import replication_review as rr
+    from researchclaw.ideation.store import fingerprint
+
+    rows = {
+        f"D{i}": {
+            "kind": "local",
+            "dataset_id": f"group{i % 2}",
+            "file": f"data-{i}.npy",
+            "sha256": f"{i:064x}",
+            "arrays": [{"array": "input", "shape": [i, 8]}],
+        }
+        for i in range(12000)
+    }
+    raw = {"evidence": {**rows, "R1": {"value": -3}}}
+    view = protocol_check.review_view(raw)
+    assert len(json.dumps(view, ensure_ascii=False).encode()) < 400_000
+    assert view["evidence"].keys() == raw["evidence"].keys()
+    assert view["evidence"]["D0"] == "G1" and view["evidence"]["D1"] == "G2"
+    assert view["input_inventory"]["groups"][0]["example_ids"] == ["D0", "D11998"]
+    assert view["input_inventory"]["groups"][1]["example_ids"] == ["D1", "D11999"]
+    assert view["evidence"]["R1"] == {"value": -3}
+    first = view["input_inventory"]["evidence_sha256"]
+    raw["evidence"]["D428"]["arrays"][0]["shape"][0] = 1234
+    assert protocol_check.review_view(raw)["input_inventory"]["evidence_sha256"] != first
+    facts, key = rr._bound_materials(raw, "model", None)
+    assert key == fingerprint([rr.SYSTEM, "model", raw]) and facts == raw
+
+
+@pytest.mark.parametrize("legacy", ["paths", "descriptors"])
+def test_previously_sealed_replication_views_replay_only_for_matching_facts(legacy):
+    from researchclaw.research_loop import replication_review as rr
+    from researchclaw.ideation.store import fingerprint
+
+    rows = {f"D{i}": {**v, "sources": list(range(65))} for i, v in enumerate(_large()["files"])}
+    facts = {"evidence": rows, "binding": "study-A"}
+    history = protocol_check.review_view(facts, legacy=legacy)
+    history.pop("input_inventory", None)
+    key = fingerprint([rr.SYSTEM, "model", history])
+    assert rr._bound_materials(facts, "model", {"input_hash": key}) == (history, key)
+    rows["D79"]["sources"][42] = "changed"
+    with pytest.raises(ValueError, match="禁止重复评阅"):
+        rr._bound_materials(facts, "model", {"input_hash": key})

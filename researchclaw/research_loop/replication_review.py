@@ -197,15 +197,14 @@ def _materials(root: Path, config: Any, frozen: dict, checked: dict) -> dict:
             or protocol_check.validate(decision, actual)):
         raise ValueError("独立实测复核与当前复验材料不一致")
     protocol = frozen["registration"]["registered_protocol"]
-    view = protocol_check.review_view(actual)
-    facts = {**view["evidence"], "O0": frozen["exploration"]["best"], "N0": frozen["best"],
+    facts = {**actual["evidence"], "O0": frozen["exploration"]["best"], "N0": frozen["best"],
              "F0": frozen["preflight"]["summary"], "M0": frozen["implementation"]["assessment"]}
     return {"requirements": _conditions(protocol), "evidence": facts, "exploration": frozen["exploration"],
             "registration": protocol["design"], "original_primary": protocol["primary_metric"],
             "original_criteria": {k: protocol["charter"].get(k) for k in
                                   ("success_criteria", "falsification", "baselines", "ablations", "negative_controls",
                                    "statistical_design")},
-            "confirmation": {k: view[k] for k in ("results", "result_details_omitted", "requirements")},
+            "confirmation": {k: actual[k] for k in ("results", "result_details_omitted", "requirements")},
             "binding": fingerprint(frozen), "empirical_check_hash": fingerprint(checked)}
 
 
@@ -265,8 +264,12 @@ def _mentor(root: Path, config: Any, payload: dict, key: str) -> dict:
         else:
             if any(_path(root, f"{BASE}/attempt-{i}.json").exists() for i in range(attempt + 1, 4)):
                 raise ValueError("独立评阅尝试记录不完整，禁止重新投票")
+            request = {**protocol_check.review_view(payload), "format_feedback": feedback}
+            if "input_inventory" in request:
+                write_json(_path(root, f"{BASE}/requests/attempt-{attempt}.json"),
+                           {"input_hash": key, "projection_hash": fingerprint(request), "request": request})
             response = _chat_with_prompt(LLMClient.from_rc_config(config), SYSTEM, json.dumps(
-                {**payload, "format_feedback": feedback}, ensure_ascii=False), json_mode=True,
+                request, ensure_ascii=False), json_mode=True,
                 max_tokens=config.experiment.research_loop.advisor_max_tokens)
             try:
                 if getattr(response, "truncated", False) or getattr(response, "finish_reason", "") == "length":
@@ -379,6 +382,20 @@ def _publish(root: Path, documents: dict, *, read_only: bool) -> None:
             write_json(path, value)
 
 
+def _bound_materials(actual: dict, model: str, previous: dict | None) -> tuple[dict, str]:
+    """New receipts bind all facts. Reconstruct either historic projection only on an exact hash match."""
+    key = fingerprint([SYSTEM, model, actual])
+    if previous is None or previous.get("input_hash") == key:
+        return actual, key
+    for mode in ("paths", "descriptors"):
+        legacy = protocol_check.review_view(actual, legacy=mode)
+        legacy.pop("input_inventory", None)
+        key = fingerprint([SYSTEM, model, legacy])
+        if previous.get("input_hash") == key:
+            return legacy, key
+    raise ValueError("复验评阅记录或输入版本已变化，禁止重复评阅")
+
+
 def _decision(root: Path, config: Any, tree: ExperimentTree, *, read_only: bool) -> dict:
     if jobs.cancel_requested(root):
         raise InterruptedError("复验已请求停止")
@@ -394,14 +411,17 @@ def _decision(root: Path, config: Any, tree: ExperimentTree, *, read_only: bool)
         saved = None
         _path(root, "research_loop/protocol_checks")
         checked = protocol_check.review(root, config)
-    payload = _materials(root, config, frozen, checked)
-    key = fingerprint([SYSTEM, config.llm.primary_model, payload])
+    actual = _materials(root, config, frozen, checked)
+    previous = saved
+    if previous is None and _path(root, f"{BASE}/attempt-1.json").exists():
+        previous = _read(root, f"{BASE}/attempt-1.json")
+    payload, key = _bound_materials(actual, config.llm.primary_model, previous)
     if saved is None:
         emit("review", "核对唯一正式复验与预注册发表条件", run_dir=root, phase="research")
-        reply = _mentor(root, config, payload, key) if checked["verdict"] == "proceed" else None
+        reply = _mentor(root, config, actual, key) if checked["verdict"] == "proceed" else None
         if jobs.cancel_requested(root):
             raise InterruptedError("复验已请求停止")
-        if _locked(root, config, tree) != frozen or _materials(root, config, frozen, checked) != payload:
+        if _locked(root, config, tree) != frozen or _materials(root, config, frozen, checked) != actual:
             raise ValueError("评阅期间复验材料已变化，拒绝使用旧判定")
         if jobs.cancel_requested(root):
             raise InterruptedError("复验已请求停止")

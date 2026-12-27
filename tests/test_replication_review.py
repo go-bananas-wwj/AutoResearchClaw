@@ -336,3 +336,25 @@ def test_registration_requirements_expand_without_loss():
     conditions = rr._conditions(protocol)
     assert conditions["benchmark_protocol-2"] == {"two": "preserve too"}
     assert conditions["publication_rules-2"] == "negative" and conditions["stop_conditions-2"] == {"second": "b"}
+
+
+def test_large_replication_sends_group_metadata_and_preserves_all_journal_evidence(study, monkeypatch):
+    p = study
+    original = protocol_check.materials
+    def long_inventory(*args, **kwargs):
+        material = original(*args, **kwargs)
+        for i in range(2, 802):
+            material["evidence"][f"D{i}"] = {"file": f"{i}.npz", "dataset_id": "test",
+                "sha256":f"{i:064x}", "arrays": [{"array":"feature", "shape":[i, 4]}]}
+        return material
+    monkeypatch.setattr(protocol_check, "materials", long_inventory)
+    p.go()
+    review = p.verify()
+    request, = p.mentor_calls
+    assert request["input_inventory"]["file_count"] >= 800 and "scope" in request["input_inventory"]
+    assert "D799" in request["evidence"] and "arrays" not in request["evidence"]["D799"]
+    archive = p.run / rr.BASE
+    saved = read_json(archive / "requests/attempt-1.json")
+    assert saved["request"] == request and saved["input_hash"] == review["input_hash"]
+    evidence = [json.loads(x) for x in (archive / "evidence.jsonl").read_text().splitlines()]
+    assert next(r for r in evidence if "D799" in r)["D799"]["arrays"][0]["shape"] == [799, 4]

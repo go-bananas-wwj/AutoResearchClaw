@@ -112,7 +112,7 @@ def workspace_view(files):
     }
 
 
-def review_inventory(evidence):
+def review_inventory(evidence, *, legacy=False):
     """Keep every original evidence identifier, without repeating the array schema hundreds of times."""
     rows = {key: item for key, item in evidence.items() if key.startswith("D") and isinstance(item, dict)}
     if len(_bytes(rows)) <= 100000:
@@ -126,4 +126,26 @@ def review_inventory(evidence):
             "descriptor_sha256": hashlib.sha256(_bytes(item)).hexdigest(),
         }
     overview["scope"] = "完整证据由宿主逐一校验。只按已展示的分组、字段和样例解释，未展示的逐文件值不得推断。"
+    if not legacy and len(_bytes({key: projected[key] for key in rows})) > 300_000:
+        ids = {}
+        examples = {}
+        for key, item in rows.items():
+            pair = (item.get("dataset_id"), item.get("kind"))
+            group = ids.setdefault(pair, "G" + str(len(ids) + 1))
+            projected[key] = group
+            ends = examples.setdefault(group, [])
+            if len(ends) < 2:
+                ends.append(key)
+            else:
+                ends[-1] = key
+        for group in overview["groups"]:
+            group_id = ids[(group.get("dataset_id"), group.get("kind"))]
+            group["group_id"] = group_id
+            if group.get("examples"):
+                group["example_ids"] = examples[group_id]
+        overview["evidence_sha256"] = hashlib.sha256(_bytes(rows)).hexdigest()
+        overview["scope"] += (
+            "D 编号逐一指向所属 G 组。引用须用原始 D 编号，G 不是可引用记录。"
+            "只有 example_ids 对应样例可用于单文件判断。遗漏的组和未展示的细节不得推断或据此判通过。"
+        )
     return projected, overview

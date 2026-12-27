@@ -220,7 +220,7 @@ def materials(run_dir: Path, config: Any, *, include_supplements: bool = True,
     return payload
 
 
-def review_view(payload: dict) -> dict:
+def review_view(payload: dict, *, legacy: str = "") -> dict:
     """Compress only repetitive file paths. Keep every observation, requirement and source hash."""
     def index(rows):
         if not isinstance(rows, list) or len(rows) <= 32:
@@ -231,7 +231,10 @@ def review_view(payload: dict) -> dict:
                       if key.startswith("D") and isinstance(item, dict) and "sources" in item else item)
                 for key, item in payload.get("evidence", {}).items()}
     from researchclaw.pipeline.prompt_inventory import review_inventory
-    evidence, inventory = review_inventory(evidence)
+    if legacy not in ("", "paths", "descriptors"):
+        raise ValueError("未知的复核证据格式")
+    evidence, inventory = ((evidence, None) if legacy == "paths"
+                           else review_inventory(evidence, legacy=legacy == "descriptors"))
     view = {**payload, "evidence": evidence}
     if inventory:
         view["input_inventory"] = inventory
