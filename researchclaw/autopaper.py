@@ -90,6 +90,7 @@ def main(argv=None):
     parser.add_argument("--venue", choices=sorted(VENUES))
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--list", action="store_true", help="show existing campaigns and project identifiers")
+    mode.add_argument("--summary", action="store_true", help="recheck deliveries and summarize per delegation")
     mode.add_argument("--check", action="store_true", help="inspect local dependencies without contacting the model")
     mode.add_argument("--delegate-through-paper", action="store_true",
                       help="authorize model selection, data acquisition, experiments and writing")
@@ -105,10 +106,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     base = Path("artifacts")
     try:
-        if args.list:
+        if args.list or args.summary:
             if args.direction or args.request_id or args.feedback or args.config or args.venue or args.follow:
                 parser.error("列出委托时不能提交新任务或跟随任务")
-            print(json.dumps(list_campaigns(base),ensure_ascii=False))
+            from researchclaw.worker.summary import summarize
+            print(json.dumps(summarize(base) if args.summary else list_campaigns(base),ensure_ascii=False))
             return 0
         if args.delegate_through_paper or args.check:
             config_path = args.config or DEFAULT_CONFIG

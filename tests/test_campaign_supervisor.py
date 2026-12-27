@@ -325,3 +325,30 @@ def test_list_delegations_is_read_only_and_does_not_reveal_private_configuration
     assert "cfg.yaml" not in output and "authorization_hash" not in output
     assert (directory/"job.json").read_bytes()==before
     assert not (base/"ideation").exists()
+
+
+def test_summary_counts_requests_not_redirects_or_inherited_calls(tmp_path,monkeypatch,capsys):
+    from researchclaw import autopaper
+    from researchclaw.research_loop.common import write_json
+    monkeypatch.chdir(tmp_path)
+    root=tmp_path/"artifacts"
+    owner,record=_create(root)
+    cid=owner.name
+    sid=record["session_id"]
+    usage={"prompt_tokens":10,"completion_tokens":12,"cost_usd":0.002,"call_id":"shared"}
+    write_json(root/"ideation"/sid/"session.json",{"campaign_id":cid,"session_id":sid,
+                                                     "usage":[usage,{**usage,"call_id":"new"}]})
+    for name in ("rc-20260101-000000-123456","rc-20260101-010101-aabbcc"):
+        jobs.write_job(root/name,{"run_id":name,"paper_campaign":True,"campaign_id":cid})
+        (root/name/"cost_log.jsonl").write_text(json.dumps(usage)+"\n"+json.dumps(
+            {"prompt_tokens":50,"cost_usd":0.001})+"\n")
+    jobs.write_job(root/"rc-foreign",{"run_id":"rc-foreign","campaign_id":"unknown","paper_campaign":True})
+    (root/"rc-foreign/cost_log.jsonl").write_text(json.dumps({"prompt_tokens":999}))
+    jobs.update_job(owner,state="awaiting_balance")
+    assert autopaper.main(["--summary"])==0
+    report=json.loads(capsys.readouterr().out)
+    assert report["campaigns"]==1 and report["verified_manuscripts"]==0
+    assert report["states"]=={"account_hold":1} and report["delivery_time"]["median_wall_seconds"] is None
+    assert report["usage"]["project_count"]==2 and report["usage"]["usage_records"]==4
+    assert report["usage"]["input_tokens"]==120 and report["usage"]["reserved_usd"]==pytest.approx(0.006)
+    assert "direction" not in str(report)

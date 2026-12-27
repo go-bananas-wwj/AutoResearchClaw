@@ -62,6 +62,16 @@ docker compose exec -T worker python -m researchclaw.autopaper --verify "$CAMPAI
 - `--verify` 只读核验终态凭据，找到替换、缺失或不匹配就报错，不调用模型或重新训练。成功返回表示该次记录一致。还要看返回的 `state`，停止项目也可能有完整的核验凭据。
 - 项目交付以 `state=completed` 且 `--verify` 通过为准。检查 `artifacts/<run_id>/deliverables/` 中的 `paper.tex`、`paper_zh.tex`、两份 PDF、参考文献、图表、`paper_manifest.json`、`verification_report.json` 及 `claim_check.json`。如内部评审仍有次要意见，查看 `project.delivery.open_minor_comments` 与阶段 16 的报告。
 
+### 跨项目统计
+
+```bash
+docker compose exec -T worker python -m researchclaw.autopaper --summary
+```
+
+`campaigns` 按原始委托计数，`usage.project_count` 包含委托链上的项目。两个数量可以不同。对 `completed` 项目会重新执行终态核验，文件缺失或版本不符时归入 `invalid_delivery`。同一项目重复恢复、先后转向都不会增加稿件数。默认只统计当前后台入口的委托，历史独立项目和测试夹具不参与。
+
+`delivery_time` 只统计已核验交付且起止时间完整的任务，单位为秒，包含排队与等待。无符合条件的样本时中位数为空。调研调用按同一委托中的 `call_id` 去重，未归档或不完整的响应可能漏记。`reserved_usd` 是本地保守预算预留，不能与供应商扣费直接等同。系统没有自动采集期刊录用或引用信息。
+
 ### 管理已有委托
 
 只在确实要停止时执行取消命令。停止本地任务不能撤回已送出的外部计算。恢复命令仅处理可恢复的监管中断和原账户恢复，不能重启科学停止、覆盖取消或跳过损坏的记录。
@@ -77,7 +87,7 @@ docker compose exec -T worker python -m researchclaw.autopaper --resume "$CAMPAI
 
 | 步骤 | 可复核记录 | 处理方式 |
 |---|---|---|
-| 委托 | `artifacts/campaigns/<campaign_id>/{job,watch,outcome}.json` | 先持久化范围与预留会话。单独的监管进程等待正式项目，不占用实验并发名额。 |
+| 委托 | `artifacts/campaigns/<campaign_id>/{job,watch,outcome}.json` | 先持久化范围与预留会话。单独的监管进程等待正式项目，不占用实验并发名额。实验进程消失后仍在运行的正式容器继续占用原并发名额。 |
 | 调研 | `artifacts/ideation/<session_id>/session.json`、`related work/`、`model_outputs/` | 原文按版本绑定。技术中断按版本计次。候选被拒绝、无全文、近邻检索不完整均保留原状态。 |
 | 交接 | 项目下的 `ideation_origin.json`、`research_brief.json`、`ideation_evidence/` | 原始会话、版本和卡片决定唯一交接。已有编号可查，不可拿一个任意编号创建新项目。 |
 | 数据与设计 | `stage-09/data_plan*.json`、`protocol_reviews/`、`stage-09/experiment_spec.json` | 工具按能力校验。通过预审只允许获取数据与实测。研究方案确实不可执行时可从原文重新构思，最多三次转向。 |
@@ -101,7 +111,7 @@ docker compose exec -T worker python -m researchclaw.autopaper --resume "$CAMPAI
 
 ## 复核这条流程
 
-`tests/test_campaign_runtime.py` 使用真实的控制器与 worker 子进程，并在无网络的 Docker 中执行确定性 CPU 算例。它实际检查方法断言、数据读回、正式运行、双语编译和导出 PDF 可读性。文献、实验设计、代码与模型意见来自测试夹具。仅在有本地实验及 LaTeX 镜像时运行，临时工作区结束即清理。
+`tests/test_campaign_runtime.py` 使用真实的控制器与 worker 子进程，并在无网络的 Docker 中执行确定性 CPU 算例。它实际检查方法断言、数据读回、正式运行、双语编译和导出 PDF 可读性。文献、实验设计、代码与模型意见来自测试夹具。在第 13 阶段分别模拟两种中断。一个用例在正式计算进行中退出，恢复后核对原容器编号。另一个在结果读取后退出，恢复后比对同一完整回执。每个项目只启动首次实验与后续轮次各一次。仅在有本地实验及 LaTeX 镜像时运行，临时工作区结束即清理。
 
 `tests/test_formal_receipts.py` 在容器已创建、刚启动、结果已读取、完成记录已落盘四个位置模拟中断。由 Docker 实际执行，每次只允许一次启动。程序以输入版本、容器身份、实际退出码与输出哈希为准，无法复核时保留工作区和 `formal_recovery_hold.json`。
 

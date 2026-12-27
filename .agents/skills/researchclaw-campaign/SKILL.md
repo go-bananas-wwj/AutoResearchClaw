@@ -31,4 +31,6 @@ docker compose exec -T worker python -m researchclaw.autopaper --verify "$CAMPAI
 
 只有 `completed` 且 `--verify` 成功才能把 `artifacts/项目号/deliverables/` 里的稿件列为可交付。说明审查意见与证据限制。停止记录通过核验不等于生成论文。不要保证期刊分区或录用，不自动向外部投稿、同步或发送文件。
 
+用户想评估多项目产出时，使用同一入口的 `--summary`。区分实际核验稿件数、正在运行的任务和停止原因。说明时间为经过时间、金额为本地预留。
+
 用户明确要求停止时，对唯一目标执行 `--cancel "$CAMPAIGN_ID"`。用户授权继续且属于账户恢复或监管中断时，用 `--resume "$CAMPAIGN_ID"`。已取消、科学停止、复核拒绝或证据不符时保留原结论。查阅[操作说明](../../../docs/AUTOPAPER_CN.md)了解终态和凭据。发现共性缺陷时，以离线夹具复现并修复工具、校验或恢复逻辑。
