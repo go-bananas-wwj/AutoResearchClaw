@@ -93,7 +93,7 @@ docker compose exec -T worker python -m researchclaw.autopaper --resume "$CAMPAI
 | 交接 | 项目下的 `ideation_origin.json`、`research_brief.json`、`ideation_evidence/` | 原始会话、版本和卡片决定唯一交接。已有编号可查，不可拿一个任意编号创建新项目。 |
 | 数据与设计 | `stage-09/data_plan*.json`、`protocol_reviews/`、`stage-09/experiment_spec.json` | 工具按能力校验。通过预审只允许获取数据与实测。研究方案确实不可执行时可从原文重新构思，最多三次转向。 |
 | 准备与实现 | `prep/dataset_card.json`、`stage-10/`、`experiment_tree/` | 先做准备脚本、数据来源和实际读取检查。实现失败不补虚构程序。正式成绩来自通过验收的精确代码版本。 |
-| 试跑准入 | `validation_reviews/`、`stage-10/experiment/.rc-validation/` | 试跑触发准入条件时保存原始报告与复核输入。只有能逐字核对具体实现缺陷的独立意见才能授权修复。 |
+| 试跑准入 | `.validation_trials/`、`validation_reviews/`、`stage-10/experiment/.rc-validation/` | 启动前登记沙箱位置。试跑触发准入条件时保存原始报告与复核输入。只有能逐字核对具体实现缺陷的独立意见才能授权修复。 |
 | 实测与评审 | `.formal_runs/`、`research_loop/`、`scientific_stop.json` | 正式结果按项目登记路径判断。只读诊断不重训。已记录停止时，无论退出码如何都不得继续选优。 |
 | 故障与补证 | `failure_reviews/`、`recovery_history/`、`research_loop/response/` | 先区分技术故障、未决材料和科学停止。技术修复受次数限制。只读补证需有对应的独立审查意见，记录已冻结的测量和变更的证据。 |
 | 写作与交付 | `stage-16/paper_status.json`、`stage-22/paper_manifest.json`、`stage-23/` | 导师批准写作后按证据账本成稿。两种语言、图件、引用、主张和文件版本核验通过后交付。 |
@@ -115,6 +115,12 @@ docker compose exec -T worker python -m researchclaw.autopaper --resume "$CAMPAI
 对于已登记结果契约的项目，唯一正式结果入口是工作区根目录的 `results.json`。每个 `result_key` 对应原计划的检查位置。宿主还会识别误写到 `outputs/results.json` 或重复套用 `checks` 层的明确停止记录。放错位置的成功值不能用于通过验收。
 
 小规模试跑中发生准入失败时，独立复核会区分实现错误和材料不足。审查过程中断要沿用原报告。获准修复后，宿主先检查所指文件的代码结构是否变化，再重跑检查并复核原条件。正式运行前再次核对方法断言、试跑输出、数据回执及修复意见。旧版缺少相应凭据的登记任务不能沿用旧批准直接开跑。正式实验一旦触发预设停止条件，就保留原始结果和停止凭据。假设不成立也能成为有效科研结果，前提是数据和实验均通过原有要求。
+
+同一套规则适用于已登记契约的普通协作和全程委托项目。协作项目的第 13 阶段候选保存在 `.linear_formal/step-*/`，委托项目的逐轮记录保存在 `research_loop/rounds/`。进程重启后须恢复原节点，再考虑下一个候选。网页不能从后续阶段跳过待解决的试跑否决。
+
+正式执行可按计划读取试跑尚未用到的文件。宿主会核对试跑实际路径、解析目标与内容，启动前检查全部已登记文件。正式报告有停止信号时还会再检查一次。输入变动、验收记录缺失，或停止信号与损坏字段同时出现时，原报告进入待复核状态。此时既不能作为已验证的科研结论，也不能自动改码重测。
+
+送审和交付时，宿主重新核对最佳节点及其来源链。已登记项目的 `paper_manifest.json` 用 `execution_sha256` 绑定所用代码、准入检查、正式结果与数据回执。即使 PDF 没有变化，上游关键证据被替换也会使 `--verify` 失败，`--summary` 随之撤销有效稿件计数。
 
 ## 支持边界和成本
 
@@ -138,7 +144,7 @@ docker compose exec -T worker python -m researchclaw.autopaper --resume "$CAMPAI
 python -m pytest -q tests/test_campaign_lifecycle.py tests/test_campaign_supervisor.py \
   tests/test_worker_durability.py tests/test_submission_recovery.py \
   tests/test_cross_domain_contracts.py tests/test_evidence_followup.py
-python -m pytest -q tests/test_campaign_runtime.py tests/test_formal_receipts.py
+python -m pytest -q tests/test_campaign_runtime.py tests/test_formal_receipts.py tests/test_linear_formal.py
 python -m pytest -q tests/test_worker_requeue.py tests/test_tower.py tests/test_prompt_inventory.py \
   tests/test_validation_review.py tests/test_implementation_progress.py
 node --test frontend-legacy/tests/*.test.cjs
