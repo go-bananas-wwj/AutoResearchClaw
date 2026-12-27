@@ -237,7 +237,8 @@ class Round:
     def _agent(self) -> Any:
         from researchclaw.pipeline.experiment_prep import attach_card
         from researchclaw.pipeline.patch_agent import PatchCodeAgent
-        spec = attach_card(dict(self.spec), self.run_dir)
+        from researchclaw.pipeline.execution_contract import with_limits
+        spec = with_limits(attach_card(dict(self.spec), self.run_dir), self.config.experiment)
         return PatchCodeAgent(self.llm, run_dir=self.run_dir, stage_dir=self.dir, spec=spec, plan_text=self.plan_text,
                               step_max_tokens=self.config.experiment.code_agent.step_max_tokens,
                               emit=lambda kind, title, detail="": self._emit(title, detail))

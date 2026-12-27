@@ -90,6 +90,7 @@ def implement(root, stage, config, llm):
     pre = ensure_preflight(root, config, llm)
     if pre.get("verdict") != "proceed" or pre.get("ok") is not True:
         raise ValueError("未通过训练前只读门槛")
+    spec = contract.with_limits(spec, config.experiment)
     spec["prepared_data"] = card_summary(card)
     original = _original(root, link)
     source = scaffold([], spec)["experiment_spec.json"]

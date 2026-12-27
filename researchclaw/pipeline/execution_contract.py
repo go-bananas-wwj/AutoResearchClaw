@@ -65,10 +65,25 @@ def confirmed_method(run_dir: Path, plan: dict) -> dict:
     return plan
 
 
+def execution_limits(exp: Any) -> dict:
+    """Use the same wall-clock limits in authoring, single checks and integrated validation."""
+    formal = getattr(exp, "time_budget_sec", None)
+    checks = getattr(getattr(exp, "execution_check", None), "validation_timeout_sec", None)
+    if not all(type(value) in (int, float) and value > 0 and math.isfinite(value) for value in (formal, checks)):
+        return {}
+    return {"time_budget_sec": formal, "planning_limit_sec": formal * 0.8,
+            "method_checks_timeout_sec": checks, "dry_run_timeout_sec": min(checks, formal)}
+
+
+def with_limits(spec, exp):
+    limits = execution_limits(exp)
+    return {**spec, "resources": {**(spec.get("resources") or {}), **limits}} if limits else spec
+
+
 def measure_resources(config: Any, run_dir: Path) -> dict:
     emit("plan", "正在检测实验沙箱硬件与数据", run_dir=run_dir, phase="planning", status="running")
     exp = config.experiment
-    resources = {"mode": exp.mode, "time_budget_sec": exp.time_budget_sec,
+    resources = {"mode": exp.mode, "time_budget_sec": exp.time_budget_sec, **execution_limits(exp),
                  "scale": exp.scale, "gpu_count": 0, "gpus": [],
                  "memory_limit_mb": exp.docker.memory_limit_mb if exp.mode == "docker"
                  else exp.sandbox.max_memory_mb, "datasets": []}
@@ -138,6 +153,14 @@ def validate_plan(plan: dict, resources: dict, source: dict) -> list[str]:
         if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
                 or value < 0 or value > limit or (key=="gpu_count" and not float(value).is_integer())):
             errors.append(f"execution.{key}={value!r} 超出已测量上限 {limit}")
+    for key, limit_key in (("estimated_checks_sec", "method_checks_timeout_sec"),
+                           ("estimated_dry_run_sec", "dry_run_timeout_sec")):
+        if key in execution and limit_key in resources:
+            value = execution[key]
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or value <= 0 or value > resources[limit_key]):
+                errors.append(f"execution.{key} 须在 0 到 {resources[limit_key]} 秒以内，"
+                              "调整计算路径，不得删改必要对照或准入条件")
     if execution.get("validation_level") not in ("synthetic", "real", "mixed"):
         errors.append("须明确区分 synthetic/real/mixed 验证层级")
     datasets = execution.get("datasets")
@@ -222,7 +245,11 @@ description:本要求的具体算法含义,acceptance_test:必须用哪些数据
 逐项覆盖核心方法与终点，不把只实现前半段写成全方法完成。资源包括所有方法、种子、数据准备和评价的总耗时。
 compute_budget 与 execution 必须一致，别在文字中保留 4 A100/200 GPU 小时等越界旧计划。
 methods 中写清公式、输入输出、维度和数据划分；设置独立 method_checks.py 验证关键数学性质与张量接口。
-正式入口支持 RC_VALIDATION=1 的小规模运行，保留全部方法与评价逻辑并输出同一主指标。
+按 measured_resources 分别规划正式运行、整套方法断言、RC_VALIDATION=1 试跑。estimated_runtime_sec
+不超过 planning_limit_sec（正式时限的 80%）。整套断言共用 method_checks_timeout_sec，试跑另用 dry_run_timeout_sec。
+分别说明计算量与计时办法，可在 execution 给出 estimated_checks_sec 和 estimated_dry_run_sec。
+缩小试跑计算量时保留必要方法、对照和评价逻辑。全量数据的准入条件必须按原范围核实，未通过则只记录停止原因。
+通过准入后输出同一主指标。应记录各部分的实际耗时，便于定位超时，不能凭预算编造运行时间。
 execution_target 是服务端已保存的主指标及方向，必须原样使用其键（含中文键）；可增加清晰别名和辅助指标，不能换掉主指标。
 主指标在 execution_target、metrics 等所有位置的方向必须与 execution_target.direction 完全一致，不得另写相反的 scoring_direction。
 measured_resources.real_data 列出已下载并带 SHA-256 清单的真实数据；存在时必须作为 kind='local' 使用（path 为该 root），
@@ -284,7 +311,10 @@ def resources_key(resources: Any) -> Any:
     真实运行中给清单摘要加了 file_samples，整体比较就判定"资源已变"，在阶段 10 触发重新规划。"""
     if not isinstance(resources, dict):
         return resources
-    key = {k: v for k, v in resources.items() if k != "real_data"}
+    # New schedule hints must not invalidate old approvals by their mere presence.
+    # validate_plan separately verifies any declared estimates against the current deployment.
+    key = {k: v for k, v in resources.items() if k not in (
+        "real_data", "method_checks_timeout_sec", "dry_run_timeout_sec", "planning_limit_sec")}
     # 不比清单哈希：文件内容由实验准备与数据回执逐个按 SHA-256 复核；这里只判断数据集是否换了
     key["real_data"] = [{k: d.get(k) for k in ("root", "entries", "bytes")}
                         for d in resources.get("real_data") or [] if isinstance(d, dict)]
@@ -1116,10 +1146,15 @@ def validate_workspace(workspace: Path, *, timeout: int = 180, plan: dict | None
     checks = sandbox.run_project(workspace, entry_point="method_checks.py", timeout_sec=timeout)
     checks_ok = checks.returncode == 0 and not checks.timed_out and bool(re.search(
         r"\bRC_METHOD_CHECKS_OK\b", checks.stdout))
+    check_failure = (f"整套方法断言共用 {timeout} 秒，已超时。请定位耗时步骤并优化，保留每项原断言。"
+                     if checks.timed_out else "")
     write_json(output / "method_tests.json", {"returncode": checks.returncode,
-        "stdout": checks.stdout, "stderr": checks.stderr, "ok": checks_ok})
-    print(checks.stdout[-5000:], checks.stderr[-5000:])
-    emit("validation", "方法断言通过" if checks_ok else "方法断言失败", checks.stdout[-3000:] + checks.stderr[-3000:],
+        "stdout": checks.stdout, "stderr": checks.stderr, "ok": checks_ok,
+        "elapsed_sec": checks.elapsed_sec, "timeout_sec": timeout, "timed_out": checks.timed_out,
+        "failure": check_failure})
+    print(check_failure, checks.stdout[-5000:], checks.stderr[-5000:])
+    emit("validation", "方法断言通过" if checks_ok else "方法断言失败",
+         check_failure + checks.stdout[-3000:] + checks.stderr[-3000:],
          run_dir=activity_root, phase="validation", status="completed" if checks_ok else "failed")
     if not checks_ok:
         return 1
@@ -1167,6 +1202,7 @@ def validate_workspace(workspace: Path, *, timeout: int = 180, plan: dict | None
         trial.refuse(refusal, raw)
     write_json(output / "execution.json", {"returncode": result.returncode,
         "timed_out": bool(result.timed_out), "timeout_sec": min(timeout, exp.time_budget_sec),
+        "elapsed_sec": result.elapsed_sec,
         "stdout": result.stdout, "stderr": result.stderr, "metrics": result.metrics,
         "failure": failure, **({"validation_stop": refusal} if refusal else {}),
         **({"result_sha256": report_hash} if report_hash else {})})
@@ -1319,7 +1355,7 @@ def repair_acceptance_code(files: dict[str, str], feedback: str, config: Any, ll
         if spec is None:
             raise ExecutionContractError("缺少 ExperimentSpec，无法进行补丁式修复")
         from researchclaw.pipeline.experiment_prep import attach_card
-        spec = attach_card(spec, run_dir)
+        spec = with_limits(attach_card(spec, run_dir), config.experiment)
         if config.experiment.code_agent.backend == "tower":
             from researchclaw.pipeline.stage_impls._code_generation import _tower
             from researchclaw.pipeline.tower import TowerError

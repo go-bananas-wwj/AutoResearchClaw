@@ -171,6 +171,14 @@ class PatchCodeAgent:
                  "## ExperimentSpec\n" + json.dumps(spec, ensure_ascii=False, indent=1),
                  "## 实验计划（完整）\n" + self.plan_text,
                  "## 当前工作区\n" + workspace]
+        limits = spec.get("resources") or {}
+        if all(limits.get(k) for k in ("method_checks_timeout_sec", "dry_run_timeout_sec", "time_budget_sec")):
+            parts.append(
+                f"整套 method_checks.py 共用 {limits['method_checks_timeout_sec']} 秒。"
+                f"RC_VALIDATION=1 的主程序另有 {limits['dry_run_timeout_sec']} 秒。"
+                f"正式主程序的上限是 {limits['time_budget_sec']} 秒。"
+                "按实际运行阶段设计计算量，记录分步耗时。保持全部已定对照、消融和判据，"
+                "须按全量评估的准入条件不能在试跑时改为抽样，未达条件须记录停止。")
         if feedback:
             parts.append("## 上次尝试未被接受，原因（只修正这些问题，仍只做本步骤）\n- " + "\n- ".join(feedback))
         from researchclaw.worker.jobs import repair_advice

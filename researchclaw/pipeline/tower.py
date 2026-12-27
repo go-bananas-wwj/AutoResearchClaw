@@ -862,6 +862,8 @@ def make_check_runner(experiment: Any, workdir: Path, timeout_sec: int) -> Calla
             result = sandbox.run_project(project, entry_point="_rc_mission_check.py", timeout_sec=timeout_sec,
                                          args=[module])
             output = (result.stdout or "")[-6000:] + "\n" + (result.stderr or "")[-6000:]
+            if result.timed_out:
+                output += f"\n单项断言超出 {timeout_sec} 秒，整套方法断言也须在该时限内完成。保留检查条件并优化实现。"
             ok = result.returncode == 0 and not result.timed_out and "RC_MISSION_CHECK_OK" in (result.stdout or "")
             return ok, output
     return run

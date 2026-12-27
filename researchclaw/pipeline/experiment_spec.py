@@ -152,7 +152,9 @@ def build_spec(plan: dict, brief: dict, resources: dict, *, metric_key: str, met
         "baselines": plan.get("baselines"),
         "ablations": plan.get("ablations"),
         "entrypoint": plan.get("entrypoint") or "main.py",
-        "resources": {k: resources.get(k) for k in ("gpu_count", "gpus", "memory_limit_mb", "time_budget_sec")},
+        "resources": {**{k: resources.get(k) for k in ("gpu_count", "gpus", "memory_limit_mb", "time_budget_sec")},
+                      **{k: resources[k] for k in ("method_checks_timeout_sec", "dry_run_timeout_sec",
+                         "planning_limit_sec") if k in resources}},
         "deferred_validation": execution.get("deferred_validation") or [],
         "hashes": {"plan": digest(plan), "brief": digest(brief)},
     }

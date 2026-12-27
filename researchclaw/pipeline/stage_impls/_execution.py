@@ -1399,7 +1399,8 @@ def _execute_iterative_refine(
             # 本地适配：改进同样以补丁步骤生成（小步编辑、单步截断只重试该步、可复用）
             from researchclaw.pipeline.experiment_spec import load_spec
             from researchclaw.pipeline.patch_agent import PatchCodeAgent, PatchError
-            _spec13 = load_spec(run_dir) or {}
+            from researchclaw.pipeline.execution_contract import with_limits
+            _spec13 = with_limits(load_spec(run_dir) or {}, config.experiment)
             _pa = PatchCodeAgent(llm, run_dir=run_dir, stage_dir=stage_dir, spec=_spec13,
                                  plan_text=_exp_plan_text,
                                  step_max_tokens=config.experiment.code_agent.step_max_tokens)

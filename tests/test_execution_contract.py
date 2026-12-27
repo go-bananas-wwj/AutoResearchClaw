@@ -407,3 +407,55 @@ def test_registered_acquisition_must_feed_real_execution_with_unique_dataset_ids
     assert any("预审" in e for e in validate_plan(plan,resources,source))
     plan["execution"].update(gpu_count=0.5,datasets=[data])
     assert any("gpu_count" in e for e in validate_plan(plan,resources,source))
+
+
+@pytest.mark.parametrize("formal,validation", [(690, 113), (120, 217)])
+def test_distinct_runtime_budgets_reach_plan_author_and_patch_agent(tmp_path,monkeypatch,formal,validation):
+    from researchclaw.pipeline import execution_contract as ec
+    from researchclaw.pipeline.experiment_spec import build_spec
+    from researchclaw.pipeline.patch_agent import PatchCodeAgent
+    exp = ExperimentConfig(mode="sandbox",time_budget_sec=formal)
+    exp = replace(exp, execution_check=replace(exp.execution_check, validation_timeout_sec=validation))
+    monkeypatch.setattr("researchclaw.hardware.detect_hardware",lambda: SimpleNamespace(has_gpu=False))
+    measured = ec.measure_resources(SimpleNamespace(experiment=exp),tmp_path)
+    assert measured["method_checks_timeout_sec"] == validation
+    assert measured["dry_run_timeout_sec"] == min(formal,validation)
+    assert measured["planning_limit_sec"] == formal * 0.8
+    assert "dry_run_timeout_sec" in ec._PLAN_SYSTEM
+    plan,_,source = plan_fixture()
+    plan["execution"].update(gpu_count=0,estimated_runtime_sec=20,memory_mb=1,
+        estimated_checks_sec=validation,estimated_dry_run_sec=min(formal,validation))
+    assert ec.validate_plan(plan,measured,source) == []
+    spec=build_spec(plan, source, measured, metric_key="score", metric_direction="maximize")
+    agent=PatchCodeAgent(None,run_dir=tmp_path,stage_dir=tmp_path,spec=spec,plan_text="complete")
+    prompt=agent._prompt("layout","build",{},[])
+    assert f"整套 method_checks.py 共用 {validation} 秒" in prompt
+    assert f"RC_VALIDATION=1 的主程序另有 {min(formal,validation)} 秒" in prompt
+    assert f"正式主程序的上限是 {formal} 秒" in prompt
+    plan["execution"]["estimated_dry_run_sec"] += 1
+    plan["execution"]["estimated_checks_sec"] = float("nan")
+    errors = ec.validate_plan(plan,measured,source)
+    assert len(errors)==2 and all("execution.estimated_" in msg for msg in errors)
+    old = {k:v for k,v in measured.items() if k not in ("method_checks_timeout_sec","dry_run_timeout_sec","planning_limit_sec")}
+    assert ec.resources_key(old)==ec.resources_key(measured)
+    assert ec.with_limits({"resources":old},exp)["resources"]==measured
+
+
+def test_combined_method_timeout_is_not_reported_as_failed_assertion_or_study(tmp_path, monkeypatch):
+    from researchclaw.experiment.sandbox import SandboxResult
+    from researchclaw.research_loop.common import read_json
+    exp = ExperimentConfig(mode="sandbox",time_budget_sec=300)
+    prepare_agent_tools(tmp_path, exp)
+    (tmp_path/"method_checks.py").write_text("assert True\n")
+    calls=[]
+    def run(project,**kwargs):
+        calls.append(kwargs)
+        return SandboxResult(-1,"","",21.,{},timed_out=True)
+    monkeypatch.setattr("researchclaw.experiment.factory.create_sandbox",
+                        lambda *_: SimpleNamespace(run_project=run))
+    assert validate_workspace(tmp_path,timeout=21)==1
+    status=read_json(tmp_path/".rc-validation/method_tests.json")
+    assert status["timed_out"] and status["timeout_sec"]==status["elapsed_sec"]==21
+    assert "整套方法断言共用 21 秒" in status["failure"]
+    assert len(calls)==1 and calls[0]["entry_point"]=="method_checks.py"
+    assert not (tmp_path/".rc-validation/execution.json").exists()
