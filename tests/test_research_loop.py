@@ -345,3 +345,45 @@ def test_technical_retry_preserves_frozen_plan(tmp_path, stage, has_metric, shou
         save_state(run, status="stop")
         assert not resume_failed_round(run, tree, 3)
         assert read_json(folder / "round.json") == {"done": True}
+
+
+@pytest.mark.parametrize("decision", ["write", "stop", "pivot"])
+def test_resume_after_finished_round_replays_decision_before_another_experiment(tmp_path, monkeypatch, decision):
+    run, tree = _run(tmp_path)
+    stage = run / 'stage-13'
+    stage.mkdir()
+    ran = _patch_rounds(monkeypatch, [decision])
+    original = loop._finish_round
+    def crash(*args):
+        raise InterruptedError()
+    monkeypatch.setattr(loop, "_finish_round", crash)
+    with pytest.raises(InterruptedError):
+        loop.run_research_loop(run, stage, _config(), FakeLLM([]))
+    assert loop.state(run)["status"] == "running"
+    monkeypatch.setattr(loop, "_finish_round", original)
+    approvals = FakeHITL([("approve", "")])
+    result = loop.run_research_loop(run, stage, _config(), FakeLLM([]), hitl=approvals)
+    assert len(ran) == 1 and result["status"] == decision and result["round"] == 1
+    assert len(approvals.paused) == int(decision != "stop")
+
+
+@pytest.mark.parametrize("approved", [True,False])
+def test_gate_receipt_survives_a_crash_before_state_or_next_round(tmp_path,monkeypatch,approved):
+    run, tree = _run(tmp_path)
+    stage = run / 'stage-13'
+    stage.mkdir()
+    ran = _patch_rounds(monkeypatch, ["write", "stop"])
+    human = FakeHITL([("approve",""),("approve","") if approved else ("reject","supplement")])
+    def persist_then_crash(path, body):
+        original(path, body)
+        if path.name == "decision_gate.json":
+            raise InterruptedError()
+    original = loop.write_json
+    monkeypatch.setattr(loop, "write_json", persist_then_crash)
+    with pytest.raises(InterruptedError):
+        loop.run_research_loop(run,stage,_config(),FakeLLM([]),hitl=human)
+    assert not human.answers
+    monkeypatch.setattr(loop, "write_json", original)
+    result = loop.run_research_loop(run,stage,_config(),FakeLLM([]),hitl=human)
+    assert len(human.paused)==2 and len(ran)==(1 if approved else 2)
+    assert result["status"]==("write" if approved else "stop")

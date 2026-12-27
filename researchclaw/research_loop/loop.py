@@ -93,6 +93,44 @@ def _finalize(run_dir: Path, stage_dir: Path, tree: Any, outcome: dict[str, Any]
                                                    "best": best, "state": state(run_dir)})
 
 
+def _finish_round(run_dir, stage_dir, tree, charter, n, review, hitl):
+    """Commit the reviewed decision before any later round may start, including after a crash."""
+    decision = review.get("decision")
+    if decision == "continue":
+        return None, review
+    if decision not in ("write", "pivot", "stop"):
+        raise ValueError("轮次缺少有效导师决策，不能开始下一轮")
+    directory = round_dir(run_dir, n)
+    binding = charter_mod._digest([run_dir.name, n, charter.get("design_hash"), review])
+    if decision in ("write", "pivot"):
+        name = "开始写作" if decision == "write" else f"换方向到 {review.get('pivot_to')}"
+        rel = f"research_loop/rounds/round-{n:02d}"
+        receipt = directory / "decision_gate.json"
+        if receipt.exists():
+            saved = read_json(receipt)
+            if (not isinstance(saved, dict) or saved.get("input_hash") != binding
+                    or saved.get("human") != (hitl is not None) or type(saved.get("approved")) is not bool
+                    or not isinstance(saved.get("note"), str)):
+                raise ValueError("轮末批准记录与当前导师决策或授权模式不一致")
+            ok, note = saved["approved"], saved["note"]
+        else:
+            ok, note = _gate(hitl, run_dir, stage=13, name=name,
+                             summary=(directory / "review.md").read_text(encoding="utf-8"),
+                             files=(f"{rel}/report.md", f"{rel}/review.md", "research_loop/results.tsv"))
+            write_json(receipt, {"input_hash": binding, "human": hitl is not None,
+                                 "approved": ok, "note": note})
+        if not ok:
+            (round_dir(run_dir, n + 1) / "advisor_note_gate.md").write_text(
+                note or f"用户未同意「{name}」，请继续改进", encoding="utf-8")
+            return None, {**review, "decision": "continue", "next_task": note or review.get("next_task", "")}
+    if decision == "pivot":
+        _write_back_to_ideation(run_dir, review, charter)
+    outcome = LoopOutcome(status=decision, reason=review.get("assessment", ""), round=n, review=review)
+    save_state(run_dir, status=decision, round=n, reason=outcome["reason"], review_binding=binding)
+    _finalize(run_dir, stage_dir, tree, outcome)
+    return outcome, review
+
+
 def run_research_loop(run_dir: Path, stage_dir: Path, config: Any, llm: Any, *, hitl: Any = None) -> LoopOutcome:
     from researchclaw.pipeline._helpers import _read_prior_artifact
     from researchclaw.pipeline.execution_contract import _tree
@@ -164,52 +202,46 @@ def run_research_loop(run_dir: Path, stage_dir: Path, config: Any, llm: Any, *, 
     for n in range(1, max_rounds + 1):  # 已完成的轮次直接读回（断点续作）
         meta = read_json(round_dir(run_dir, n) / "round.json", {}) or {}
         review = read_json(round_dir(run_dir, n) / "review.json")
-        if meta.get("done") and isinstance(review, dict):
-            previous, start = review, n + 1
-        else:
+        if meta.get("done") is not True:
             break
-    if st.get("status") in ("write", "stop", "pivot") and previous and previous.get("decision") == st["status"]:
+        if not isinstance(review, dict) or review.get("decision") not in ("continue", "write", "pivot", "stop"):
+            raise ValueError("已完成轮次缺少有效导师决策，不能自动重开")
+        previous, start = review, n + 1
+        if review["decision"] == "stop":
+            break
+    if previous and previous["decision"] != "continue":
+        # round.json is written by the student before the coordinator updates
+        # state.json. Replay that decision, never skip a gate on the way to n+1.
+        n = start - 1
+        binding = charter_mod._digest([run_dir.name, n, charter.get("design_hash"), previous])
+        recorded = st.get("round") == n and previous["decision"] == st.get("status")
+        if recorded and st.get("review_binding", binding) != binding:
+            raise ValueError("导师决策在批准后发生变化")
         notes = sorted(round_dir(run_dir, start).glob("advisor_note*.md")) if start <= max_rounds else []
-        if st["status"] == "write" and notes:
-            # 写作决策之后又有新意见（审稿人要求补实验或用户意见）：重开循环，从下一轮继续
+        # Reopen an approved manuscript only for a real follow-up request.
+        continuing = st.get("status") == "running" and st.get("round") == start
+        if previous["decision"] == "write" and notes and (recorded or continuing):
             emit("research", f"收到新的意见，研究循环从第 {start} 轮继续", "；".join(p.name for p in notes),
                  run_dir=run_dir, phase="research", status="running")
             previous = {**previous, "decision": "continue", "base": "best",
                         "next_task": "\n".join(p.read_text(encoding="utf-8") for p in notes)}
-        else:
-            outcome = LoopOutcome(status=st["status"], reason=st.get("reason", ""), round=start - 1, review=previous)
+        elif recorded:
+            outcome = LoopOutcome(status=st["status"], reason=st.get("reason", ""), round=n, review=previous)
             _finalize(run_dir, stage_dir, tree, outcome)
             return outcome
+        else:
+            outcome, previous = _finish_round(run_dir, stage_dir, tree, charter, n, previous, hitl)
+            if outcome:
+                return outcome
 
     for n in range(start, max_rounds + 1):
         save_state(run_dir, status="running", round=n)
         emit("research", f"研究循环第 {n}/{max_rounds} 轮开始", run_dir=run_dir, phase="research", status="running")
         review = Round(n, run_dir=run_dir, config=config, llm=llm, charter=charter, spec=spec, exec_plan=exec_plan,
                        plan_text=plan_text, tree=tree, final_round=(n == max_rounds)).run(previous)
-        decision = review["decision"]
-        rel = f"research_loop/rounds/round-{n:02d}"
-        if decision == "continue":
-            previous = review
-            continue
-        if decision in ("write", "pivot"):
-            name = "开始写作" if decision == "write" else f"换方向到 {review.get('pivot_to')}"
-            ok, note = _gate(hitl, run_dir, stage=13, name=name,
-                             summary=(round_dir(run_dir, n) / "review.md").read_text(encoding="utf-8"),
-                             files=(f"{rel}/report.md", f"{rel}/review.md", "research_loop/results.tsv"))
-            if not ok:
-                # 用户不同意：意见写入下一轮，循环继续（最后一轮则如实结束）
-                (round_dir(run_dir, n + 1) / "advisor_note_gate.md").write_text(
-                    note or f"用户未同意「{name}」，请继续改进", encoding="utf-8")
-                previous = {**review, "decision": "continue", "next_task": note or review.get("next_task", "")}
-                if n == max_rounds:
-                    break
-                continue
-        if decision == "pivot":
-            _write_back_to_ideation(run_dir, review, charter)
-        outcome = LoopOutcome(status=decision, reason=review.get("assessment", ""), round=n, review=review)
-        save_state(run_dir, status=decision, round=n, reason=outcome["reason"])
-        _finalize(run_dir, stage_dir, tree, outcome)
-        return outcome
+        outcome, previous = _finish_round(run_dir, stage_dir, tree, charter, n, review, hitl)
+        if outcome:
+            return outcome
     outcome = LoopOutcome(status="exhausted", reason="达到最多轮数仍未得到写作或换方向的决策", round=max_rounds,
                           review=previous)
     save_state(run_dir, status="exhausted", reason=outcome["reason"])

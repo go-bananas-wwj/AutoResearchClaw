@@ -5,7 +5,7 @@ import logging
 import math
 import re
 import time as _time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -40,7 +40,12 @@ logger = logging.getLogger(__name__)
 def _stage_contract(stage: Stage, config: RCConfig | None) -> StageContract:
     loop = getattr(getattr(config, "experiment", None), "research_loop", None)
     if getattr(loop, "enabled", False) and stage in LOOP_WRITER_CONTRACTS:
-        return LOOP_WRITER_CONTRACTS[stage]
+        contract = LOOP_WRITER_CONTRACTS[stage]
+        if stage == Stage.EXPORT_PUBLISH:
+            from researchclaw.research_loop.venues import venue_profile
+            if venue_profile(getattr(loop, "venue", "grsl"))["figures"][0] == 0:
+                return replace(contract, output_files=tuple(n for n in contract.output_files if n != "figures/"))
+        return contract
     return CONTRACTS[stage]
 
 
@@ -272,9 +277,9 @@ def _run_hitl_post_stage(
     session = _get_hitl_session(adapters)
     if session is None:
         return result
-    if result.status == StageStatus.FAILED:
-        # A failed stage has no deliverable to approve; let the runner report
-        # the failure or enter its repair loop instead of blocking on approval.
+    if result.status not in (StageStatus.DONE, StageStatus.BLOCKED_APPROVAL):
+        # Only a successful deliverable can be reviewed. A data/schema pause
+        # must reach the runner unchanged, even if the user could select SKIP.
         return result
 
     # --- CostGuard: check budget thresholds ---
@@ -392,6 +397,9 @@ def _run_hitl_post_stage(
     human_input = session.wait_for_human()
 
     if human_input.action == HumanAction.APPROVE:
+        if result.status == StageStatus.BLOCKED_APPROVAL:
+            approved = advance(stage, result.status, TransitionEvent.APPROVE)
+            return replace(result, status=approved.status, decision=approved.decision)
         return result
 
     if human_input.action == HumanAction.REJECT:
@@ -868,7 +876,7 @@ def execute_stage(
         except (OSError, ValueError) as exc:
             result = StageResult(stage=stage, status=StageStatus.FAILED, artifacts=result.artifacts,
                                  evidence_refs=result.evidence_refs, error=f"论文未能交付：{exc}")
-    if loop_writer and result.status.value != stage_health["status"]:
+    if result.status.value != stage_health["status"]:
         _write_stage_meta(stage_dir, stage, run_id, result)
         stage_health.update(status=result.status.value, error=result.error)
         try:

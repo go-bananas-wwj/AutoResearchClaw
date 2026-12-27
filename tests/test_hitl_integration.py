@@ -220,6 +220,60 @@ class TestExecutorHITLHooks:
         )
         assert result.status == StageStatus.DONE
 
+    @pytest.mark.parametrize("number", [5, 9, 20])
+    @pytest.mark.parametrize("action", [HumanAction.APPROVE, HumanAction.REJECT])
+    def test_copilot_gate_persists_human_decision(self, tmp_path, monkeypatch, number, action):
+        from researchclaw.config import RCConfig
+        from researchclaw.pipeline import executor
+        from researchclaw.pipeline.stages import Stage, StageStatus
+
+        cfg = RCConfig.from_dict({
+            "project": {"name": "fixture"}, "research": {"topic": "fixture"},
+            "runtime": {"timezone": "UTC"}, "notifications": {"channel": "console"},
+            "knowledge_base": {"root": str(tmp_path / "kb")},
+            "llm": {"base_url": "https://example.invalid", "api_key_env": "TEST_UNUSED"},
+        }, check_paths=False)
+        stage = Stage(number)
+        contract = executor.CONTRACTS[stage]
+        prior = tmp_path / f"stage-{number - 1:02d}"
+        prior.mkdir()
+        for name in contract.input_files:
+            (prior / name).write_text("fixture")
+        session = HITLSession(config=HITLConfig(enabled=True, mode="co-pilot"), run_dir=tmp_path)
+        session.set_input_callback(lambda _: HumanInput(action=action))
+
+        def completed(stage_dir, *args, **kwargs):
+            for name in contract.output_files:
+                (stage_dir / name).write_text("fixture")
+            return executor.StageResult(stage=stage, status=StageStatus.DONE,
+                                        artifacts=contract.output_files, evidence_refs=("fixture",))
+
+        monkeypatch.setitem(executor._STAGE_EXECUTORS, stage, completed)
+        monkeypatch.setattr(executor.LLMClient, "from_rc_config", lambda _: MagicMock())
+        result = executor.execute_stage(stage, run_dir=tmp_path, run_id="fixture", config=cfg,
+                                        adapters=AdapterBundle(hitl=session), auto_approve_gates=False)
+        folder = tmp_path / f"stage-{number:02d}"
+        decision = json.loads((folder / "decision.json").read_text())
+        health = json.loads((folder / "stage_health.json").read_text())
+        assert session.interventions_count == 1
+        assert result.status == (StageStatus.DONE if action == HumanAction.APPROVE else StageStatus.REJECTED)
+        assert decision["status"] == health["status"] == result.status.value
+        assert decision["next_stage"] == (number + 1 if action == HumanAction.APPROVE else number)
+        assert result.decision == decision["decision"] == ("proceed" if action == HumanAction.APPROVE else "pivot")
+        assert result.evidence_refs == ("fixture",) and result.artifacts == contract.output_files
+
+    @pytest.mark.parametrize("state", ["failed", "paused", "rejected"])
+    def test_incomplete_gate_is_never_approvable(self, tmp_path, state):
+        from researchclaw.pipeline.executor import StageResult, _run_hitl_post_stage
+        from researchclaw.pipeline.stages import Stage, StageStatus
+
+        session = HITLSession(config=HITLConfig(enabled=True, mode="co-pilot"), run_dir=tmp_path)
+        session.set_input_callback(lambda _: HumanInput(action=HumanAction.SKIP))
+        original = StageResult(stage=Stage.EXPERIMENT_DESIGN, status=StageStatus(state),
+                               artifacts=(), decision="schema_deficient")
+        assert _run_hitl_post_stage(original.stage, original, tmp_path, AdapterBundle(hitl=session)) is original
+        assert session.interventions_count == 0
+
     def test_post_stage_hook_reject(self, tmp_path: Path) -> None:
         """Post-stage hook rejects with REJECTED status."""
         from researchclaw.pipeline.executor import _run_hitl_post_stage

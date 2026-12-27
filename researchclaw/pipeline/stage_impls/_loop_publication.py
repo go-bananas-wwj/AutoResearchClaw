@@ -57,7 +57,9 @@ def stage_reviewed(run_dir: Path, stage_dir: Path) -> StageResult:
     reviewed_status(run_dir)
     files = export_paper(run_dir, stage_dir, publish=False)
     write_json(stage_dir / "paper_manifest.json", _manifest(run_dir))
-    artifacts = (*files, "paper_manifest.json", "figures/")
+    artifacts = (*files, "paper_manifest.json")
+    if any((stage_dir / "figures").glob("*")):
+        artifacts += ("figures/",)
     return StageResult(stage=Stage.EXPORT_PUBLISH, status=StageStatus.DONE, artifacts=artifacts,
                        evidence_refs=tuple(f"stage-22/{name}" for name in artifacts))
 
