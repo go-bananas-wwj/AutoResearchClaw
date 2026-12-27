@@ -446,6 +446,9 @@ def _execute_experiment_run(
             _formal_node = json.loads((Path(exp_dir_path).parent / "execution_acceptance.json").read_text()).get("node")
         except (OSError, ValueError, TypeError):
             pass
+        if (run_dir / "replication.json").exists():
+            from researchclaw.research_loop.fixed_execution import authorize_once
+            authorize_once(run_dir, _formal_node)
         # Use run_project for multi-file, run for single-file
         if exp_dir_path and Path(exp_dir_path).is_dir() and hasattr(sandbox, "run_project_detached"):
             # 本地适配：正式运行用 detached 容器，执行进程中断后恢复会重新接上而不是重复启动
@@ -570,6 +573,9 @@ def _execute_experiment_run(
             json.dumps(run_payload, indent=2), encoding="utf-8"
         )
 
+        if (run_dir / "replication.json").exists():
+            from researchclaw.research_loop.fixed_execution import finish_once
+            finish_once(run_dir, raw_results)
         # R11-6: Time budget adequacy check
         if result.timed_out or (result.elapsed_sec and result.elapsed_sec > config.experiment.time_budget_sec * 0.9):
             # Parse stdout to estimate how many conditions/seeds completed

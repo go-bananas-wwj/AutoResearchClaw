@@ -99,6 +99,11 @@ def run_research_loop(run_dir: Path, stage_dir: Path, config: Any, llm: Any, *, 
     if llm is None:
         raise ValueError("研究循环需要模型")
     tree = _tree(run_dir, config)
+    if (run_dir / "replication.json").is_file():
+        from researchclaw.research_loop.replication_review import adjudicate
+        outcome = LoopOutcome(adjudicate(run_dir, stage_dir, config, llm, tree))
+        _finalize(run_dir, stage_dir, tree, outcome)
+        return outcome
     if tree.best() is None and not read_json(charter_mod.charter_path(run_dir), {}).get("confirmed"):
         raise ValueError("实验树没有最佳节点：先完成阶段 10–12 的首个实现与正式运行")
     spec = read_json(run_dir / "stage-09" / "experiment_spec.json", {}) or {}

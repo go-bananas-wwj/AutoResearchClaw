@@ -377,6 +377,16 @@ def _execute_code_generation(
     llm: LLMClient | None = None,
     prompts: PromptManager | None = None,
 ) -> StageResult:
+    if (run_dir / "replication.json").exists():
+        from researchclaw.research_loop.fixed_execution import implement
+        try:
+            implement(run_dir, stage_dir, config, llm)
+        except (ValueError, RuntimeError, OSError) as exc:
+            return StageResult(stage=Stage.CODE_GENERATION, status=StageStatus.FAILED, artifacts=(),
+                               error="独立复验预检或实现失败：" + str(exc))
+        return StageResult(stage=Stage.CODE_GENERATION, status=StageStatus.DONE,
+                           artifacts=("experiment/", "experiment_spec.md", "replication_implementation.json"),
+                           evidence_refs=("stage-10/replication_implementation.json",))
     # ── ColliderAgent mode: generate a physics prompt instead of Python code ─
     if config.experiment.mode == "collider_agent":
         return _execute_collider_plan_generation(

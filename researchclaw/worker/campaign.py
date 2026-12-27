@@ -262,14 +262,18 @@ def watch(run_dir, *, poll=20, max_redesigns=3):
                 continue
             return run_dir, "awaiting_balance"
         summary = read_json(run_dir / "pipeline_summary.json", {})
-        if summary.get("final_stage") == 16 and job.get("response_review"):
+        if job.get("replication_hash") and (summary.get("final_stage") in (12, 13)
+                or read_json(run_dir / "research_loop/preflight/receipt.json", {}).get("verdict") == "stop"):
+
+            return run_dir, "registration_stopped"
+        if summary.get("final_stage") == 16 and job.get("response_review") and not job.get("replication_hash"):
             from researchclaw.research_loop.processing_review import queue_changed_evidence
             if queue_changed_evidence(run_dir, job, config):
                 continue
             last = read_json(run_dir / "research_loop/response/after.json", {})
             if last.get("verdict") in ("revise", "stop") and "独立复核未接受补证" in job.get("reason", ""):
                 return run_dir, "awaiting_new_evidence"
-        if (summary.get("final_stage") in (13, 16) and job["state"] == "failed"
+        if (not job.get("replication_hash") and summary.get("final_stage") in (13, 16) and job["state"] == "failed"
                 and not job.get("response_review") and (run_dir / "experiment_tree/best.json").is_file()):
             from researchclaw.pipeline.execution_contract import _tree
             from researchclaw.research_loop.response import assess, queue_response

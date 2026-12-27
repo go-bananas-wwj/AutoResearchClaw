@@ -61,6 +61,19 @@ def _write_loop_manuscript(run_dir: Path, config: RCConfig, adapters: AdapterBun
     from researchclaw.research_loop.paper import review_feedback_note, write_paper
 
     delegated = is_paper_campaign(run_dir)
+    if (run_dir / "replication.json").is_file():
+        from researchclaw.research_loop import protocol_check
+        from researchclaw.research_loop.common import write_json
+        from researchclaw.research_loop.replication_review import verified_review
+        from researchclaw.research_loop.result_analysis import ensure_current
+        receipt = verified_review(run_dir, config)["protocol_receipt"]
+        write_json(run_dir / "stage-16/protocol_check.json", receipt)
+        ensure_current(run_dir, config, llm)
+        paper = write_paper(run_dir, config, llm)
+        if paper.get("ok"):
+            verified_review(run_dir, config)
+            protocol_check.assert_current(run_dir, config, receipt)
+        return paper
 
     def write_checked() -> dict[str, Any]:
         if not delegated:

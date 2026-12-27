@@ -81,6 +81,11 @@ def execute_job(run_dir: Path, job: dict[str, Any], config: Any, cancel_event: t
     if kb_root:
         kb_root.mkdir(parents=True, exist_ok=True)
 
+    if job.get("replication_hash") or (run_dir / "replication.json").exists():
+        from researchclaw.worker.replication import verify_registration
+        verify_registration(run_dir)
+        if not job.get("paper_campaign") or not job.get("auto_approve"):
+            raise ValueError("未获委托的复验不能执行")
     from_stage = Stage.TOPIC_INIT
     if job.get("brief") and not job.get("materialized"):
         from_stage = _materialize_brief(run_dir, job, config)

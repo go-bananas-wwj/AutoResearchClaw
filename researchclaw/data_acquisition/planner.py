@@ -238,10 +238,36 @@ catalogue_history 是宿主实测的历次目录摘要，只有完全相同参�
 禁止在方案中自行提供 protocol_review、estimates 或审批状态。"""
         max_rounds = max(max_rounds, 5)
 
+    registration = None
+    if (run_dir / "replication.json").exists():
+        from researchclaw.worker.replication import verify_registration
+        from researchclaw.data_acquisition.independence import inventory
+        from researchclaw.worker.execution import load_job_config
+        registration = verify_registration(run_dir)["registered_protocol"]
+        ctx["independence"] = inventory(run_dir, load_job_config(read_job(run_dir)))
+        if not ctx["independence"].get("ok"):
+            raise ValueError("无法核对历史观测，禁止获取")
+        ctx["catalogue_approval"] = json.loads((run_dir / "catalogue_approval.json").read_text())
+        ctx["registered_protocol"] = registration
+        system += """
+本轮是独立预注册验证。只允许 registered_protocol.independent_catalogue.selection.proposal 的 targets、acquisitions。
+这两个字段由宿主从复验登记原样绑定，不必复述，严禁新增或替换。不得把其他材料中已用过的旧样本混入。
+你只填充对该固定新目录的 benchmark_protocol、rationale、limitations 和必要的 attrition_audit，
+保持原方法、数据处理规格、统计门槛与主指标，明确原作业处理版本中不适用的字段、新产品需重新核对的实际设置。
+严禁事后换题或更改假设。预检通过前不执行任何训练。"""
     preview_cache = {}
 
     def check_plan(proposal):
+        if registration and isinstance(proposal, dict):
+            selected = registration["independent_catalogue"]["selection"]["proposal"]
+            for field in ("targets", "acquisitions"):
+                proposal[field] = selected[field]
         problems, estimates = validate(proposal, run_dir, budget)
+        if not problems and registration:
+            from researchclaw.data_acquisition.independence import check_candidate
+            problems += check_candidate(run_dir, proposal, estimates)
+            if estimates != registration["independent_catalogue"]["selection"]["estimates"]:
+                problems.append("实际目录与独立注册时的快照不一致，不执行变更后的数据选择")
         if not problems and delegated:
             if not proposal.get("benchmark_protocol"):
                 return ["缺少 benchmark_protocol"], estimates
@@ -308,7 +334,9 @@ catalogue_history 是宿主实测的历次目录摘要，只有完全相同参�
     from researchclaw.pipeline.execution_contract import digest
     # 已通过的方案存于 run_dir/.cache（恢复时 stage-09 会被归档）；复用前按当前契约重新校验，
     # 仍合格则不再调用模型，不合格则带着错误进入修订。
-    cache = run_dir / ".cache" / "data_plan" / f"{digest(ctx)}.json"
+    # A balance check or the free disk space must not change the scientific request.
+    cache_key = {k: v for k, v in ctx.items() if k != "independence"}
+    cache = run_dir / ".cache" / "data_plan" / f"{digest(cache_key)}.json"
     plan: Any = None
     errors: list[str] = []
     history = []

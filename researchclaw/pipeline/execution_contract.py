@@ -43,6 +43,9 @@ def confirmed_method(run_dir: Path, plan: dict) -> dict:
         brief = json.loads(path.read_text())
         source = {k: brief[k] for k in ("topic", "scientific_question", "hypotheses",
                   "experiment_scope", "metrics", "datasets", "risks") if k in brief}
+        if (run_dir / "replication.json").exists():
+            from researchclaw.worker.replication import verify_registration
+            source["registered_protocol"] = verify_registration(run_dir)["registered_protocol"]
         data_path = run_dir / "stage-09" / "data_plan.json"
         if data_path.is_file():
             proposal = json.loads(data_path.read_text())
@@ -245,6 +248,11 @@ def ensure_real_data(config: Any, run_dir: Path, llm: Any) -> None:
         plan = planner.draft(llm, run_dir, budget, emit=note)
         manifest_dir = planner.execute(plan, run_dir, Path(check.data_base),
                                        should_stop=lambda: cancel_requested(run_dir), emit=note)
+        if (run_dir / "replication.json").is_file():
+            from researchclaw.data_acquisition.independence import check_acquired
+            errors = check_acquired(run_dir, config)
+            if errors:
+                raise ExecutionContractError("；".join(errors))
     except InterruptedError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -343,6 +351,11 @@ def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
              phase="planning", status="running", model=config.llm.primary_model)
         try:
             instruction = _PLAN_SYSTEM
+            if source.get("registered_protocol"):
+                instruction += """
+这是新预注册的独立复验，registered_protocol 是冻结的权威唯一方法。以其 charter、主方法、对照、阈值、
+停止判据与预注册设计为准。固定主指标，不以前次观测或结论作为特征。预处理先于预检，严禁拟合或计算效果。
+代码将以原实现为基准只做输入接口和技术纠错，不能重设方法。正式比较仅执行一次。"""
             if source.get("protocol_review"):
                 instruction += """
 必须执行 benchmark_protocol 和 protocol_review 的数据门槛、独立验证和停止条件。

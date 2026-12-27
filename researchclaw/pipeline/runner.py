@@ -961,7 +961,7 @@ def execute_pipeline(
         if result.status == StageStatus.FAILED:
             if skip_noncritical and stage in NONCRITICAL_STAGES:
                 logger.warning("Noncritical stage %s failed - skipping", stage.name)
-            elif stage == Stage.EXPERIMENT_RUN and getattr(
+            elif stage == Stage.EXPERIMENT_RUN and not (run_dir / "replication.json").exists() and getattr(
                 getattr(config.experiment, "repair", None), "enabled", False
             ):
                 # 阶段 12 硬失败不再直接终止整条流水线：修复循环 + 回写代码 + 重试

@@ -110,6 +110,8 @@ async def start_pipeline(req: PipelineStartRequest) -> PipelineStartResponse:
             if req.idempotency_key or req.brief or not req.from_stage:
                 raise HTTPException(400, detail="恢复原项目须指定起始阶段，不能同时传入新任务书或选题交接标识")
             resume_dir = _validated_run_dir(req.resume_run_id)
+            if (resume_dir / "replication.json").is_file():
+                raise HTTPException(409, detail="独立复验须由原委托监管按已冻结的检查点恢复，不能手动重开比较")
             if not (resume_dir / 'checkpoint.json').is_file():
                 raise HTTPException(404, detail="未找到可恢复的项目检查点")
         if req.idempotency_key:
