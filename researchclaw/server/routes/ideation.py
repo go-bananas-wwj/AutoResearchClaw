@@ -59,7 +59,7 @@ def _campaign_view(artifacts: Path, cid: str) -> dict:
                     or not project.get("delivery") or view.get("project_state") != "completed"
                     or view.get("last_completed_stage") != 23 or fingerprint(saved) != view.get("outcome_hash")):
                 view.update(state="verification_failed", reason="委托交付凭据缺失或与当前项目不符")
-        public_view = {k:view[k] for k in ("phase","state","run_id","last_completed_stage","project_state","current_stage")
+        public_view = {k:view[k] for k in ("phase","state","run_id","last_completed_stage","project_state","current_stage","implementation")
                        if k in view}
         reason = view.get("reason") or view.get("project_reason")
         if reason:

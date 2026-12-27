@@ -11,6 +11,15 @@ const IdeationView = {
       awaiting_balance:'等待账户恢复',account_resume_exhausted:'账户中断',interrupted:'委托已中断',blocked:'委托已暂停',
       awaiting_new_evidence:'等待新证据',unavailable:'委托记录不可用'})[d.campaign?.state] || '后台委托';
   },
+  implementationLabel(c) {
+    if (c?.state !== 'running' || c.project_state !== 'running' || c.current_stage !== 10) return '';
+    const info = c.implementation;
+    if (!Number.isInteger(info?.methods) || !Number.isInteger(info?.merged) || info.methods <= 0 ||
+        info.merged < 0 || info.merged > info.methods) return '';
+    const step = ({layout:'搭建实验代码',methods:'实现与审查方法',integration:'集成实验程序',
+      repair:'按审查意见返修',validation:'整体验收中',failure:'实现未通过，等待诊断'})[info.phase];
+    return typeof step==='string' ? `阶段 10 · ${step} · 已合并 ${info.merged}/${info.methods} 项方法` : '';
+  },
   campaignAction(d) {
     const c=d.campaign || {};
     if(c.state==='completed')return '可打开项目查看稿件和核验记录';
@@ -22,6 +31,8 @@ const IdeationView = {
     if(c.state!=='running')return '请查看委托记录';
     if(c.project_state==='completed')return '后台正在核对稿件和交付凭据';
     if(c.project_state==='failed')return '当前执行未通过，后台正在检查原因';
+    const implementation = this.implementationLabel(c);
+    if (implementation) return implementation;
     if(c.run_id && Number.isInteger(c.current_stage))return `正在执行阶段 ${c.current_stage}，可在项目中查看详情`;
     if(c.run_id)return Number.isInteger(c.last_completed_stage)?`已完成阶段 ${c.last_completed_stage}，可在项目中查看详情`:'已进入科研项目';
     if(d.status==='handoff')return '正在交接已选方案';

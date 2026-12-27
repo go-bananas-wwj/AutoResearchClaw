@@ -170,9 +170,10 @@ const ProjectHome = {
       .filter(name => /^stage-\d+$/.test(name) && Number(name.slice(6)) >= 9).length;
     const pct = Math.max(0, Math.min(100, Math.round(100 * (ideaConfirmed ? completed / 15 : stage / total))));
     const phase = this._experimentPhases.find(item => item.stages.includes(stage));
-    const progressLabel = ideaConfirmed
+    const implementation = p.campaign ? IdeationView.implementationLabel(p.campaign) : '';
+    const progressLabel = implementation || (ideaConfirmed
       ? `创新点已确认 · ${phase ? phase.label : '实验实施'} · 已完成 ${completed}/15 个执行环节`
-      : `Stage ${stage}/${total}`;
+      : `Stage ${stage}/${total}`);
     const title = p.topic || this.runId || '';
     const status = p.status || ckpt.status || 'unknown';
     const supervising = ['running','queued','stopping'].includes(p.campaign?.state);

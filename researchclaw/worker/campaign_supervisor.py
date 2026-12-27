@@ -145,6 +145,13 @@ def status(directory: Path) -> dict:
         except ValueError as exc:
             result["last_completed_stage"] = None
             result["checkpoint_error"] = str(exc)
+        if (result.get("current_stage") == 10 and result.get("last_completed_stage") == 9
+                and state["state"] == "running" and attached.get("paper_campaign")
+                and attached.get("run_id") == rid):
+            from researchclaw.worker.implementation_progress import progress
+            snapshot = progress(experiment)
+            if snapshot:
+                result["implementation"] = snapshot
     elif rid is not None:
         raise ValueError("项目编号无效")
     else:

@@ -29,7 +29,7 @@ def list_campaigns(base: Path) -> list[dict]:
             job = campaigns._verified(owner)
             current = campaigns.status(owner)
             row = {key: current[key] for key in ("campaign_id","session_id","run_id","state","phase",
-                "current_stage","last_completed_stage","survey_phase","updated_at") if key in current}
+                "current_stage","last_completed_stage","survey_phase","updated_at","implementation") if key in current}
             row["direction"] = clean(job["request"]["direction"],160)
             row.setdefault("updated_at",job.get("queued_at",""))
         except (ValueError,TypeError,OSError,AttributeError,KeyError):

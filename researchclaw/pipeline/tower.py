@@ -200,6 +200,13 @@ def _card_structure(card: Any) -> Any:
             for f in card.get("files") or []]
 
 
+def implementation_key(spec: dict, plan_text: str) -> str:
+    """Identify the exact task graph without opening a worktree or changing a checkpoint."""
+    from researchclaw.pipeline.execution_contract import digest
+    return digest([STATE_VERSION, spec.get("hashes"), spec.get("method_requirements"),
+                   _card_structure(spec.get("prepared_data")), plan_text])
+
+
 def _slug(rid: str) -> str:
     return re.sub(r"[^0-9a-z]+", "_", rid.lower()).strip("_") or "req"
 
@@ -244,7 +251,6 @@ class Tower:
                  emit: Callable[..., None] | None = None,
                  check_runner: Callable[[Path, str], tuple[bool, str]] | None = None,
                  should_stop: Callable[[], bool] | None = None) -> None:
-        from researchclaw.pipeline.execution_contract import digest
         self.llm = llm
         # 绝对路径：git -C <repo> worktree add <path> 会按 repo 目录解析相对路径（真实运行 run_dir 是相对路径）
         self.run_dir = run_dir = Path(run_dir).resolve()
@@ -274,8 +280,7 @@ class Tower:
             raise TowerError("；".join(errors))
         self._requirements = {req["id"] for req in reqs}
         self._pending_merge: dict | None = None
-        self.key = digest([STATE_VERSION, spec.get("hashes"), spec.get("method_requirements"),
-                           _card_structure(spec.get("prepared_data")), plan_text])
+        self.key = implementation_key(spec, plan_text)
         self.missions: dict[str, Mission] = {}
         self.model_calls = 0
         self._git_lock = threading.Lock()

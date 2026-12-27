@@ -71,3 +71,22 @@ test('last stage without a terminal state never implies completion in the headin
     assert.ok(view._headHtml().includes(expected));
   }
 });
+
+test('stage ten displays the current merge count and never treats merging as success',()=>{
+  const {view}=projectContext();
+  view.runId='rc-progress';
+  const campaign={state:'running',project_state:'running',current_stage:10};
+  view.project={id:view.runId,status:'running',current_stage:10,campaign};
+  for (const [phase,merged,label] of [['methods',1,'实现与审查方法'],['integration',2,'集成实验程序'],
+    ['validation',2,'整体验收中'],['repair',1,'按审查意见返修'],['failure',1,'实现未通过']]) {
+    campaign.implementation={phase,methods:2,merged};
+    const html=view._headHtml();
+    assert.ok(html.includes(label) && html.includes(`已合并 ${merged}/2 项方法`));
+    assert.doesNotMatch(html,/稿件已核验|验收通过/);
+  }
+  campaign.implementation={phase:'repair',methods:2,merged:3};
+  assert.doesNotMatch(view._headHtml(),/已合并/);
+  campaign.implementation={phase:'repair',methods:2,merged:1};
+  campaign.current_stage=12;
+  assert.doesNotMatch(view._headHtml(),/已合并/);
+});
