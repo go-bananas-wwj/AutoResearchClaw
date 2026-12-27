@@ -49,7 +49,7 @@ def _inputs(project):
         relative = item.relative_to(project)
         if any(p.startswith((".", "__pycache__")) for p in relative.parts):
             continue
-        if relative.as_posix() in (*OUTPUTS, "experiment_harness.py"):
+        if relative.as_posix() in (*OUTPUTS, "outputs/results.json", "experiment_harness.py"):
             continue
         if item.is_symlink():
             raise ValueError("实验输入含未登记的符号链接")
@@ -67,6 +67,11 @@ def _outputs(staging):
         if path.is_symlink():
             raise ValueError("正式结果文件路径无效")
         hashes[name] = sha256_file(path) if path.is_file() else None
+    alternate = staging / "outputs/results.json"
+    if alternate.parent.is_symlink() or alternate.is_symlink():
+        raise ValueError("备用结果路径无效")
+    if alternate.is_file():
+        hashes["outputs/results.json"] = sha256_file(alternate)
     return hashes
 
 

@@ -274,13 +274,11 @@ class Round:
         if scientific_stop(self.run_dir):
             raise ValueError("项目已触发停止条件，禁止再次运行")
         from researchclaw.experiment.factory import create_sandbox
-        from researchclaw.pipeline.execution_contract import accept_formal_result, verify_accepted_code, _manifest_hashes
-        from researchclaw.pipeline.experiment_prep import prepared_root
-        receipt = read_json(self.dir/"execution_acceptance.json",{})
+        from researchclaw.pipeline.execution_contract import accept_formal_result, verify_accepted_code, verify_formal_inputs
         plan = verify_accepted_code(self.dir/"experiment",self.run_dir)
-        if (receipt.get("node")!=node or plan!=self.exec_plan
-                or receipt.get("data_manifest_hashes")!=_manifest_hashes(plan,prepared_root(self.config,self.run_dir))):
+        if plan != self.exec_plan:
             raise ValueError("正式运行前的代码、节点、计划或数据凭据已变更")
+        verify_formal_inputs(self.run_dir, self.config, plan, self.dir, node=node)
         key = f"{self.run_dir.name[-6:]}-{node}"
         state_root = self.run_dir / ".formal_runs"
         sandbox = create_sandbox(self.config.experiment, self.dir / "sandbox")

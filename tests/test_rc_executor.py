@@ -3385,15 +3385,23 @@ class TestMetricValUndefined:
     """R6-3: metric_val should be initialized to None before conditional block."""
 
     def test_metric_val_initialized_before_use(self) -> None:
-        """Verify the code pattern: metric_val = None before if block."""
+        """Every iteration initializes the metric before either execution path or any read."""
+        import ast
         import inspect
-        source = inspect.getsource(rc_executor._execute_iterative_refine)
-        # Find that metric_val = None appears before the sandbox block
-        init_pos = source.find("metric_val = None")
-        sandbox_pos = source.find("if validation.ok and config.experiment.mode")
-        assert init_pos != -1, "metric_val = None not found"
-        assert sandbox_pos != -1, "sandbox block not found"
-        assert init_pos < sandbox_pos, "metric_val = None should come before sandbox block"
+        tree = ast.parse(inspect.getsource(rc_executor._execute_iterative_refine))
+        loop, = (n for n in ast.walk(tree) if isinstance(n, ast.For) and
+                 isinstance(n.target, ast.Name) and n.target.id == "iteration")
+        initial = [n.lineno for n in loop.body if isinstance(n, ast.Assign)
+                   and isinstance(n.value, ast.Constant) and n.value.value is None
+                   and any(isinstance(t, ast.Name) and t.id == "metric_val" for t in n.targets)]
+        reads = [n.lineno for n in ast.walk(loop) if isinstance(n, ast.Name)
+                 and n.id == "metric_val" and isinstance(n.ctx, ast.Load)]
+        direct = [n.lineno for n in ast.walk(loop) if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Attribute) and n.func.attr == "run_project"]
+        registered = [n.lineno for n in ast.walk(loop) if isinstance(n, ast.Call)
+                      and isinstance(n.func, ast.Name) and n.func.id == "_registered_candidate"]
+        assert initial and reads and direct and registered
+        assert min(initial) < min(reads + direct + registered)
 
 
 class TestConsecutiveEmptyMetrics:

@@ -65,6 +65,17 @@ def _project(root: Path, owner: str, terminal: str) -> dict:
              "research_loop/response/review.json","research_loop/response/after.json","stage-16/protocol_check.json",
              "stage-16/paper_status.json","stage-23/decision.json","pipeline_summary.json","checkpoint.json")
     proof["evidence"] = {name:_proof(root,root/name) for name in files if (root/name).exists()}
+    if (root / "formal_recovery_hold.json").is_file():
+        hold = _object(root / "formal_recovery_hold.json")
+        proof["evidence"]["formal_recovery_hold.json"] = _proof(root, root / "formal_recovery_hold.json")
+        if "report_sha256" in hold:
+            key = hold["report_sha256"]
+            if (not isinstance(key, str) or not re.fullmatch("[a-f0-9]{64}", key)
+                    or _proof(root, root / "formal_holds" / (key + ".json")) != key):
+                raise ValueError("未决停止报告与保留记录不符")
+            proof["evidence"][f"formal_holds/{key}.json"] = key
+        if terminal == "completed":
+            raise ValueError("正式实验凭据待核对，不能确认交付")
     if (root / "validation_reviews").exists():
         from researchclaw.pipeline.validation_review import records
         checks = records(root)

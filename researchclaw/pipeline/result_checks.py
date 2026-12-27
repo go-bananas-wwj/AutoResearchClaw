@@ -55,6 +55,38 @@ def _negative(block):
             or block.get("status") in ("stop", "stopped", "audit_only") or block.get("passed") is False)
 
 
+def ambiguous_stop(raw: bytes, plan: dict) -> bool:
+    """Veto-only inspection when strict JSON fails. Never turn malformed input into evidence of success."""
+    class Pairs(list):
+        pass
+
+    try:
+        tree = json.loads(raw, object_pairs_hook=Pairs, parse_constant=lambda _: None,
+                          parse_int=str, parse_float=str)
+    except (ValueError, RecursionError):
+        return False
+    paths = {(k,) for k in ("first_check", "data_gate", "readiness_gate", "stop_rule")}
+    actions = plan.get("protocol_actions")
+    for item in actions.values() if isinstance(actions, dict) else ():
+        try:
+            key = canonical_path(item["result_key"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        paths.update((key, ("checks", *key)))
+    queue = [((), tree)]
+    while queue:
+        position, pairs = queue.pop()
+        if not isinstance(pairs, Pairs):
+            continue
+        for name, value in pairs:
+            if (not position or position in paths) and (position or name != "passed") and _negative({name: value}):
+                return True
+            child = position + tuple(re.split(r"[./]", name))
+            if any(path[:len(child)] == child for path in paths):
+                queue.append((child, value))
+    return False
+
+
 def _related(report, path):
     """Collect vetoes across equivalent spellings. Only resolve() may grant a pass."""
     for aliases in (path, ("checks", *path)):

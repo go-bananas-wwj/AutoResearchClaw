@@ -356,3 +356,74 @@ Path('results.json').write_text(json.dumps(report))
         assert record["method_accepted"] and outcome._stop_receipt(root)
         assert review_state.disposition(root, 13) == "scientific_stop"
     assert not ec._tree(root, cfg).best()
+
+
+@pytest.mark.parametrize("bad", ["NaN", "1e999", '0,"score":2'])
+@pytest.mark.parametrize("phase", ["dry", "formal"])
+def test_invalid_number_or_duplicate_key_cannot_remove_an_explicit_veto(tmp_path, monkeypatch, bad, phase):
+    raw = ('{"eligible":{"passed":false,"observed":1,"reason":"low"},"score":' + bad + "}").encode()
+    root, sample, cfg, base, node = _fixture(tmp_path, monkeypatch, campaign=True)
+    plan = _protocol(base)
+    if phase == "formal":
+        project = root / "temporary"
+        project.mkdir()
+        (project / "results.json").write_bytes(raw)
+        _, failure, _ = ec.accept_formal_result(
+            SandboxResult(0, "score: 2", "", 1.0, {}),
+            project,
+            config=cfg,
+            run_dir=root,
+            plan=plan,
+            metric_key="score",
+            tree=ec._tree(root, cfg),
+            node=node,
+            accepted_dir=root / "stage-10",
+            output_dir=root / "stage-12",
+        )
+        assert "停止信号" in failure
+        assert (root / "formal_holds" / (hashlib.sha256(raw).hexdigest() + ".json")).read_bytes() == raw
+    else:
+        stage = root / "stage-10"
+        files = {
+            "main.py": f"from pathlib import Path\nPath('results.json').write_bytes({raw!r})\nprint('score: 2')\n",
+            "method_checks.py": (stage / "experiment/method_checks.py").read_text(),
+        }
+        (stage / "experiment/main.py").write_text(files["main.py"])
+        monkeypatch.setattr(
+            review, "ask_json", lambda *a, **k: pytest.fail("ambiguous veto cannot be voted away")
+        )
+        with pytest.raises(review.ValidationHold):
+            ec.accept_final_code(files, plan, cfg, root, stage, object())
+        (original,) = (root / "validation_reviews").glob("*/report.json")
+        assert original.read_bytes() == raw
+    assert review_state.disposition(root, 12) == "awaiting_new_evidence"
+    assert not scientific_stop(root)
+    assert not ec._tree(root, cfg).best()
+    assert not ec.inspect_reports(root / "absent", root, plan, full=True)[0]
+
+
+@pytest.mark.parametrize("fault", ["manifest", "content", "node"])
+def test_stage12_rechecks_accepted_inputs_before_any_full_invocation(tmp_path, monkeypatch, fault):
+    from researchclaw.pipeline.stage_impls import _execution
+    from researchclaw.adapters import AdapterBundle
+    from researchclaw.pipeline.stages import StageStatus
+
+    root, sample, cfg, plan, node = _fixture(tmp_path, monkeypatch, campaign=True)
+    stage = root / "stage-12"
+    stage.mkdir()
+    if fault == "manifest":
+        with (sample.parent / "data_manifest.json").open("a") as f:
+            f.write(" ")
+    elif fault == "content":
+        sample.write_bytes(b"unexpected change")
+    else:
+        path = root / "stage-10/execution_acceptance.json"
+        write_json(path, {**read_json(path), "node": "n999"})
+    monkeypatch.setattr(
+        "researchclaw.experiment.factory.create_sandbox",
+        lambda *a, **k: pytest.fail("must not launch or consume a formal observation"),
+    )
+    result = _execution._execute_experiment_run(stage, root, cfg, AdapterBundle())
+    assert result.status == StageStatus.FAILED and "正式执行前" in result.error
+    assert review_state.disposition(root, 12) == "awaiting_new_evidence" and not scientific_stop(root)
+    assert not ec._tree(root, cfg).best()

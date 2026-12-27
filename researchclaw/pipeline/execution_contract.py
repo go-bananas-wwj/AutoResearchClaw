@@ -718,7 +718,7 @@ def declared_stop(report: dict) -> str:
 
 def inspect_reports(project: Path, boundary: Path, plan: dict, *, full: bool):
     """Only the canonical result may pass. A misplaced stop cannot be erased by a metric."""
-    from researchclaw.pipeline.result_checks import VERSION, observed_checks
+    from researchclaw.pipeline.result_checks import VERSION, ambiguous_stop, observed_checks
 
     accepted, errors = None, []
     for name in ("results.json", "outputs/results.json"):
@@ -736,6 +736,8 @@ def inspect_reports(project: Path, boundary: Path, plan: dict, *, full: bool):
             reason = stopped or declared_stop(report)
         except (ValueError, RecursionError, OverflowError) as exc:
             errors.append(f"{name} 格式无效：{exc}")
+            if ambiguous_stop(raw, plan):
+                return (name, raw, None), "结果格式无效且含明确的停止信号，保留原文等待复核", errors
             continue
         if reason:
             return (name, raw, report), reason, errors
@@ -805,6 +807,18 @@ def accept_formal_result(result: Any, project: Path, *, config: Any, run_dir: Pa
             if report:
                 source, raw, structured = report
                 if reason:
+                    if structured is None:
+                        # Preserve ambiguous bytes without treating them as a verified formal conclusion.
+                        checksum = hashlib.sha256(raw).hexdigest()
+                        folder = run_dir / "formal_holds"
+                        folder.mkdir(exist_ok=True)
+                        evidence = folder / (checksum + ".json")
+                        if not evidence.exists() and not evidence.is_symlink() and not folder.is_symlink():
+                            with evidence.open("xb") as stream:
+                                stream.write(raw)
+                        write_json(run_dir / "formal_recovery_hold.json",
+                                   {"node": node, "reason": reason, "report_sha256": checksum})
+                        raise ValueError(reason)
                     preserve_stop(run_dir, node, reason, raw, plan, source=source)
                     raise ValueError(reason)
             if failed_process:
@@ -945,6 +959,54 @@ def _manifest_hashes(plan: dict, prepared: Path | None) -> dict[str, str]:
             for root in roots if (root / "data_manifest.json").is_file()}
 
 
+def verify_formal_inputs(root: Path, config, plan: dict, accepted: Path, *, node=None) -> str | None:
+    """Check the frozen node and actual registered bytes before any full execution."""
+    from researchclaw.data_acquisition.manifest import Manifest
+    from researchclaw.pipeline.experiment_prep import prepared_root
+    from researchclaw.pipeline.experiment_spec import manifest_file
+    from researchclaw.pipeline.experiment_tree import GATES, is_paper_campaign
+    from researchclaw.pipeline.result_checks import scientific_stop
+    from researchclaw.research_loop.common import read_json
+    from researchclaw.worker import jobs
+
+    receipt = read_json(accepted / "execution_acceptance.json", {})
+    guarded = bool(plan.get("result_contract") or is_paper_campaign(root))
+    if scientific_stop(root) or (root / "formal_recovery_hold.json").exists() or jobs.cancel_requested(root):
+        raise ExecutionContractError("任务已停止或正式运行证据待核对")
+    if not guarded and "data_manifest_hashes" not in receipt:
+        return receipt.get("node")
+    expected = receipt.get("node")
+    try:
+        if not expected or (node is not None and node != expected) or receipt.get("plan_hash") != digest(plan):
+            raise ValueError("实验节点或冻结计划不符")
+        current = _tree(root, config).node(expected)
+        if (not current or any(current.get("gates", {}).get(gate, {}).get("ok") is not True
+                               for gate in GATES if gate != "formal")):
+            raise ValueError("未取得该节点全部执行前批准")
+        hashes = _manifest_hashes(plan, prepared_root(config, root))
+        if hashes != receipt.get("data_manifest_hashes"):
+            raise ValueError("输入清单版本已改变")
+        for path in hashes:
+            base = Path(path)
+            if base.is_symlink() or (base / "data_manifest.json").is_symlink():
+                raise ValueError("输入清单路径无效")
+            manifest = Manifest(base)
+            for entry in manifest.data["entries"]:
+                if entry.get("path"):
+                    manifest_file(base, manifest.root, entry["path"])
+            if not manifest.verify()["ok"]:
+                raise ValueError("已登记文件缺失或哈希变化")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        reason = f"正式执行前无法确认原始节点或数据：{exc}"
+        marker = root / "formal_recovery_hold.json"
+        if not marker.exists():
+            write_json(marker, {"node": expected, "reason": clean(reason, 600)})
+        raise ExecutionContractError(reason) from exc
+    if jobs.cancel_requested(root):
+        raise InterruptedError("任务已请求停止")
+    return expected
+
+
 def formal_data_failure(project: Path, plan: dict, config: Any, run_dir: Path,
                         accepted_dir: Path, output_dir: Path, node: str | None) -> str:
     """Recheck data in the full run before promotion. Keep evidence outside the sandbox."""
@@ -1015,10 +1077,10 @@ def validate_workspace(workspace: Path, *, timeout: int = 180, plan: dict | None
             report, stopped, errors = inspect_reports(project, sandbox.workdir, plan, full=False)
             if stopped:
                 from researchclaw.pipeline.activity import clean
-                source, raw, _ = report
+                source, raw, structured = report
                 (output / "validation_stop.json").write_bytes(raw)
                 refusal = {"source": source, "reason": clean(stopped, 2000),
-                           "sha256": hashlib.sha256(raw).hexdigest()}
+                           "sha256": hashlib.sha256(raw).hexdigest(), "ambiguous": structured is None}
                 failure = ("试跑报告准入条件未通过，禁止用占位值、削弱判据或打印指标修复。"
                            "核对全量与试跑范围、读取接口及计算依据。" + source + "：" + refusal["reason"])
             elif errors:
@@ -1037,9 +1099,14 @@ def validate_workspace(workspace: Path, *, timeout: int = 180, plan: dict | None
                 (output / "validation_result.json").write_bytes(raw)
         except (ValueError, OSError, RecursionError) as exc:
             failure = f"验收结果格式无效：{exc}"
+    if result.timed_out and not refusal:
+        failure = (f"RC_VALIDATION 试跑在 {min(timeout, exp.time_budget_sec)} 秒达到时限。"
+                   f"正式实验预算为 {exp.time_budget_sec} 秒。只优化计算路径和试跑规模，"
+                   "不能移除对照、消融、指标、停止条件或改变全量准入检查的数据范围。")
     if refusal and on_refusal is not None:
         on_refusal(refusal, raw)
     write_json(output / "execution.json", {"returncode": result.returncode,
+        "timed_out": bool(result.timed_out), "timeout_sec": min(timeout, exp.time_budget_sec),
         "stdout": result.stdout, "stderr": result.stderr, "metrics": result.metrics,
         "failure": failure, **({"validation_stop": refusal} if refusal else {}),
         **({"result_sha256": report_hash} if report_hash else {})})
@@ -1504,6 +1571,7 @@ def refine_with_opencode(stage_dir: Path, run_dir: Path, config: Any, llm: Any) 
             remaining = int(limit - (time.monotonic() - started))
             if remaining <= 0:
                 raise ExecutionContractError("本轮优化已到总时间预算，保留原已验收实现")
+            verify_formal_inputs(run_dir, config, plan, candidate, node=node)
             sandbox = create_sandbox(config.experiment, candidate / "sandbox")
             rerun = sandbox.run_project(experiment, timeout_sec=min(config.experiment.time_budget_sec, remaining))
             rerun, failure, _ = accept_formal_result(

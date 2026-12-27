@@ -135,7 +135,8 @@ def seal(root, stage_dir, stop, raw, files, plan, manifest_hashes, llm):
         "files": workspace_view(files),
         "interfaces": interfaces,
         "report_path": stop["source"],
-        "report": json.loads(raw),
+        "report": None if stop.get("ambiguous") else json.loads(raw),
+        "ambiguous": bool(stop.get("ambiguous")),
         "report_hash": stop["sha256"],
     }
     binding = {
@@ -179,7 +180,9 @@ def _complete(root, row, llm):
     if path.exists():
         reply = read_json(path)
     else:
-        if len(json.dumps(request, ensure_ascii=False, indent=1).encode()) > 800_000:
+        if request.get("ambiguous"):
+            reply = {"action": "hold", "cause": "报告含停止信号与无效字段，保存原始字节，不能将歧义改判为技术修复"}
+        elif len(json.dumps(request, ensure_ascii=False, indent=1).encode()) > 800_000:
             reply = {
                 "action": "hold",
                 "cause": "完整判据与试跑记录超过单次复核容量，保留证据，禁止截断后授权",

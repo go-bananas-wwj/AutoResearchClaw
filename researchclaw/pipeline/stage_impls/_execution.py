@@ -424,9 +424,10 @@ def _execute_experiment_run(
 
     if mode in ("sandbox", "docker"):
         if config.experiment.execution_check.enabled:
-            from researchclaw.pipeline.execution_contract import verify_accepted_code, ExecutionContractError
+            from researchclaw.pipeline.execution_contract import verify_accepted_code, verify_formal_inputs, ExecutionContractError
             try:
                 accepted_plan = verify_accepted_code(Path(exp_dir_path), run_dir)
+                accepted_node = verify_formal_inputs(run_dir, config, accepted_plan, Path(exp_dir_path).parent)
             except (ExecutionContractError, OSError, ValueError, TypeError) as exc:
                 return StageResult(stage=Stage.EXPERIMENT_RUN, status=StageStatus.FAILED,
                                    artifacts=(), evidence_refs=(), error=str(exc))
@@ -447,6 +448,9 @@ def _execute_experiment_run(
             _formal_node = json.loads((Path(exp_dir_path).parent / "execution_acceptance.json").read_text()).get("node")
         except (OSError, ValueError, TypeError):
             pass
+        if config.experiment.execution_check.enabled and _formal_node != accepted_node:
+            return StageResult(stage=Stage.EXPERIMENT_RUN, status=StageStatus.FAILED, artifacts=(),
+                               evidence_refs=(), error="启动前正式节点发生变化")
         if (run_dir / "replication.json").exists():
             from researchclaw.research_loop.fixed_execution import authorize_once
             authorize_once(run_dir, _formal_node)
@@ -753,7 +757,6 @@ def _registered_candidate(*, files, workspace, stage_dir, run_dir, config, llm, 
     """The linear co-pilot path must authorize a candidate before its first full execution."""
     from researchclaw.experiment.factory import create_sandbox
     from researchclaw.pipeline import execution_contract as contract
-    from researchclaw.pipeline.experiment_prep import prepared_root
     from researchclaw.pipeline.experiment_tree import primary_value
     from researchclaw.pipeline.result_checks import scientific_stop
     from researchclaw.pipeline.validation_review import ValidationHold
@@ -771,10 +774,9 @@ def _registered_candidate(*, files, workspace, stage_dir, run_dir, config, llm, 
     accepted.mkdir(exist_ok=True)
     node = contract.accept_final_code(files, plan, config, run_dir, accepted, llm, workspace=workspace,
                                       tree_parent=(tree.best() or {}).get("node"), tree_action="improve", stage=13)
-    receipt = json.loads((accepted / "execution_acceptance.json").read_text())
-    if (receipt.get("node") != node or contract.verify_accepted_code(workspace, run_dir, accepted_dir=accepted) != plan
-            or receipt.get("data_manifest_hashes") != contract._manifest_hashes(plan, prepared_root(config, run_dir))):
+    if contract.verify_accepted_code(workspace, run_dir, accepted_dir=accepted) != plan:
         raise contract.ExecutionContractError("候选代码或输入与验收记录不符")
+    contract.verify_formal_inputs(run_dir, config, plan, accepted, node=node)
     record.update(node=node, method_accepted=True)
     require_active()
     exp = config.experiment
