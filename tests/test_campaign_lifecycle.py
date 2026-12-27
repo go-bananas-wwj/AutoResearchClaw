@@ -482,6 +482,16 @@ def test_two_delegations_recover_without_reselection_or_resampling(
     assert aggregate["campaigns"]==2 and aggregate["verified_manuscripts"]==1
     assert aggregate["states"]=={"verified_delivery":1,"scientific_stop":1}
     assert aggregate["delivery_time"]["count"]==1
+    assert read_json(delivered / "paper_manifest.json")["execution_sha256"]
+    # A delivered PDF is not a substitute for the validation result that allowed the experiment to run.
+    dry = run / "stage-10/experiment/.rc-validation/validation_result.json"
+    saved = dry.read_bytes()
+    write_json(dry, {"checks":{"independent":{"passed":False}}, "score":1})
+    with pytest.raises(ValueError):
+        verify(owner)
+    assert summarize(artifacts)["verified_manuscripts"] == 0
+    dry.write_bytes(saved)
+    assert verify(owner)["state"] == "completed"
     # Crash after final checkpoint, before child.main persists the outcome.
     # Recover the verified files in place, even with no further restart budget.
     jobs.update_job(run,state="running",pid=8921,finished_at=None)

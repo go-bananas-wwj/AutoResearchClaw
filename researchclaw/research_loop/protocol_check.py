@@ -74,6 +74,9 @@ def _execution(run_dir: Path, config: Any, node: dict, plan: dict) -> tuple[list
     else:
         raise ValueError("无法确定最佳节点对应的正式运行目录")
     code = _object(accepted / "execution_acceptance.json")
+    if plan.get("result_contract"):
+        if contract.verify_accepted_code(accepted / "experiment", run_dir) != plan:
+            raise ValueError("送审候选的试跑凭据或冻结计划不符")
     method = _object(accepted / "method_acceptance.json")
     data = _object(formal / "formal_data_receipts.json")
     plan_hash = contract.digest(plan)

@@ -41,6 +41,67 @@ def _sha(path: Path) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
+def _execution_binding(run_dir: Path) -> str | None:
+    """Bind delivery to the actual admitted ancestors. Read the source receipts again on verification."""
+    import re
+    import yaml
+    from researchclaw.pipeline.execution_contract import verify_accepted_code, digest as content_hash
+    from researchclaw.pipeline.experiment_tree import ExperimentTree, GATES
+    from researchclaw.pipeline.result_checks import VERSION
+    from researchclaw.worker import review_state
+
+    source = run_dir / "stage-09"
+    path = source / "exp_plan.yaml"
+    try:
+        plan = yaml.safe_load(path.read_text()) if path.is_file() else None
+    except yaml.YAMLError as exc:
+        raise ValueError("交付所依据的实施计划无法解析") from exc
+    proposal = read_json(source / "data_plan.json", {})
+    first = read_json(run_dir / "stage-10/execution_acceptance.json", {})
+    registered = (isinstance(plan, dict) and plan.get("result_contract")
+                  or isinstance(proposal, dict) and proposal.get("review_scope") == "acquisition_v3"
+                  or isinstance(first, dict) and "validation_hashes" in first)
+    if not registered:
+        return None
+    if (not isinstance(plan, dict) or plan.get("result_contract") != VERSION
+            or review_state.disposition(run_dir, 23)):
+        raise ValueError("存在未核实的准入记录或缺少冻结的结果契约")
+    best = read_json(run_dir / "experiment_tree/best.json", {})
+    tree = ExperimentTree(run_dir, best.get("direction"))
+    if not best or tree.best() != best:
+        raise ValueError("正式结果不完整或已触发停止，不能交付")
+    current = best["node"]
+    chain = {}
+    while current:
+        row = tree.node(current)
+        if (not row or current in chain or not tree.eligible_result(row)
+                or not all(row["gates"].get(k, {}).get("ok") is True for k in GATES)):
+            raise ValueError("正式实验来源链不完整")
+        if row["stage"] == 10:
+            accepted, measured = run_dir / "stage-10", run_dir / "stage-12"
+        elif row["stage"] == 13 and re.fullmatch(r"round-[1-9]\d*", row["action"]):
+            n = int(row["action"].split("-")[1])
+            accepted = measured = run_dir / "research_loop" / "rounds" / f"round-{n:02d}"
+        else:
+            raise ValueError("无法定位正式实验的验收记录")
+        execution = read_json(accepted / "execution_acceptance.json", {})
+        method = read_json(accepted / "method_acceptance.json", {})
+        data = read_json(measured / "formal_data_receipts.json", {})
+        if (not all(isinstance(r, dict) and r.get("ok") is True and r.get("plan_hash") == content_hash(plan)
+                    for r in (execution, method, data))
+                or execution.get("node") != current or data.get("node") != current
+                or method.get("code_hash") != execution.get("code_hash")
+                or method.get("source_hash") != execution.get("source_hash")
+                or data.get("data_manifest_hashes") != execution.get("data_manifest_hashes")
+                or verify_accepted_code(accepted / "experiment", run_dir) != plan):
+            raise ValueError("正式结果缺少相符的代码、试跑或数据证据")
+        chain[current] = content_hash([row["commit"], row["results_sha256"], execution, method, data])
+        current = row.get("parent")
+    if not isinstance(first, dict) or first.get("node") not in chain:
+        raise ValueError("最佳结果与起始批准的实验不相连")
+    return content_hash([best, chain])
+
+
 def _manifest(run_dir: Path) -> dict[str, Any]:
     root = run_dir / "stage-22"
     files = {name: _sha(root / name) for name in _MANUSCRIPTS}
@@ -48,7 +109,9 @@ def _manifest(run_dir: Path) -> dict[str, Any]:
         for path in sorted((root / folder).rglob("*")):
             if path.is_file():
                 files[path.relative_to(root).as_posix()] = _sha(path)
-    return {"paper_status_sha256": digest(reviewed_status(run_dir)), "files": files}
+    binding = _execution_binding(run_dir)
+    return {"paper_status_sha256": digest(reviewed_status(run_dir)), "files": files,
+            **({"execution_sha256": binding} if binding else {})}
 
 
 def stage_reviewed(run_dir: Path, stage_dir: Path) -> StageResult:
