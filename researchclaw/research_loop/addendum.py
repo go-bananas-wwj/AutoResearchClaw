@@ -86,7 +86,8 @@ def _review(data: dict, code: str, results: dict) -> None:
         raise ValueError("补证审查遗漏要求")
 
 
-def _original_review(run: Path, receipt: dict, best: dict) -> str:
+def _original_review(run: Path, receipt: dict, best: dict, *,
+                     current_review: tuple[str, dict] | None = None) -> str:
     from researchclaw.research_loop import protocol_check
 
     key = receipt.get("input_hash")
@@ -97,12 +98,28 @@ def _original_review(run: Path, receipt: dict, best: dict) -> str:
     payload = _read(run, f"{base}/evidence.json")
     reply = {k: check.get(k) for k in ("verdict", "assessment", "checks")}
     if (check.get("verdict") != "revise" or payload.get("best") != best
-            or fingerprint([protocol_check.SYSTEM, receipt["model"], payload]) != key
+            or {"addendum", "processing", "corrigendum"}.intersection(payload)
+            or protocol_check.review_key(payload, receipt["model"]) != key
             or any(check.get(k) != receipt.get(k) for k in
                    ("input_hash", "reply_hash", "protocol_review_hash", "node", "results_sha256"))
             or check.get("protocol_review_hash") != payload["protocol_review"]["input_hash"]
             or fingerprint(reply) != check["reply_hash"] or protocol_check.validate(reply, payload)):
         raise ValueError("补证与原始独立复核不一致")
+    # Only the authenticated original can tell us if the audit preceded the
+    # review or was commissioned later. Never drop a disputed audit on mismatch.
+    if current_review is not None:
+        model, current = current_review
+        if "diagnostic" not in payload:
+            current = {k: v for k, v in current.items() if k != "diagnostic"}
+        if protocol_check.review_key(current, model) != key:
+            raise ValueError("补证材料对应的原始复核证据已变化")
+    else:
+        # A stop introduced after authorization still blocks publication and
+        # standalone readers. Only a previously bound audit must match exactly.
+        diagnostic = protocol_check._diagnostic_view(run, best)
+        if "diagnostic" in payload and (
+                diagnostic is None or fingerprint(diagnostic) != fingerprint(payload["diagnostic"])):
+            raise ValueError("补证对应的原始诊断证据已变化")
     if set(receipt["requirements"]) != {r["id"] for r in check["checks"] if r["status"] == "revise"}:
         raise ValueError("补证要求必须逐项覆盖原始独立复核未通过项")
     return f"{base}/check.json"
@@ -185,7 +202,8 @@ def _data(run: Path, best: dict, data: dict, formal: dict, manifests: dict) -> N
         raise ValueError("补证未实际读取原始结果或已登记数据")
 
 
-def load_verified(run_dir: Path, best: dict | None) -> dict | None:
+def load_verified(run_dir: Path, best: dict | None, *,
+                  current_review: tuple[str, dict] | None = None) -> dict | None:
     """Return evidence and immutable provenance only; absent receipts add no context."""
     node = (best or {}).get("node")
     if not isinstance(node, str) or not re.fullmatch(r"n\d+", node):
@@ -215,7 +233,7 @@ def load_verified(run_dir: Path, best: dict | None) -> dict | None:
         results = _strict_result_object(contents["supplemental_results.json"])
         validate_results(results, receipt["requirements"], best["metric_key"])
         _review(_strict_result_object(contents["review.json"]), code, results)
-        original = _original_review(run_dir, receipt, best)
+        original = _original_review(run_dir, receipt, best, current_review=current_review)
         formal, manifests, expected = input_bindings(run_dir, receipt, best, tree.node(node), original)
         if receipt["inputs"] != expected:
             raise ValueError("补证输入与正式运行时的文件哈希不符")

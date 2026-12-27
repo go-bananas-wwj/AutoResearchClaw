@@ -163,12 +163,10 @@ def _sources(run: Path, meta: dict, formal: dict, manifests: dict, base: Path) -
 def _context(run: Path, config: Any, receipt: dict) -> tuple[dict, dict, dict]:
     if not isinstance(receipt, dict) or receipt.get("verdict") != "revise":
         raise ValueError("只有待补证的正式独立复核可以发起补证")
-    payload = protocol_check.materials(run, config, include_supplements=False)
+    payload = protocol_check.materials(run, config, include_supplements=False, include_diagnostic=True)
     best = payload["best"]
     tree = contract._tree(run, config)
     node = tree.node(best["node"])
-    if fingerprint([protocol_check.SYSTEM, config.llm.primary_model, payload]) != receipt.get("input_hash"):
-        raise ValueError("补证目标与当前有效复核证据不一致")
     unresolved = {r["id"]: {"finding": r["finding"], "test": r["test"], "requirement": payload["requirements"][r["id"]]}
                   for r in receipt["checks"] if r["status"] == "revise"}
     if not unresolved:
@@ -177,7 +175,7 @@ def _context(run: Path, config: Any, receipt: dict) -> tuple[dict, dict, dict]:
     meta = {k: receipt[k] for k in ("input_hash", "reply_hash", "protocol_review_hash", "node", "results_sha256")}
     meta.update(model=config.llm.primary_model, requirements=list(unresolved), commit=best["commit"],
                 formal_code_hash=execution["code_hash"], plan_hash=execution["plan_hash"])
-    review_file = addendum._original_review(run, meta, best)
+    review_file = addendum._original_review(run, meta, best, current_review=(config.llm.primary_model, payload))
     if read_json(run / review_file) != receipt:
         raise ValueError("补证请求与宿主保存的独立复核原件不一致")
     formal, manifests, meta["inputs"] = addendum.input_bindings(run, meta, best, node, review_file)

@@ -87,6 +87,101 @@ def test_supplement_binds_accepted_sources_without_changing_winner(project, monk
     assert (p.run / p.best["results_path"]).read_bytes() != (p.root / "supplemental_results.json").read_bytes()
 
 
+@pytest.fixture
+def audit(project, monkeypatch):
+    """Stand in for the independent audit sandbox at its verified receipt boundary."""
+    from researchclaw.research_loop import diagnostic
+
+    path = project.run / "research_loop/diagnostics/round-01/receipt.json"
+    monkeypatch.setattr(diagnostic, "load_verified", lambda run, best: read_json(path))
+
+    def record(**updates):
+        write_json(path, {"round": 1, "ok": True, "verdict": "proceed", "assessment": "checked",
+                          "summary": {"gates_passed": True}, "hashes": {"source": "original"}, **updates})
+        return path
+
+    return record
+
+
+@pytest.mark.parametrize("audit_first", [True, False])
+def test_supplement_binds_the_actual_review_in_either_audit_order(project, audit, monkeypatch, audit_first):
+    if audit_first:
+        audit()
+    p = _prepare(project, monkeypatch)
+    original_path = p.run / "research_loop/protocol_checks" / p.receipt["input_hash"] / "evidence.json"
+    original = read_json(original_path)
+    assert ("diagnostic" in original) is audit_first
+    if not audit_first:
+        audit()
+    saved = p.execute()
+    assert p.execute() == saved and len(p.prompts) == len(p.review_inputs) == 1
+    assert saved["input_hash"] == p.receipt["input_hash"]
+    assert addendum.load_verified(p.run, p.best)["input_hash"] == p.receipt["input_hash"]
+
+    def recheck(client, system, payload, **kwargs):
+        assert payload["diagnostic"]["hashes"] == {"source": "original"}
+        assert payload["evidence"]["A1"]["values"] == {"count": 8}
+        accepted = reply()
+        accepted["checks"][1]["evidence"].append("A1")
+        return accepted
+
+    monkeypatch.setattr(protocol_check, "ask_json", recheck)
+    after = protocol_check.review(p.run, p.config)
+    assert after["verdict"] == "proceed" and after["input_hash"] != p.receipt["input_hash"]
+    assert read_json(original_path) == original and p.tree.best() == p.best
+
+
+@pytest.mark.parametrize("fault", ["missing", "hash", "summary", "stop", "archived"])
+def test_bound_audit_cannot_be_omitted_or_replaced(project, audit, monkeypatch, fault):
+    path = audit()
+    p = _prepare(project, monkeypatch)
+    p.execute()
+    if fault == "missing":
+        path.unlink()
+    elif fault == "hash":
+        audit(hashes={"source": "different"})
+    elif fault == "summary":
+        audit(summary={"gates_passed": True, "new": 1})
+    elif fault == "stop":
+        audit(verdict="stop")
+    else:
+        original = p.run / "research_loop/protocol_checks" / p.receipt["input_hash"] / "evidence.json"
+        evidence = read_json(original)
+        del evidence["diagnostic"]
+        write_json(original, evidence)
+    with pytest.raises(ValueError):
+        p.execute()
+    with pytest.raises(ValueError):
+        addendum.load_verified(p.run, p.best)
+    with pytest.raises(ValueError):
+        protocol_check.materials(p.run, p.config)
+    assert len(p.prompts) == len(p.review_inputs) == 1
+
+
+def test_later_stop_blocks_supplement_before_execution(project, audit, monkeypatch):
+    p = _prepare(project, monkeypatch)
+    audit(verdict="stop")
+    with pytest.raises(ValueError, match="诊断"):
+        p.execute()
+    assert not p.prompts and not (p.root / "receipt.json").exists()
+
+
+def test_stop_arriving_during_supplement_review_prevents_publication(project, audit, monkeypatch):
+    p = _prepare(project, monkeypatch)
+    audit()
+    original_review = supplement._review
+
+    def review(*args):
+        checked = original_review(*args)
+        audit(verdict="stop")
+        return checked
+
+    monkeypatch.setattr(supplement, "_review", review)
+    with pytest.raises(ValueError, match="诊断"):
+        p.execute()
+    assert len(p.review_inputs) == 1 and not (p.root / "receipt.json").exists()
+
+
 def test_supplement_can_read_original_manifest_raw_metadata_and_prepared_inputs(project, monkeypatch):
     p = project
     base = Path(p.config.experiment.execution_check.data_base)
