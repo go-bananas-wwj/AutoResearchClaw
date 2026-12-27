@@ -8,7 +8,7 @@ import json
 import threading
 from pathlib import Path
 
-from .service import IdeationService
+from .service import IdeationService, choice_request_hash, choice_response_hash, reference_aliases, write_choice_text
 from .store import SessionError, fingerprint, now
 
 
@@ -63,23 +63,71 @@ class NoViableChoice(SessionError):
     pass
 
 
-def _saved_decline(service, data):
-    """A crashed selector must not vote again on a pool it already rejected."""
+def _saved_choice(service, data, materials_hash):
+    """Recover the last complete selection after a crash before the decision was saved."""
+    from .cards import _extract_json
+
     records = data.get("usage") or []
-    if not records or records[-1].get("stage") != "paper_choice" or records[-1].get("status") != "returned":
+    entry = records[-1] if records else {}
+    if entry.get("stage") != "paper_choice" or entry.get("status") not in ("pending", "returned"):
         return None
-    call_id = records[-1]["call_id"]
-    if not call_id.isalnum():
-        return None
+    call_id = entry.get("call_id")
+    if not isinstance(call_id, str) or not call_id.isalnum():
+        raise SessionError("委托选题调用编号无效")
     path = service.store.directory(data["session_id"]) / "model_outputs" / (
         f"r{data['revision']}-{call_id}-paper_choice.txt")
-    try:
-        result = json.loads(path.read_text())
-    except (OSError, ValueError):
+    receipt = path.with_suffix(".choice.json")
+    if path.is_symlink() or receipt.is_symlink() or path.parent.is_symlink():
+        raise SessionError("委托选题记录路径无效")
+    revision = entry.get("choice_revision", data["revision"])
+    if type(revision) is not int or revision != data["revision"]:
+        if type(revision) is int and revision < data["revision"] and not path.exists() and not receipt.exists():
+            return None  # A new revision may have its own vote.
+        raise SessionError("委托选题记录版本不符")
+    pending = entry["status"] == "pending"
+    if pending and not receipt.exists() and not path.exists():
+        return None  # No complete reply was ever committed.
+    if "choice_revision" not in entry:
+        # Historical records can veto a pool but cannot authorize a positive vote.
+        if receipt.exists() or "choice_request_hash" in entry:
+            raise SessionError("委托选题记录缺少版本")
+        if pending or not path.exists():
+            return None
+        try:
+            result = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(result, dict) and result.get("card_id") == "" and result.get("comparison"):
+            return result, None
+        raise SessionError("旧版选题回复缺少原始请求凭证，不能确认或重新选择")
+    if entry.get("choice_truncated") is True and "choice_response_hash" not in entry and not path.exists():
         return None
-    if isinstance(result, dict) and result.get("card_id") == "" and result.get("comparison"):
-        return result
-    return None
+    try:
+        committed = json.loads(receipt.read_text(encoding="utf-8"))
+        saved, content, usage = committed["payload"], committed["content"], committed["usage"]
+        aliased, restore = reference_aliases(saved)
+        prompt = json.dumps(aliased, ensure_ascii=False)
+        key = choice_request_hash(data, entry, saved, prompt)
+        # Retry instructions belong to the original request, not to the scientific materials.
+        operational = {"available_data_tools", "feedback_on_output", "output_feedback", "json_validation_feedback"}
+        expected = entry
+        if pending:
+            fields = ("model", "prompt_tokens", "completion_tokens", "choice_response_hash")
+            expected = {**entry, "status": "returned", **{k: usage[k] for k in fields}}
+        if (not isinstance(saved, dict) or not isinstance(content, str) or key != entry["choice_request_hash"]
+                or usage != expected or choice_response_hash(usage, content) != usage["choice_response_hash"]
+                or ((not pending or path.exists()) and path.read_bytes().decode("utf-8") != content)
+                or fingerprint({k: v for k, v in saved.items() if k not in operational}) != materials_hash):
+            raise ValueError
+        result = restore(_extract_json(content)), fingerprint(saved["available_data_tools"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SessionError("委托选题请求、模板、材料或回复无法核验，不能确认或重新选择") from exc
+    if pending:
+        if not path.exists():
+            write_choice_text(path, content)
+        entry.update(expected)
+        service.store.save(data)
+    return result
 
 
 def choose(service, data):
@@ -106,8 +154,13 @@ def choose(service, data):
             if record.get("input_hash") != expected or record["result"]["card_id"] not in {c["card_id"] for c in cards}:
                 raise SessionError("已选方案材料发生变化，不得在同一确认版本重新选择")
             return record
-    for _ in range(3):
-        result = _saved_decline(service, data) or service._json(data, threading.Event(), "paper_choice", payload)
+    saved = _saved_choice(service, data, digest)
+    for attempt in range(3):
+        if attempt == 0 and saved is not None:
+            result, tools_hash = saved
+        else:
+            result = service._json(data, threading.Event(), "paper_choice", payload)
+            tools_hash = fingerprint(payload["available_data_tools"])
         if not isinstance(result, dict):
             continue
         if result.get("card_id") == "" and result.get("comparison"):
@@ -118,7 +171,7 @@ def choose(service, data):
                 and all(isinstance(result.get(k), str) and result[k].strip() for k in fields)):
             receipt = {"type": "delegated_choice", "at": now(), "revision": data["revision"],
                        "binding": "materials_v1", "input_hash": digest,
-                       "tools_hash": fingerprint(payload["available_data_tools"]), "result": result}
+                       "tools_hash": tools_hash, "result": result}
             data["reviews"].append(receipt)
             service.store.save(data)
             return receipt

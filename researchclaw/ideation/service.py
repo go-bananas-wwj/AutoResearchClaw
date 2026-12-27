@@ -113,6 +113,23 @@ def reference_aliases(payload):
     return convert(payload), lambda result: convert(result, True)
 
 
+def choice_request_hash(data, entry, payload, prompt):
+    """Bind the selector's exact wire input and the IDs behind its local aliases."""
+    return fingerprint(["paper_choice_v1", data["session_id"], data["revision"], entry["call_id"],
+                        PROMPTS["paper_choice"], payload, prompt, entry["output_budget"]])
+
+
+def choice_response_hash(entry, content):
+    return fingerprint([entry["choice_request_hash"], content, entry["model"],
+                        entry["prompt_tokens"], entry["completion_tokens"]])
+
+
+def write_choice_text(path, content):
+    temporary = path.with_suffix(".txt.tmp")
+    temporary.write_text(content, encoding="utf-8")
+    temporary.replace(path)
+
+
 def passages(paper_id: str, document: dict[str, Any]) -> list[dict[str, str]]:
     output = []
     for page in document["pages"]:
@@ -270,6 +287,11 @@ class IdeationService:
                  "prompt_hash": fingerprint(PROMPTS[stage])[:16], "output_budget": output_budget,
                  "paper_ids": sorted(paper_ids) if isolated else [], "input_bytes": len((PROMPTS[stage] + prompt).encode()),
                  "context_limit_tokens": self._context_capacity()}
+        output_dir = self.store.directory(data["session_id"]) / "model_outputs"
+        output = output_dir / f"r{data['revision']}-{entry['call_id']}-{stage}.txt"
+        if stage == "paper_choice":
+            entry.update(choice_revision=data["revision"],
+                         choice_request_hash=choice_request_hash(data, entry, original_payload, prompt))
         data["usage"].append(entry)
         self.store.save(data)
         response = None
@@ -290,26 +312,38 @@ class IdeationService:
                     raise
                 entry["failure"] = "incomplete_completion"
         finally:
-            stream.finish(response)
             # Failed/cancelled/truncated calls also retain their reservation and usage.
             entry.update({"status": "returned" if response is not None else "failed",
                 "model": getattr(response, "model", self.config.llm.primary_model),
                 "prompt_tokens": getattr(response, "prompt_tokens", 0),
                 "completion_tokens": getattr(response, "completion_tokens", 0)})
+            complete = (response is not None and not getattr(response, "truncated", False)
+                        and getattr(response, "finish_reason", "") != "length")
+            if stage == "paper_choice" and response is not None and not complete:
+                entry["choice_truncated"] = True
+            if stage == "paper_choice" and complete:
+                # The request was bound before sending. Commit one complete response
+                # before updating either the public output or the session's usage log.
+                from researchclaw.research_loop.common import write_json
+                entry["choice_response_hash"] = choice_response_hash(entry, response.content)
+                write_json(output.with_suffix(".choice.json"), {
+                    "payload": original_payload, "content": response.content, "usage": entry})
+                write_choice_text(output, response.content)
+            stream.finish(response)
             if event.is_set():
                 data["status"] = "stopping"
             self.store.save(data)
         self._check(data, event)
-        if response is None or getattr(response, "truncated", False) or getattr(response, "finish_reason", "") == "length":
+        if not complete:
             if not _format_attempt:
                 return self._json(data, event, stage, {**original_payload,
                     "output_feedback": "上次输出被截断，本次输出上限已扩大；请按结构完整且简洁地返回。"},
                     _format_attempt=1, _output_scale=2)
             raise WorkflowFailure(f"{stage} 扩大输出上限后仍被截断，未接受不完整内容。", "technical", "model_truncated")
         from researchclaw.ideation.cards import _extract_json
-        output_dir = self.store.directory(data["session_id"]) / "model_outputs"
-        output_dir.mkdir(exist_ok=True)
-        (output_dir / f"r{data['revision']}-{entry['call_id']}-{stage}.txt").write_text(response.content)
+        if stage != "paper_choice":
+            output_dir.mkdir(exist_ok=True)
+            output.write_text(response.content, encoding="utf-8")
         try:
             if stage == "summarize":
                 result, repaired = summary_json(response.content)

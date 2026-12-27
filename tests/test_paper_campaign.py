@@ -1,4 +1,5 @@
 import asyncio
+import json
 import threading
 from types import SimpleNamespace
 
@@ -196,6 +197,117 @@ def test_completed_decline_is_not_revoted(survey, monkeypatch):
     monkeypatch.setattr(service, '_json', lambda *args: pytest.fail("do not resample a veto"))
     with pytest.raises(NoViableChoice, match="no independent data"):
         choose(service, data)
+
+
+def test_bound_decline_is_not_revoted(survey, monkeypatch):
+    from researchclaw.ideation.campaign import NoViableChoice
+
+    service, data = survey
+    service.llm = SimpleNamespace(chat=lambda *a, **kw: SimpleNamespace(
+        content='{"card_id":"","comparison":"no independent data"}', finish_reason="stop"))
+    with pytest.raises(NoViableChoice, match="no independent data"):
+        choose(service, data)
+    monkeypatch.setattr(service, "_json", lambda *a: pytest.fail("must not resample a veto"))
+    with pytest.raises(NoViableChoice, match="no independent data"):
+        choose(service, service.snapshot(data["session_id"]))
+
+
+def _interrupted_choice(survey, monkeypatch, *, retry=False, before_usage=False):
+    """Lose the selector after the service committed its paid response."""
+    service, data = survey
+    data["cards"].append({"card_id": "r1-spark-2", "selection_ready": True})
+    data["synthesis"] = {"paper_id": "source-1"}
+    choice = dict(card_id="r1-spark-1", comparison="first", metric_key="score", direction="maximize",
+                  validation="held out", risks="sampling")
+    calls = []
+
+    def chat(messages, **kwargs):
+        payload = json.loads(messages[0]["content"])
+        assert payload["synthesis"]["paper_id"] == "P1"
+        calls.append(payload)
+        if retry and len(calls) == 1:
+            return SimpleNamespace(content="incomplete", finish_reason="length")
+        return SimpleNamespace(content=json.dumps(choice), finish_reason="stop")
+
+    save = service.store.save
+
+    def crash(record):
+        if before_usage and record["usage"][-1].get("choice_response_hash"):
+            raise InterruptedError
+        if any(item.get("type") == "delegated_choice" for item in record["reviews"]):
+            raise InterruptedError
+        save(record)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(service, "llm", SimpleNamespace(chat=chat))
+        interrupted.setattr(service.store, "save", crash)
+        with pytest.raises(InterruptedError):
+            choose(service, data)
+    recovered = IdeationService(service.store.root, service.config, recover=False)
+    monkeypatch.setattr(recovered, "_json", lambda *a: pytest.fail("must not vote again"))
+    fresh = recovered.snapshot(data["session_id"])
+    assert len(calls) == len(fresh["usage"]) == 1 + int(retry)
+    assert not fresh["reviews"]
+    return recovered, fresh, choice, calls[-1]
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("before_usage", [False, True])
+def test_completed_selection_survives_crash_and_tool_documentation_change(survey, monkeypatch, retry, before_usage):
+    from researchclaw.data_acquisition.sources import REGISTRY
+    from researchclaw.ideation.store import fingerprint
+
+    service, data, choice, request = _interrupted_choice(survey, monkeypatch, retry=retry, before_usage=before_usage)
+    assert data["usage"][-1]["status"] == ("pending" if before_usage else "returned")
+    if before_usage and retry:
+        # The atomic call receipt may even precede the public text copy.
+        next((service.store.directory(data["session_id"]) / "model_outputs").glob("*.txt")).unlink()
+    assert ("output_feedback" in request) == retry
+    monkeypatch.setitem(REGISTRY, "extra", SimpleNamespace(describe="new tool"))
+    receipt = choose(service, data)
+    assert receipt["result"] == choice
+    assert receipt["tools_hash"] == fingerprint(request["available_data_tools"])
+    persisted = service.snapshot(data["session_id"])
+    assert choose(service, persisted) == receipt
+    assert persisted["reviews"] == [receipt]
+    assert persisted["usage"][-1]["status"] == "returned"
+    assert len(persisted["usage"]) == 1 + int(retry)
+
+
+@pytest.mark.parametrize("change", ["materials", "template", "request", "reply", "missing", "legacy", "revision", "usage"])
+def test_changed_selection_evidence_cannot_authorize_or_resample(survey, monkeypatch, change):
+    from researchclaw.ideation.prompts import PROMPTS
+
+    service, data, choice, _ = _interrupted_choice(survey, monkeypatch, before_usage=change == "usage")
+    entry = data["usage"][-1]
+    out = service.store.directory(data["session_id"]) / "model_outputs"
+    path = out / f"r1-{entry['call_id']}-paper_choice.txt"
+    if change == "materials":
+        data["synthesis"]["paper_id"] = "source-2"  # Same wire alias, different evidence.
+    elif change == "template":
+        monkeypatch.setitem(PROMPTS, "paper_choice", "new template")
+    elif change in ("request", "usage"):
+        request = path.with_suffix(".choice.json")
+        saved = json.loads(request.read_text())
+        if change == "usage":
+            saved["usage"]["prompt_tokens"] += 1
+        else:
+            saved["payload"]["available_data_tools"] = {}
+        request.write_text(json.dumps(saved))
+    elif change == "reply":
+        path.write_text(json.dumps({**choice, "card_id": "r1-spark-2"}))
+    elif change == "missing":
+        path.unlink()
+    elif change == "legacy":
+        path.with_suffix(".choice.json").unlink()
+        data["usage"] = [{k: entry[k] for k in ("stage", "status", "call_id")}]
+    else:
+        data["revision"] = entry["choice_revision"] = 2
+        for file in out.glob("r1-*"):
+            file.rename(file.with_name(file.name.replace("r1-", "r2-")))
+    with pytest.raises(SessionError, match="选题"):
+        choose(service, data)
+    assert not data["reviews"]
 
 
 def test_availability_only_reports_matching_authorized_products(survey, monkeypatch):
