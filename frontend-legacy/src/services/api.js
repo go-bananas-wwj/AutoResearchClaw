@@ -41,7 +41,9 @@ const API = {
   pipelineStatus() { return this.get('/pipeline/status'); },
   pipelineStages() { return this.get('/pipeline/stages'); },
   startPipeline(opts) { return this.post('/pipeline/start', opts); },
-  stopPipeline() { return this.post('/pipeline/stop'); },
+  stopPipeline(runId) {
+    return this.post('/pipeline/stop' + (runId == null ? '' : '?run_id=' + encodeURIComponent(runId)));
+  },
   listRuns() { return this.get('/runs'); },
   getRun(id) { return this.get(`/runs/${id}`); },
   researchWorkspace(id) { return this.get(`/runs/${id}/research-workspace`); },

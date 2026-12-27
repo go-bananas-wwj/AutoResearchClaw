@@ -174,10 +174,12 @@ const ProjectHome = {
       ? `创新点已确认 · ${phase ? phase.label : '实验实施'} · 已完成 ${completed}/15 个执行环节`
       : `Stage ${stage}/${total}`;
     const title = p.topic || this.runId || '';
-    let status = p.status || ckpt.status || 'unknown';
-    if ((status === 'unknown' || status === 'no_checkpoint') && stage >= total) status = 'completed';
+    const status = p.status || ckpt.status || 'unknown';
+    const supervising = ['running','queued','stopping'].includes(p.campaign?.state);
     const badge = this._gate
       ? `<span class="proj-badge waiting">● ${I18N.t('Waiting')}</span>`
+      : p.campaign
+        ? `<span class="proj-badge${status==='completed'?' done':''}">● ${this._esc(IdeationView.campaignLabel(p))}</span>`
       : status === 'completed'
         ? `<span class="proj-badge done">● ${I18N.t('Done')}</span>`
         : status === 'running'
@@ -194,7 +196,7 @@ const ProjectHome = {
         <span>${updated}</span>
       </div>
       <div class="proj-pbar-lg ${barCls}"><div style="width:${pct}%"></div></div>
-      ${['failed','blocked'].includes(status) && p.reason?`<p class="ideation-alert" role="alert" data-no-i18n>任务已停止：${this._esc(p.reason)}</p>`:''}`;
+      ${['failed','blocked'].includes(status) && p.reason?`<p class="ideation-alert" role="alert" data-no-i18n>${supervising?'最近一次执行未通过':'任务已停止'}：${this._esc(p.reason)}</p>`:''}`;
   },
 
   _updateHead() {
@@ -705,9 +707,12 @@ const ProjectHome = {
   },
 
   async _refreshRun() {
-    if (!this.runId || !document.getElementById('proj-root')) return;
+    const runId = this.runId;
+    if (!runId || !document.getElementById('proj-root')) return;
     try {
-      this._run = await API.getRun(this.runId);
+      const run = await API.getRun(runId);
+      if (this.runId !== runId) return;
+      this._run = run;
     } catch (e) { return; }
     // 同步 App.projects 里的项目信息（轮询可能还没刷新到）
     if (this._run.project) this.project = this._run.project;
@@ -1654,17 +1659,22 @@ const ProjectHome = {
   },
 
   async abortRun() {
-    if (!this.runId) return;
-    if (!confirm(I18N.t('Abort this run? If it is waiting at a gate, an abort response will be sent; otherwise the pipeline will be stopped.'))) return;
+    const runId = this.runId;
+    if (!runId) return;
+    const question = this.project?.campaign_id
+      ? '停止本项目及其后台委托？已提交的外部计算可能仍会产生费用。'
+      : I18N.t('Abort this run? If it is waiting at a gate, an abort response will be sent; otherwise the pipeline will be stopped.');
+    if (!confirm(question)) return;
     try {
       let w = null;
-      try { w = await API.hitlRunWaiting(this.runId); } catch (e) { w = null; }
+      try { w = await API.hitlRunWaiting(runId); } catch (e) { w = null; }
       if (w && w.waiting) {
-        await API.hitlRespond(this.runId, { action: 'abort', message: '', guidance: '' });
+        await API.hitlRespond(runId, { action: 'abort', message: '', guidance: '' });
       } else {
-        await API.stopPipeline();
+        await API.stopPipeline(runId);
       }
-      alert(I18N.t('Aborted.'));
+      if (this.runId !== runId) return;
+      alert('已请求停止。');
       this._refreshWaiting();
       this._refreshRun();
     } catch (e) {

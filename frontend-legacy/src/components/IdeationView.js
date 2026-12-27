@@ -5,7 +5,8 @@ const IdeationView = {
   phaseLabel(p) { return ({retrieval:'检索与筛选',literature_review:'待确认研究方向',reading:'原文证据核对',synthesis:'问题定位',generate:'构思创新点',audit:'检查相近研究',idea_review:'待选择创新点',handed_off:'已交接自动科研'})[p] || p; },
   statusLabel(s) { return ({pending:'待执行',running:'进行中',handoff:'正在交接科研',waiting:'等待审核',blocked:'已暂停',interrupted:'已中断',stopped:'已停止',stopping:'停止中',completed:'已完成',needs_work:'待完善',idea_ready:'可选择',validated:'审查通过'})[s] || s; },
   campaignLabel(d) {
-    return ({queued:'自动委托排队中',running:'自动委托运行中',completed:'稿件已核验',scientific_stop:'实验触发停止条件',
+    if(d.campaign?.state==='running' && d.campaign.project_state==='completed')return '正在核验交付';
+    return ({queued:'自动委托排队中',running:'自动委托运行中',stopping:'委托停止中',completed:'稿件已核验',scientific_stop:'实验触发停止条件',
       review_stopped:'独立审查决定停止',invalid_review:'审查记录待核对',verification_failed:'交付核验未通过',registration_stopped:'复验已停止',failed:'委托未完成',stopped:'委托已停止',
       awaiting_balance:'等待账户恢复',account_resume_exhausted:'账户中断',interrupted:'委托已中断',blocked:'委托已暂停',
       awaiting_new_evidence:'等待新证据',unavailable:'委托记录不可用'})[d.campaign?.state] || '后台委托';
@@ -13,11 +14,14 @@ const IdeationView = {
   campaignAction(d) {
     const c=d.campaign || {};
     if(c.state==='completed')return '可打开项目查看稿件和核验记录';
+    if(c.state==='stopping')return '已请求停止，等待当前操作结束';
     if(c.state==='awaiting_balance')return '账户恢复后可从原委托继续';
     if(c.state==='scientific_stop')return '已保留实验记录，未进入写作';
     if(c.reason && c.state!=='running')return c.reason;
     if(c.state==='queued')return '等待后台调度';
     if(c.state!=='running')return '请查看委托记录';
+    if(c.project_state==='completed')return '后台正在核对稿件和交付凭据';
+    if(c.project_state==='failed')return '当前执行未通过，后台正在检查原因';
     if(c.run_id && Number.isInteger(c.current_stage))return `正在执行阶段 ${c.current_stage}，可在项目中查看详情`;
     if(c.run_id)return Number.isInteger(c.last_completed_stage)?`已完成阶段 ${c.last_completed_stage}，可在项目中查看详情`:'已进入科研项目';
     if(d.status==='handoff')return '正在交接已选方案';
@@ -103,12 +107,14 @@ const IdeationView = {
     <p class="idea-evidence-note">${this._delegate?'提交后即可离开，进度保存在左侧调研记录中。':'系统检索并阅读全文。确认方向后，你可以从有文献依据的候选问题中选一个开展实验。'}</p></div>`; },
   _sessionHtml(d) {
     const active=['running','pending','stopping'].includes(d.status), locked=!!d.campaign_id || active || this.busy || d.status==='handoff' || !!d.run_id;
+    const canStop=d.campaign_id?['running','queued','awaiting_balance','interrupted','stopping'].includes(d.campaign?.state):active;
+    const stopping=(d.campaign_id?d.campaign?.state:d.status)==='stopping';
     return `<div class="card ideation-route-card" id="ideation-workflow" data-material-stage="workflow">${this._progressHtml(d,active)}</div>
       <div class="card ideation-brief" id="ideation-status" data-material-stage="latest-status">
       <div class="ideation-progress"><strong>最新进展</strong><span class="proj-badge">${this._esc(d.campaign_id?this.campaignLabel(d):d.run_id?'已交接自动科研':this.stateLabel(d))}</span>
-      ${(d.campaign_id?!d.run_id && ['running','queued','awaiting_balance','interrupted'].includes(d.campaign?.state):active)?`<button class="proj-btn" data-action="stop" ${d.status==='stopping'?'disabled':''}>${d.campaign_id?'停止委托':'停止调研'}</button>`:''}
+      ${canStop?`<button class="proj-btn" data-action="stop" ${stopping || this.busy?'disabled':''}>${d.campaign_id?'停止委托':'停止调研'}</button>`:''}
       ${!d.campaign_id && ['blocked','stopped','interrupted'].includes(d.status) && d.blocker?.category!=='scientific' && (!['literature_review','idea_review'].includes(d.phase) || d.download_task)?`<button class="proj-btn" data-action="resume">${d.blocker?.category==='technical'?'重试未完成的审查':'继续调研'}</button>`:''}</div>
-      ${active?`<p class="ideation-latest-operation" data-no-i18n>${this._esc(this._operationLabel(d))}</p>`:''}
+      ${active && !d.campaign_id?`<p class="ideation-latest-operation" data-no-i18n>${this._esc(this._operationLabel(d))}</p>`:''}
       ${!active && (d.missing || []).length?this._blockerHtml(d):''}
       ${!d.campaign_id && d.ideaspark_batch?.workflow==='ideas_then_neighbors_v1' && d.phase==='idea_review'?`<p>已整理 ${d.cards.length} 个可选创新点。查看相近研究的比较与待确认事项，选定后再生成具体实验方案。</p>`:''}
       ${d.campaign_id?`<p class="idea-evidence-note">委托编号 <code>${this._esc(d.campaign_id)}</code></p>`:''}
@@ -462,6 +468,7 @@ const IdeationView = {
     if(action==='scope')return this._action('scope',{direction:document.getElementById('lit-scope').value});
     if(action==='add-paper')return this._action('papers',{reference:document.getElementById('lit-reference').value});
     if(action==='regenerate')return this._action('cards',{feedback:document.getElementById('idea-feedback').value});
+    if(action==='stop' && this.data?.campaign_id && !confirm('停止本次委托及其当前项目？已提交的外部计算可能仍会产生费用。'))return;
     if(action==='resume' || action==='stop')return this._action(action,{});
   },
   async _upload(file) {

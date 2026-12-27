@@ -375,3 +375,20 @@ test('web delegation is opt-in with transparent cost and does not replace ordina
   assert.match(view._newHtml(),/启动全程委托/);
   view._delegate=false;view._delegation=null;
 });
+
+test('handoff does not remove the delegation stop control or imply manuscript delivery',()=>{
+  const d=state({status:'completed',phase:'handed_off',run_id:'rc-origin',campaign_id:'cp-test'});
+  for (const state of ['queued','running','awaiting_balance','interrupted']) {
+    const active={...d,campaign:{state,run_id:'rc-current',project_state:'failed'}};
+    assert.match(view._sessionHtml(active),/data-action="stop"[^>]*>停止委托/);
+    assert.doesNotMatch(view._statusStripHtml(active),/稿件已核验/);
+  }
+  const checking={...d,campaign:{state:'running',project_state:'completed'}};
+  assert.match(view._statusStripHtml(checking),/正在核验交付/);
+  const stopping={...d,campaign:{state:'stopping'}};
+  assert.match(view._sessionHtml(stopping),/data-action="stop"[^>]*disabled/);
+  assert.match(view._statusStripHtml(stopping),/已请求停止/);
+  for (const state of ['verification_failed','completed','stopped','scientific_stop']) {
+    assert.doesNotMatch(view._sessionHtml({...d,campaign:{state}}),/data-action="stop"/);
+  }
+});

@@ -23,3 +23,51 @@ test('manifests separate remote submissions from registered files and sample cou
   assert.doesNotMatch(files,/接单|个产品/);
   assert.match(files,/准备文件 4 个/);
 });
+
+function projectContext() {
+  const sidebar={};
+  const ctx={window:{addEventListener(){}},I18N:{t:x=>x},confirm:()=>true,alert:()=>{},
+    document:{addEventListener(){},getElementById:id=>id==='sidebar-projects'?sidebar:null}};
+  for(const source of ['services/api.js','components/IdeationView.js','components/ProjectHome.js','app.js']){
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../src',source),'utf8'),ctx);
+  }
+  vm.runInNewContext('globalThis.view=ProjectHome;globalThis.api=API;globalThis.App=window.App;',ctx);
+  return {...ctx,sidebar};
+}
+
+test('abort keeps the selected project across the asynchronous gate lookup',async()=>{
+  for (const waiting of [true,false]) {
+    const {view,api}=projectContext(),calls=[];
+    view.runId='rc-selected';
+    api.hitlRunWaiting=async id=>{
+      assert.equal(id,'rc-selected');
+      view.runId='rc-other';
+      return {waiting};
+    };
+    api.post=async (url,body)=>calls.push({url,body});
+    await view.abortRun();
+    assert.equal(calls.length,1);
+    if(waiting) {
+      assert.equal(calls[0].url,'/runs/rc-selected/hitl/respond');
+      assert.equal(calls[0].body.action,'abort');
+    } else assert.equal(calls[0].url,'/pipeline/stop?run_id=rc-selected');
+  }
+});
+
+test('last stage without a terminal state never implies completion in the heading or sidebar',()=>{
+  const {view,App,sidebar}=projectContext();
+  view.runId='rc-selected';
+  for(const status of ['unknown','no_checkpoint','failed','blocked','interrupted']){
+    view.project={id:view.runId,status,current_stage:23};
+    App.projects=[view.project];
+    App._renderSidebar();
+    assert.doesNotMatch(sidebar.innerHTML + view._headHtml(),/proj-badge done|● Done|稿件已核验/);
+  }
+  for(const [state,expected] of [['running','正在核验交付'],['verification_failed','交付核验未通过'],['completed','稿件已核验']]){
+    view.project={id:view.runId,status:state,current_stage:23,campaign:{state,project_state:'completed'}};
+    App.projects=[view.project];
+    App._renderSidebar();
+    assert.ok(sidebar.innerHTML.includes(expected));
+    assert.ok(view._headHtml().includes(expected));
+  }
+});

@@ -31,7 +31,7 @@
       // 当前项目被删/外部变化时同步头部
       if (this.currentProject && this._active === ProjectHome) {
         const p = this.projects.find(x => x.id === this.currentProject);
-        if (p) { ProjectHome.project = p; ProjectHome._updateBanner(); }
+        if (p) { ProjectHome.project = p; ProjectHome._updateHead(); ProjectHome._updateBanner(); }
       }
     },
 
@@ -48,6 +48,8 @@
         const pct = Math.max(0, Math.min(100, Math.round(100 * stage / this.totalStages)));
         const badge = p.waiting
           ? `<span class="proj-badge waiting">● ${I18N.t('Waiting')}</span>`
+          : p.campaign
+            ? `<span class="proj-badge${st==='completed'?' done':''}">● ${this._esc(IdeationView.campaignLabel(p))}</span>`
           : st === 'completed'
             ? `<span class="proj-badge done">● ${I18N.t('Done')}</span>`
             : st === 'running'
@@ -175,7 +177,6 @@
 
     /* ---------- 工具 ---------- */
 
-    // checkpoint 可能缺 status 字段（老 run）：阶段已满则按已完成展示
     _researchPhase(p) {
       const stage = Number(p.current_stage || 0);
       const phase = stage === 9 ? '实验设计' : stage <= 11 && stage >= 10 ? '方法实现'
@@ -185,11 +186,7 @@
     },
 
     _statusOf(p) {
-      const s = (p && p.status) || 'unknown';
-      if ((s === 'unknown' || s === 'no_checkpoint') && p && (p.current_stage || 0) >= this.totalStages) {
-        return 'completed';
-      }
-      return s;
+      return p?.status || 'unknown';
     },
 
     _esc(s) {
