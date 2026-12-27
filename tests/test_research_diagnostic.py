@@ -308,3 +308,51 @@ def test_docker_allows_regex_but_not_dynamic_python(monkeypatch):
         author, _ = _models(monkeypatch, code)
         result = diag.run_diagnostic(root, cfg, author, 1)
         assert result["ok"], result
+
+
+@pytest.mark.parametrize("after_review",[False,True])
+def test_reconnect_uses_original_diagnostic_measurement(tmp_path, monkeypatch, after_review):
+    root,cfg,sample,best=_case(tmp_path)
+    author,clients=_models(monkeypatch)
+    sandbox=Mock(side_effect=lambda *args:_observe(sample))
+    monkeypatch.setattr(diag,"_sandbox",sandbox)
+    original=diag._review_measurement
+    def interrupted(*args):
+        if after_review:
+            original(*args)
+        raise InterruptedError("simulated process loss")
+    monkeypatch.setattr(diag,"_review_measurement",interrupted)
+    with pytest.raises(InterruptedError):
+        diag.run_diagnostic(root,cfg,author,1)
+    monkeypatch.setattr(diag,"_review_measurement",original)
+    result=diag.run_diagnostic(root,cfg,author,1)
+    assert result["ok"] and result["verdict"]=="proceed" and sandbox.call_count==1
+    assert len(clients)==2 and diag.load_verified(root,best)==result
+
+
+def test_interrupted_measurement_must_match_all_input_hashes(tmp_path,monkeypatch):
+    root,cfg,sample,best=_case(tmp_path)
+    author,_=_models(monkeypatch)
+    sandbox=Mock(side_effect=lambda *args:_observe(sample))
+    monkeypatch.setattr(diag,"_sandbox",sandbox)
+    monkeypatch.setattr(diag,"_review_measurement",Mock(side_effect=InterruptedError()))
+    with pytest.raises(InterruptedError):
+        diag.run_diagnostic(root,cfg,author,1)
+    folder=root/"research_loop/diagnostics/round-01"
+    write_json(folder/"attempt-01/output.json",{"changed":True})
+    for _ in range(2):
+        assert diag.run_diagnostic(root,cfg,author,1)["failure_kind"]=="unverified_measurement"
+    assert sandbox.call_count==1
+
+
+def test_failed_measured_gate_cannot_be_retried_by_controller(tmp_path, monkeypatch):
+    root,cfg,sample,_=_case(tmp_path,passed=False)
+    author,_=_models(monkeypatch,verdict="proceed")
+    sandbox=Mock(side_effect=lambda *args:_observe(sample))
+    monkeypatch.setattr(diag,"_sandbox",sandbox)
+    from researchclaw.worker.review_state import disposition
+    for _ in range(2):
+        result=diag.run_diagnostic(root,cfg,author,1)
+        assert result["failure_kind"] == "unresolved_stop"
+        assert disposition(root,13)=="awaiting_new_evidence"
+    assert sandbox.call_count==1

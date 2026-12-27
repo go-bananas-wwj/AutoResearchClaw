@@ -158,9 +158,9 @@ def _inputs(root, n):
     plan_path = folder / "plan.json"
     plan = _object(plan_path)
     instruction = plan.get("implementation_instruction", "")
+    from researchclaw.research_loop.round import execution_mode
     _require(isinstance(instruction, str) and instruction.strip() and plan.get("decision_rule")
-             and (plan.get("execution_mode") == "audit_only" or plan.get("audit_only") is True
-                  or re.search(r"audit[_ -]only|仅审计|只读诊断|不训练模型|禁止训练|no training", instruction, re.I)),
+             and execution_mode(plan,required=True) == "audit_only",
              "冻结计划未明确授权纯诊断")
     charter_path = root / "research_loop/charter.json"
     charter = _object(charter_path)
@@ -536,10 +536,54 @@ def _run_attempt(root, config, llm, frozen, attempt, repair, *, reviewed_source=
     _check_output(output, metric)
     receipts = _verify_data(attempt, observations, card, execution, prepared, save=True)
     emit("review", "独立复核实测成员、执行轨迹与停止条件", run_dir=root, phase="research")
+    write_json(attempt / "measurement.json", _measurement_binding(root, attempt, frozen))
+    _review_measurement(root, config, attempt, material, code, observations, output, receipts)
+
+
+def _measurement_binding(root, attempt, frozen):
+    files = _hashes(root, [attempt / name for name in _FILES if name != "review.json"])
+    return {"inputs":frozen[4], "measurements":files}
+
+
+def _review_measurement(root, config, attempt, material, code, observations, output, receipts):
     proof = {k: _preview(rows) for k, rows in output["members"].items()}
-    _review(root, config, attempt, material, code, {
-        "observations": {**observations, "opened": _preview(observations["opened"])},
-        "output": {**output, "members": proof}, "data_receipts": _preview(receipts)})
+    try:
+        _review(root, config, attempt, material, code, {
+            "observations": {**observations, "opened": _preview(observations["opened"])},
+            "output": {**output, "members": proof}, "data_receipts": _preview(receipts)})
+    except ValueError as exc:
+        # A rejected or ungrounded interpretation is not permission to change
+        # the observation. Keep the original artifacts available for inspection.
+        raise _Unverified(str(exc)) from exc
+
+
+def _resume_measurement(root, config, n, attempt, frozen):
+    material, execution, card, best, _ = frozen
+    _require(_object(attempt / "measurement.json") == _measurement_binding(root, attempt, frozen),
+             "既有只读测量或输入已变化，禁止重新采样")
+    if not (attempt / "review.json").exists():
+        observations, output = _object(attempt / "observations.json"), _object(attempt / "output.json")
+        code = (attempt / "rc_audit.py").read_text(encoding="utf-8")
+        _check_output(output,best["metric_key"])
+        receipts = _verify_data(attempt,observations,card,execution,_data_root(root,card,execution),save=False)
+        material = {**material, "array_identity_contract": "content_sha256 = hashlib.sha256(np.ascontiguousarray(arr).tobytes() + str(arr.shape).encode() + str(arr.dtype).encode()).hexdigest()"}
+        _review_measurement(root, config, attempt, material, code, observations, output, receipts)
+    return _receipt(root,n,attempt,frozen,save=True)
+
+
+def pending_measurement(folder):
+    """An observed stop cannot be converted into an ordinary retry by a failed reviewer."""
+    for path in folder.glob("attempt-*/output.json"):
+        report = read_json(path,{})
+        summary = report.get("summary") if isinstance(report,dict) else None
+        if not isinstance(summary,dict):
+            continue
+        if (summary.get("gates_passed") is False or summary.get("stopped") is True
+                or summary.get("passed") is False or any(
+                    v is False for k,v in summary.items() if k.endswith("_passed"))
+                or isinstance(summary.get("gates"),dict) and False in summary["gates"].values()):
+            return path
+    return None
 
 
 def run_diagnostic(run_dir, config, llm, round_number) -> dict:
@@ -557,12 +601,26 @@ def run_diagnostic(run_dir, config, llm, round_number) -> dict:
             from researchclaw.research_loop.array_integrity import verify_resolution
             return verify_resolution(root, folder, n)
         return _receipt(root, n, folder / saved["attempt"], _inputs(root, n))
-    failure = {"round": n, "ok": False, "verdict": "stop", "summary": {}, "hashes": {}}
+    failure = {"round": n, "ok": False, "verdict": "stop", "summary": {}, "hashes": {},
+               "failure_kind":"technical"}
+    prior = read_json(path,{})
+    if isinstance(prior,dict) and prior.get("failure_kind") in ("unresolved_stop","unverified_measurement"):
+        return prior
+    measured = sorted(folder.glob("attempt-*/measurement.json"))
+    if pending_measurement(folder) and not measured:
+        failure.update(failure_kind="unresolved_stop",assessment="已有诊断测量显示停止，禁止再次采样")
+        write_json(path,failure)
+        return failure
     try:
         _require(config.llm.primary_model == "deepseek-flash" and not config.llm.fallback_models,
                  "诊断审查需要独立的 Flash 且不启用兜底模型")
         frozen = _inputs(root, n)
         failure.update(best=frozen[3], hashes=frozen[4])
+        if measured:
+            failure.update(failure_kind="unresolved_stop" if pending_measurement(folder)
+                           else "unverified_measurement",attempt=measured[-1].parent.name)
+            _require(len(measured) == 1,"同一轮存在多份诊断测量，禁止自动选取")
+            return _resume_measurement(root,config,n,measured[0].parent,frozen)
         repair = {}
         previous = read_json(path, {})
         if previous.get("hashes") == frozen[4] and previous.get("best") == frozen[3]:
@@ -588,6 +646,11 @@ def run_diagnostic(run_dir, config, llm, round_number) -> dict:
             except InterruptedError:
                 raise
             except _Unverified:
+                if pending_measurement(folder):
+                    failure["failure_kind"] = "unresolved_stop"
+                elif (attempt / "output.json").exists():
+                    failure["failure_kind"] = "unverified_measurement"
+                failure["attempt"] = attempt.name
                 raise
             except (ValueError, OSError, SyntaxError, TypeError, KeyError) as exc:
                 reason = clean(str(exc), 6000)
@@ -595,7 +658,13 @@ def run_diagnostic(run_dir, config, llm, round_number) -> dict:
                 draft = attempt / "rc_audit.py"
                 repair = {"error": reason, "previous_code": draft.read_text() if draft.is_file() else ""}
                 failure.update(attempt=attempt.name, assessment=reason)
+                if pending_measurement(folder):
+                    failure["failure_kind"] = "unresolved_stop"
+                elif (attempt / "measurement.json").exists():
+                    failure["failure_kind"] = "unverified_measurement"
                 write_json(path, failure)
+                if failure["failure_kind"] != "technical":
+                    return failure
     except InterruptedError:
         raise
     except (ValueError, OSError, SyntaxError, KeyError, TypeError, yaml.YAMLError) as exc:

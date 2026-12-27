@@ -8,7 +8,7 @@ import requests
 
 from researchclaw.pipeline.result_checks import scientific_stop
 from researchclaw.research_loop.common import read_json, write_json
-from researchclaw.worker import jobs
+from researchclaw.worker import jobs, review_state
 
 
 def balance_available(config) -> bool:
@@ -39,12 +39,14 @@ def resume_if_available(root: Path, job: dict, config) -> bool:
             or job.get("to_stage") or job.get("account_restored_at") or jobs.cancel_requested(root)
             or scientific_stop(root)):
         return False
-    if not balance_available(config):
+    stage = read_json(root / "pipeline_summary.json", {}).get("final_stage")
+    if review_state.disposition(root,stage) not in ("","diagnostic_repair") or not balance_available(config):
         return False
     with jobs._locked(root):
         summary = read_json(root / "pipeline_summary.json", {})
         stage = summary.get("final_stage")
         if (jobs.read_job(root) != job or jobs.cancel_requested(root) or scientific_stop(root)
+                or review_state.disposition(root,stage) not in ("","diagnostic_repair")
                 or summary.get("final_status") != "failed"
                 or type(stage) is not int or not 9 <= stage <= 23):
             return False

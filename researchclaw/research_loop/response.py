@@ -64,8 +64,14 @@ def check_decision(reply, payload):
         rounds = payload["rounds"]
         if not rounds or n != rounds[-1]["round"]:
             return False
-        text = str(rounds[-1]["plan"]).lower()
-        if not any(word in text for word in ("audit_only", "audit-only", "仅审计", "只审计", "不训练")):
+        from researchclaw.research_loop.round import execution_mode
+        plan = rounds[-1].get("plan")
+        if not isinstance(plan, dict):
+            return False
+        try:
+            if execution_mode(plan, required=True) != "audit_only":
+                return False
+        except ValueError:
             return False
     return True
 
@@ -78,6 +84,8 @@ def assess(*, run_dir, config, client_factory):
     if not read_json(loop_dir(run_dir) / "charter.json", {}).get("confirmed") or jobs.cancel_requested(run_dir):
         return None
     receipt = protocol_check.review(run_dir, config)
+    if receipt.get("verdict") == "stop":
+        write_json(loop_dir(run_dir) / "response/stop.json",receipt)
     if receipt.get("verdict") != "revise":
         return None
     payload = {"rounds": history(run_dir), "actual_review": receipt, "state": current,
@@ -149,7 +157,8 @@ def queue_response(root, job, decision):
             return False
         summary = read_json(root / "pipeline_summary.json", {})
         stage = summary.get("final_stage")
-        if stage not in (13, 16) or summary.get("final_status") != "failed":
+        from researchclaw.worker.review_state import disposition
+        if stage not in (13, 16) or summary.get("final_status") != "failed" or disposition(root,stage):
             return False
         if stage == 16 and state(root).get("status") != "write":
             return False

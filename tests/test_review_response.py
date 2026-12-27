@@ -129,3 +129,17 @@ def test_writing_review_requires_authorization_and_preserves_prior_stages(tmp_pa
     decision = {"decision": "supplement", "review_hash": "test"}
     response.close_before_drafting(tmp_path, config, None)
     assert jobs.read_job(tmp_path)["response_review"] == decision
+
+
+@pytest.mark.parametrize("plan,allowed", [
+    ({"implementation_instruction":"只读诊断"},True),
+    ({"implementation_instruction":"no training"},True),
+    ({"execution_mode":"audit_only"},True),
+    ({"execution_mode":"formal","comment":"audit_only explicitly rejected"},False),
+    ({"execution_mode":"formal","implementation_instruction":"no training"},False),
+])
+def test_supplement_and_round_share_diagnostic_authorization(plan,allowed):
+    reply={"decision":"supplement","reason":"reviewed","evidence":"verified source",
+           "diagnostic_round":1,"disclosures":["scope"]}
+    payload={"rounds":[{"plan":plan,"round":1}],"finding":"verified source"}
+    assert response.check_decision(reply,payload) is allowed

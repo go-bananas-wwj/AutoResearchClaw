@@ -555,3 +555,47 @@ def test_negative_result_alone_is_not_a_scientific_stop(tmp_path):
                               "idempotency_key": "fixture"})
     write_json(tmp_path / "stage-12/results.json", {"hypothesis_supported": False})
     assert campaign.watch(tmp_path) == (tmp_path, "completed")
+
+
+@pytest.mark.parametrize("stage",[13,16])
+@pytest.mark.parametrize("path,marker",[
+    ("stage-16/protocol_check.json",{"verdict":"stop"}),
+    ("research_loop/response/stop.json",{"verdict":"stop"}),
+    ("research_loop/response/after.json",{"verdict":"stop"}),
+    ("research_loop/response/review.json",{"decision":"stop"}),
+    ("research_loop/diagnostics/round-01/receipt.json",{"ok":True,"verdict":"stop"}),
+])
+def test_confirmed_refusals_stop_before_paid_diagnosis_or_recovery(tmp_path, monkeypatch,stage,path,marker):
+    root=tmp_path/ROOT
+    job=failed_run(root,stage=stage,reason="HTTP 402")
+    write_json(root/path,marker)
+    monkeypatch.setattr(campaign,"diagnose",lambda **kw:pytest.fail("unneeded model call"))
+    monkeypatch.setattr(account,"balance_available",lambda _:pytest.fail("not an account error"))
+    assert campaign.watch(root)==(root,"review_stopped")
+    assert not campaign.recover(root,job,{"stage":stage,"action":"repair","input_hash":"test"})
+    assert not account.resume_if_available(root,job,None)
+    assert not (root/"recovery_history").exists()
+
+
+@pytest.mark.parametrize("stage",[13,16])
+def test_incomplete_diagnostic_skips_supplement_assessment_until_repair(tmp_path,monkeypatch,stage):
+    from researchclaw.research_loop import response
+    root=tmp_path/ROOT
+    failed_run(root,stage=stage)
+    write_json(root/"research_loop/diagnostics/round-02/receipt.json",
+               {"ok":False,"verdict":"stop","failure_kind":"technical","assessment":"invalid file"})
+    write_json(root/"experiment_tree/best.json",{"node":"n2"})
+    monkeypatch.setattr(execution,"load_job_config",lambda job:object())
+    monkeypatch.setattr(response,"assess",lambda **kw:pytest.fail("premature assessment"))
+    calls=[]
+    def diagnosis(**kw):
+        calls.append(kw["job"]["state"])
+        return {"stage":stage,"action":"repair","input_hash":"review",
+                "correction":"restore file","verification":"original measurement"}
+    monkeypatch.setattr(campaign,"diagnose",diagnosis)
+    def tick(*args):
+        assert jobs.read_job(root)["state"]=="queued"
+        jobs.update_job(root,state="stopped")
+    monkeypatch.setattr(campaign,"time",SimpleNamespace(sleep=tick))
+    assert campaign.watch(root)==(root,"stopped")
+    assert calls==["failed"] and jobs.read_job(root)["from_stage"]==stage

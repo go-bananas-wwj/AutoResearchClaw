@@ -130,8 +130,8 @@ def execution_mode(plan: dict, *, required: bool = False) -> str:
     mode = plan.get("execution_mode")
     instruction = str(plan.get("implementation_instruction", ""))
     import re
-    read_only = (plan.get("audit_only") is True or bool(re.search(
-        r"(?i)(?:\baudit[_ -]only\b|仅审计|只读诊断|不训练模型|禁止训练|\bno training\b)", instruction)))
+    read_only = (plan.get("audit_only") is True or plan.get("task") == "audit_only" or bool(re.search(
+        r"(?i)(?:\baudit[_ -]only\b|仅审计|只审计|只读诊断|不训练|禁止训练|\bno training\b)", instruction)))
     if mode is None:
         if read_only:
             return "audit_only"
