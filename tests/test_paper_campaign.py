@@ -443,3 +443,46 @@ def test_manuscript_progress_has_own_budget_but_cannot_resample_a_stop(tmp_path)
     write_json(path, {"ok": False, "verdict": "stop"})
     assert repair_available(tmp_path, prior, 16)
     assert not repair_available(tmp_path, prior + [{"stage": 16, "phase": "diagnostic"}] * 3, 16)
+
+
+def test_implementation_retries_follow_progress_and_never_lose_the_global_limit(tmp_path):
+    from researchclaw.worker.campaign import failure_phase, repair_available
+    from researchclaw.research_loop.common import write_json
+
+    archive = tmp_path / "recovery_history/old"
+    write_json(archive / "stage-10/decision.json", {"error": "Tower 实现未完成：layout: 初始故障"})
+    prior = [{"stage": 10, "phase": "10", "archive": "recovery_history/old"}] * 3
+    path = tmp_path / ".tower/missions.json"
+
+    def failed(*ids):
+        write_json(path, {"missions": [dict(id=name, kind="req", status="failed") for name in ids]})
+    failed("layout")
+    assert not repair_available(tmp_path, prior, 10)
+    failed("A")
+    assert failure_phase(tmp_path, 10) == "tower/A"
+    assert repair_available(tmp_path, prior, 10)
+    parallel = {"stage": 10, "phase": "tower/A", "tower_checkpoint": {"phases": ["tower/A", "tower/B"]}}
+    failed("B", "C")
+    assert not repair_available(tmp_path, prior + [parallel] * 3, 10)
+    failed("C")
+    assert repair_available(tmp_path, prior + [parallel] * 3, 10)
+    assert not repair_available(tmp_path, prior + [parallel] * 5, 10)
+    failed("repair-10")
+    assert failure_phase(tmp_path, 10) == "integration"
+    assert not repair_available(tmp_path, [{"stage": 10, "phase": "integration"}] * 3, 10)
+    write_json(tmp_path / "prep/record.json", {"ok": False})
+    assert failure_phase(tmp_path, 10) == "preparation"
+    assert not repair_available(tmp_path, [{"stage": 10, "phase": "10"}] * 3, 10)
+
+
+def test_diagnosis_large_prepared_interface_is_parseable_including_rare_fields(tmp_path):
+    from researchclaw.worker.campaign import observed_interfaces
+    from researchclaw.research_loop.common import write_json
+    import json
+
+    rows = [{"dataset_id": "source", "arrays": [{"array": "common", "shape": [i + 1]}]} for i in range(1500)]
+    rows[900]["arrays"].append({"array": "rare"})
+    write_json(tmp_path / "prep/dataset_card.json", {"files": rows})
+    view = json.loads(observed_interfaces(tmp_path, tmp_path / "stage-10")["prepared_arrays"])
+    assert view["file_count"] == 1500
+    assert view["groups"][0]["fields"]["rare"]["count"] == 1

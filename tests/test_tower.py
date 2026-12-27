@@ -481,3 +481,93 @@ def test_bad_quote_asks_reviewer_again_without_costing_attempt(tmp_path):
     llm = FakeDeepSeek(reviewer=reviewer)
     _tower(tmp_path, llm).run()
     assert llm.calls.count("review:M1") == 2 and llm.calls.count("M1#0") == 1  # 只重问审查者，不重做 mission
+
+
+def _failed_delegation(root, monkeypatch):
+    from researchclaw.worker import jobs, campaign
+    from researchclaw.research_loop.common import write_json
+
+    bad = FakeDeepSeek(workers={"M1": f"<<<FILE methods/m2.py>>>\nx = 1\n<<<END>>>\n{DONE}\n"})
+    with pytest.raises(tw.TowerError):
+        _tower(root, bad, max_attempts=1, max_total=1).run()
+    job = jobs.write_job(root, dict(state="failed", materialized=True, paper_campaign=True,
+        auto_approve=True, idempotency_key="test", reason="failed mission", finished_at="2026-01-01"))
+    write_json(root / "pipeline_summary.json", {"final_stage": 10, "final_status": "failed"})
+
+    def diagnose(_, system, payload, **kwargs):
+        assert payload["tower_checkpoint"]["failed"] == ["M1"]
+        assert payload["tower_checkpoint"]["phases"] == ["tower/M1"]
+        assert "tower/M2" not in payload["evidence"]
+        error = json.loads(payload["evidence"]["tower/M1"])["last_failure"]
+        assert "越出" in error
+        return dict(action="repair", cause="wrong scope", correction="only edit the owned file",
+                    evidence="改动越出本 mission", verification="rerun checks", tower_checkpoint={"forged": True})
+
+    monkeypatch.setattr(campaign, "ask_json", diagnose)
+    decision = campaign.diagnose(run_dir=root, job=job, client_factory=object)
+    assert decision["tower_checkpoint"]["failed"] == ["M1"]
+    return job, decision
+
+
+def test_technical_diagnosis_reopens_only_failed_mission_and_rechecks(tmp_path, monkeypatch):
+    from researchclaw.worker import campaign
+    from researchclaw.worker.implementation_recovery import authorized_repair
+    job, decision = _failed_delegation(tmp_path, monkeypatch)
+    assert campaign.recover(tmp_path, job, decision)
+    state = tmp_path / ".tower/missions.json"
+    assert authorized_repair(tmp_path, json.loads(state.read_text())) == decision["input_hash"]
+    model = FakeDeepSeek()
+    calls = []
+    def check(path, module):
+        calls.append(module)
+        return True, "passed"
+    again = _tower(tmp_path, model, check_runner=check)
+    assert not authorized_repair(tmp_path, json.loads(state.read_text()))
+    assert again.missions["M1"].attempts == 0 and "越出" in again.missions["M1"].feedback[0]
+    assert again.missions["M2"].status == "merged"
+    again.run()
+    assert calls == ["check_m1"]
+    assert model.calls == ["M1#0", "review:M1", "wire#0", "review:wire"]
+    assert _tower(tmp_path, FakeDeepSeek()).missions["M1"].status == "merged"
+
+
+@pytest.mark.parametrize("case", ["decision", "cancel", "context", "job", "branches", "before", "after", "replay"])
+def test_technical_diagnosis_denies_stale_or_reused_repair(tmp_path, monkeypatch, case):
+    from researchclaw.worker import campaign, jobs
+    from researchclaw.research_loop.common import write_json
+    job, decision = _failed_delegation(tmp_path, monkeypatch)
+    state = tmp_path / ".tower/missions.json"
+
+    def change_state():
+        record = json.loads(state.read_text())
+        record["missions"][1]["feedback"].append("different failure")
+        write_json(state, record)
+
+    if case == "before":
+        change_state()
+        assert not campaign.recover(tmp_path, job, decision)
+        assert (tmp_path / "pipeline_summary.json").is_file()
+        return
+    assert campaign.recover(tmp_path, job, decision)
+    if case == "decision":
+        write_json(tmp_path / "failure_reviews" / decision["input_hash"] / "decision.json", dict(decision, action="halt"))
+    elif case == "context":
+        (tmp_path / "repair_context.json").unlink()
+    elif case == "cancel":
+        jobs.request_cancel(tmp_path)
+    elif case == "job":
+        jobs.update_job(tmp_path, auto_approve=False)
+    elif case == "branches":
+        import subprocess
+        subprocess.run(["git", "-C", str(tmp_path / ".tower/repo"), "branch", "changed"], check=True)
+    elif case == "after":
+        change_state()
+    elif case == "replay":
+        bad = FakeDeepSeek(workers={"M1": f"<<<FILE methods/m2.py>>>\nx = 1\n<<<END>>>\n{DONE}\n"})
+        with pytest.raises(tw.TowerError):
+            _tower(tmp_path, bad, max_attempts=1, max_total=1).run()
+        assert bad.calls == ["M1#0"]
+    llm = FakeDeepSeek()
+    with pytest.raises(tw.TowerError):
+        _tower(tmp_path, llm).run()
+    assert not llm.calls

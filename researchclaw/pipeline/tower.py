@@ -314,6 +314,10 @@ class Tower:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
             shutil.move(str(self.root), str(self.run_dir / f"{TOWER_DIR}_superseded_{stamp}"))
             return
+        recovery = ""
+        if any(row.get("status") == "failed" for row in data.get("missions", [])):
+            from researchclaw.worker.implementation_recovery import authorized_repair
+            recovery = authorized_repair(self.run_dir, data)
         for row in data.get("missions", []):
             mission = Mission(**row)
             if mission.status == "running":  # 上次进程在该 mission 进行中被中断：重新派工
@@ -321,10 +325,12 @@ class Tower:
             elif mission.status == "failed" and mission.framework != framework_version() and mission.kind == "repair":
                 # 集成修复是针对某次失败现象派出的；框架更新后由集成关卡重新验收、按新失败重新分派
                 mission.status = "abandoned"
-            elif mission.status == "failed" and mission.framework != framework_version():
-                # 失败之后框架被修复：保留反馈、清零次数重新派工（框架没变则仍判真失败，不无限重试）
+            elif mission.status == "failed" and (mission.framework != framework_version() or recovery):
+                # 同版本只有绑定本次失败快照的独立技术诊断可重新派工，保留上次分支和反馈。
                 mission.status, mission.attempts, mission.stuck, mission.last_sig = "planned", 0, 0, ""
-                mission.feedback.append("（框架已更新，重新尝试；以上为此前未通过的原因）")
+                mission.feedback.append(
+                    f"独立技术诊断 {recovery} 授权修复，请同时落实诊断意见和上次未通过的原因。"
+                    if recovery else "（框架已更新，重新尝试；以上为此前未通过的原因）")
             self.missions[mission.id] = mission
         if [asdict(m) for m in self.missions.values()] != data.get("missions"):
             self._save()  # 恢复时的状态调整（重新派工、重开、作废）立即落盘
