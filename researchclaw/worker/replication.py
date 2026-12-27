@@ -304,6 +304,8 @@ def enqueue(parent, link):
                "replication_hash": fingerprint(link), "catalogue_hash": fingerprint(authorization),
                "state": "queued", "from_stage": 9, "attempts": 0, "auto_resumes": 0,
                "queued_at": jobs.now(), "updated_at": jobs.now()}
+        if previous.get("campaign_venue"):
+            job["campaign_venue"] = previous["campaign_venue"]
         jobs._write(root, job)
     jobs.append_event(root, "queued", source="prospective_replication")
     return root

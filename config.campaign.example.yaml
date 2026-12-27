@@ -1,0 +1,98 @@
+# 本机通用委托模板。仅设置执行环境。论文题目、数据、指标和方法由本次调研与实验证据确定。
+project:
+  name: "research-campaign"
+  mode: "full-auto"
+research:
+  topic: "由本次调研确认后写入任务书"
+  domains: []
+runtime:
+  timezone: "Asia/Shanghai"
+  max_parallel_tasks: 1
+  retry_limit: 2
+llm:
+  provider: "openai-compatible"
+  base_url: "https://api.deepseek.com/v1"
+  api_key_env: "DEEPSEEK_API_KEY"
+  primary_model: "deepseek-flash"
+  fallback_models: []
+  thinking: "enabled"
+  reasoning_effort: "low"
+  reasoning_max_tokens: 65536
+  timeout_sec: 1200
+  ideation_backend: "ideaspark"
+  ideation_card_target: 3
+  ideation_workers: 3
+  ideation_thinking: "enabled"
+literature_search:
+  sources: ["openalex", "semantic_scholar", "arxiv"]
+  max_results_per_query: 40
+experiment:
+  mode: "docker"
+  scale: "pilot"
+  time_budget_sec: 900
+  code_agent:
+    backend: "tower"
+    step_max_tokens: 16384
+    file_max_tokens: 32768
+    tower_parallel: 3
+    tower_max_attempts: 3
+    tower_max_total: 8
+  opencode:
+    enabled: false
+    required: false
+  repair:
+    enabled: true
+    use_opencode: false
+  research_loop:
+    enabled: false  # 仅由显式科研委托为该项目启用
+    venue: "general"
+    max_rounds: 6
+    max_fix_attempts: 3
+  execution_check:
+    enabled: true
+    prepare_data: true
+    max_plan_repairs: 2
+    max_code_repairs: 2
+    max_code_repairs_total: 16
+    validation_timeout_sec: 180
+    data_base: "/home/wwj/rc-data"
+    data_max_credits: 2000
+    data_max_gb: 200
+  cli_agent:
+    max_budget_usd: 0
+  docker:
+    # 使用本机已安装的 Python/GPU 环境，可按部署更换镜像。
+    image: "researchclaw/sandbox-rs:latest"
+    gpu_enabled: true
+    network_policy: "setup_only"
+    memory_limit_mb: 24576
+    auto_install_deps: true
+    data_mounts: ["/home/wwj/rc-data"]
+server:
+  executor: "worker"
+  results_first: true
+  max_concurrent_runs: 1
+  max_auto_resumes: 5
+hitl:
+  enabled: true
+  mode: "co-pilot"
+  cost_budget_usd: 0  # 本地部署约定，0 不限制美元用量
+security:
+  hitl_required_stages: [5, 9, 20]
+  allow_publish_without_approval: false
+  redact_sensitive_logs: true
+notifications:
+  channel: "console"
+knowledge_base:
+  backend: "markdown"
+  root: "artifacts/knowledge"
+export:
+  target_conference: "generic"
+  authors: "Anonymous"
+  paper_language: "zh"
+overleaf:
+  enabled: false
+  auto_push: false
+metaclaw_bridge:
+  enabled: true
+  proxy_url: "https://api.deepseek.com/v1"

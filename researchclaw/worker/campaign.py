@@ -6,11 +6,13 @@ import asyncio
 import fcntl
 import json
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from researchclaw.cost_tracker import tracked_run
 from researchclaw.ideation.store import fingerprint
 from researchclaw.pipeline.activity import clean, emit
+from researchclaw.pipeline.result_checks import scientific_stop
 from researchclaw.research_loop.common import ask_json, read_json, write_json
 from researchclaw.worker import jobs
 
@@ -112,8 +114,11 @@ def diagnose(*, run_dir, job, client_factory):
     if saved:
         return saved
     for attempt in range(3):
-        reply = ask_json(client_factory(), SYSTEM, payload, max_tokens=8192)
-        write_json(root / f"attempt-{attempt}.json", reply)
+        path = root / f"attempt-{attempt}.json"
+        reply = read_json(path)
+        if not isinstance(reply, dict):
+            reply = ask_json(client_factory(), SYSTEM, payload, max_tokens=8192)
+            write_json(path, reply)
         quote = reply.get("evidence")
         if (reply.get("action") in ("repair", "redesign", "halt")
                 and isinstance(quote, str) and len(quote.strip()) >= 6
@@ -206,12 +211,12 @@ def repair_available(run_dir, prior, stage):
 def recover(run_dir, original, decision):
     """On a terminal attempt only, archive downstream outputs and queue the exact failed stage."""
     stage = decision["stage"]
-    if decision["action"] != "repair" or not delegated(original):
+    if decision["action"] != "repair" or not delegated(original) or scientific_stop(run_dir):
         return False
     with jobs._locked(run_dir):
         job = jobs.read_job(run_dir)
         if (job != original or (job["state"] != "failed" and not schema_pause(run_dir, job))
-                or jobs.cancel_requested(run_dir)
+                or jobs.cancel_requested(run_dir) or scientific_stop(run_dir)
                 or not job.get("materialized") or job.get("protocol_veto")):
             return False
         summary = read_json(run_dir / "pipeline_summary.json", {})
@@ -236,36 +241,154 @@ def recover(run_dir, original, decision):
     return True
 
 
-def watch(run_dir, *, poll=20, max_redesigns=3):
+def _cancelled(root, campaign_dir):
+    """Propagate cancellation to the attached job, even after a redirection."""
+    if not jobs.cancel_requested(root) and not (campaign_dir and jobs.cancel_requested(campaign_dir)):
+        return False
+    with jobs._locked(root):
+        job = jobs.read_job(root)
+        if delegated(job) and job.get("state") in jobs.ACTIVE_STATES:
+            if not jobs.cancel_requested(root):
+                jobs.request_cancel(root)
+            status = "stopped" if job["state"] == "queued" else "stopping"
+            jobs._write(root, {**job, "state": status, "reason": "用户已停止", "updated_at": jobs.now()})
+    return True
+
+
+def _watch_state(path, root, max_redesigns):
+    if not path.exists():
+        state = {"root_run_id": root.name, "run_id": root.name, "max_redesigns": max_redesigns,
+                 "redesigns": [], "restored": []}
+        write_json(path, state)
+        return state
+    state = read_json(path)
+    if (not isinstance(state, dict) or root.name not in (state.get("root_run_id"), state.get("run_id"))
+            or type(state.get("max_redesigns")) is not int or not isinstance(state.get("restored"), list)
+            or not isinstance(state.get("redesigns"), list) or len(state["redesigns"]) > state["max_redesigns"]):
+        raise ValueError("委托监管记录损坏或项目不匹配，不能重置已使用的额度")
+    current = state["root_run_id"]
+    for hop in state["redesigns"]:
+        if hop["run_id"] != current:
+            raise ValueError("委托转向链不连续")
+        current = hop.get("next_run_id", current)
+    if (state["run_id"] != current or Path(current).name != current or current in ("", ".", "..")
+            or (root.parent / current).is_symlink()):
+        raise ValueError("委托监管记录中的项目路径无效")
+    return state
+
+
+def _follow(root, job, hop, campaign_dir, path, state):
     from researchclaw.ideation.campaign import launch
     from researchclaw.ideation.redirect import redirect
+    from researchclaw.ideation.store import SessionStore
+
+    if hop["job_hash"] != fingerprint(job) or job["state"] != "failed" or job.get("replication_hash"):
+        raise ValueError("原任务已变化，不能继续转向")
+    options = {"campaign_dir": campaign_dir} if campaign_dir else {}
+    link = read_json(root / "protocol_redirect.json")
+    if link is None:
+        link = redirect(root, diagnosis=hop["decision"], **options)
+    origin = link.get("source", {})
+    if (origin.get("review") != hop["decision"]["input_hash"] or origin.get("run_id") != root.name
+            or hop.get("session_id", link["session_id"]) != link["session_id"]):
+        raise ValueError("转向来源与监管记录不一致")
+    hop.update(session_id=link["session_id"], revision=link["revision"])
+    write_json(path, state)
+    if _cancelled(root, campaign_dir):
+        return None
+    # A crash after confirmation but before committing next_run_id must
+    # attach the existing child, not ask the selector to vote again.
+    session = SessionStore(root.parent / "ideation").load(hop["session_id"])
+    if (session.get("parent_campaign") != origin
+            or session.get("campaign_id") != (campaign_dir.name if campaign_dir else None)):
+        raise ValueError("转向调研的来源或委托已变更")
+    current = session["revision"]
+    automatic = {r["revision"] for r in session["reviews"] if r.get("type") == "auto_refine"
+                 and r.get("revision") == r.get("inherited_literature_approval")}
+    if current < hop["revision"] or any(r not in automatic for r in range(hop["revision"], current)):
+        raise ValueError("转向后调研范围已更改")
+    rid = session.get("run_id")
+    if rid and (Path(rid).name != rid or rid in (".", "..") or (root.parent / rid).is_symlink()):
+        raise ValueError("转向项目编号无效")
+    if not rid or not jobs.read_job(root.parent / rid):
+        rid = asyncio.run(launch(job["config_path"], hop["session_id"], current, **options))
+        session = SessionStore(root.parent / "ideation").load(hop["session_id"])
+    child = root.parent / rid
+    next_job = jobs.read_job(child)
+    if (Path(rid).name != rid or child.is_symlink() or not delegated(next_job)
+            or session.get("run_id") != rid or session.get("approved_revision") != session["revision"]
+            or next_job["idempotency_key"] != f"{hop['session_id']}:{session['revision']}:{session['confirmed_card_id']}"):
+        raise ValueError("转向后未找到同一委托下的正式任务")
+    hop["next_run_id"] = state["run_id"] = rid
+    write_json(path, state)
+    return child
+
+
+def watch(run_dir, *, poll=20, max_redesigns=3, campaign_dir=None):
+    """Persist limits and own one watcher for every attached project."""
+    run_dir = Path(run_dir)
+    if not delegated(jobs.read_job(run_dir)):
+        raise ValueError("该任务未明确委托至论文交付")
+    campaign_dir = Path(campaign_dir) if campaign_dir else None
+    path = (campaign_dir or run_dir / jobs.CONTROL_DIR) / "watch.json"
+    with ExitStack() as locks:
+        def own(root):
+            lock = locks.enter_context((root / ".campaign.lock").open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        own(run_dir)
+        state = _watch_state(path, run_dir, max_redesigns)
+        current = run_dir.parent / state["run_id"]
+        if current != run_dir:
+            own(current)
+        return _watch(current, poll, min(max_redesigns, state["max_redesigns"]), campaign_dir, path, state, own)
+
+
+def _watch(run_dir, poll, max_redesigns, campaign_dir, path, state, own):
     from researchclaw.llm.client import LLMClient
     from researchclaw.worker.execution import load_job_config
 
     from researchclaw.worker.account import account_failure, resume_if_available
 
-    remaining = max_redesigns
-    restored = set()
+    restored = state["restored"]
+    hops = state["redesigns"]
     while True:
         job = jobs.read_job(run_dir)
-        if not delegated(job):
+        if not delegated(job) or (job.get("campaign_id") and (
+                campaign_dir is None or job["campaign_id"] != campaign_dir.name)):
             raise ValueError("该任务未明确委托至论文交付")
+        if scientific_stop(run_dir):
+            return run_dir, "scientific_stop"
+        if _cancelled(run_dir, campaign_dir):
+            return run_dir, "stopped"
+        if job.get("account_restored_at") and run_dir.name not in restored:
+            restored.append(run_dir.name)
+            write_json(path, state)
         if job["state"] in ("running", "queued"):
             time.sleep(poll)
             continue
-        if (job["state"] != "failed" and not schema_pause(run_dir, job)) or jobs.cancel_requested(run_dir):
+        if job["state"] != "failed" and not schema_pause(run_dir, job):
             return run_dir, job["state"]
+        if hops and not hops[-1].get("next_run_id"):
+            child = _follow(run_dir, job, hops[-1], campaign_dir, path, state)
+            if not child:
+                return run_dir, "stopped"
+            own(child)
+            run_dir = child
+            continue
         config = load_job_config(job)
-        if account_failure(job):
-            if run_dir not in restored and resume_if_available(run_dir, job, config):
-                restored.add(run_dir)
-                continue
-            return run_dir, "awaiting_balance"
         summary = read_json(run_dir / "pipeline_summary.json", {})
         if job.get("replication_hash") and (summary.get("final_stage") in (12, 13)
                 or read_json(run_dir / "research_loop/preflight/receipt.json", {}).get("verdict") == "stop"):
-
             return run_dir, "registration_stopped"
+        if account_failure(job):
+            if run_dir.name in restored:
+                return run_dir, "account_resume_exhausted"
+            if resume_if_available(run_dir, job, config):
+                restored.append(run_dir.name)
+                write_json(path, state)
+                continue
+            return run_dir, "awaiting_balance"
         if summary.get("final_stage") == 16 and job.get("response_review") and not job.get("replication_hash"):
             from researchclaw.research_loop.processing_review import queue_changed_evidence
             if queue_changed_evidence(run_dir, job, config):
@@ -281,24 +404,29 @@ def watch(run_dir, *, poll=20, max_redesigns=3):
                 candidate = assess(run_dir=run_dir, config=config,
                                    client_factory=lambda: LLMClient.from_rc_config(config))
                 if candidate:
+                    if _cancelled(run_dir, campaign_dir):
+                        return run_dir, "stopped"
                     if queue_response(run_dir, job, candidate):
                         continue
                     return run_dir, job["state"]
         decision = diagnose(run_dir=run_dir, job=job, client_factory=lambda: LLMClient.from_rc_config(config))
+        if scientific_stop(run_dir):
+            return run_dir, "scientific_stop"
+        if _cancelled(run_dir, campaign_dir):
+            return run_dir, "stopped"
+        if jobs.read_job(run_dir) != job:
+            continue
         if recover(run_dir, job, decision):
             continue
-        if decision["action"] != "redesign" or decision["stage"] != 9 or remaining <= 0:
+        if (decision["action"] != "redesign" or decision["stage"] != 9 or len(hops) >= max_redesigns
+                or job.get("replication_hash") or job["state"] != "failed"):
             return run_dir, job["state"]
-        link = redirect(run_dir, diagnosis=decision)
-        remaining -= 1
-        rid = asyncio.run(launch(job["config_path"], link["session_id"], link["revision"]))
-        run_dir = run_dir.parent / rid
+        hops.append({"run_id": run_dir.name, "job_hash": fingerprint(job), "decision": decision})
+        write_json(path, state)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_dir", type=Path)
     root = parser.parse_args().run_dir
-    with (root / ".campaign.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        print(*watch(root))
+    print(*watch(root))

@@ -13,16 +13,20 @@ real result and is never retried automatically.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import logging
+import re
 import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from researchclaw.pipeline.result_checks import scientific_stop
 from researchclaw.worker import jobs
 
 logger = logging.getLogger(__name__)
@@ -30,10 +34,30 @@ logger = logging.getLogger(__name__)
 Spawner = Callable[[Path], subprocess.Popen]
 
 
-def _default_spawn(run_dir: Path) -> subprocess.Popen:
-    log = (run_dir / "worker.log").open("a")
-    return subprocess.Popen([sys.executable, "-m", "researchclaw.worker.child", str(run_dir)],
-                            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+@contextmanager
+def _execution_lease(run_dir: Path):
+    """An executor can survive its supervisor. Never archive a live child's files."""
+    with (run_dir / ".execution.lock").open("a") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+            return
+        yield lease.fileno()
+
+
+def _default_spawn(run_dir: Path, lease: int) -> subprocess.Popen:
+    with (run_dir / "worker.log").open("a") as log:
+        return subprocess.Popen([sys.executable, "-m", "researchclaw.worker.child", str(run_dir)],
+                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                pass_fds=(lease,))
+
+
+def _campaign_stopped(run_dir: Path, job: dict[str, Any]) -> bool:
+    """Cancellation can precede the coordinator's first receipt of a new run ID."""
+    cid = job.get("campaign_id")
+    return bool(job.get("paper_campaign") and isinstance(cid, str) and re.fullmatch(r"cp-[0-9a-f]{20}", cid)
+                and jobs.cancel_requested(run_dir.parent / "campaigns" / cid))
 
 
 class Supervisor:
@@ -42,16 +66,18 @@ class Supervisor:
         self.artifacts = artifacts
         self.max_concurrent = max_concurrent
         self.max_auto_resumes = max_auto_resumes
-        self.spawn = spawn or _default_spawn
+        self.spawn = spawn
         self.backoff_base_sec = backoff_base_sec
         self.boot_id = uuid.uuid4().hex
         self.children: dict[str, subprocess.Popen] = {}
 
     # -------------------------------------------------------------- scanning
     def _run_dirs(self) -> list[Path]:
-        return sorted(p.parent for p in self.artifacts.glob("rc-*/" + jobs.JOB_FILE))
+        return sorted(p.parent for p in self.artifacts.glob("rc-*/" + jobs.JOB_FILE)
+                      if not p.is_symlink() and not p.parent.is_symlink())
 
     def scan_once(self) -> None:
+        exits = {}
         for run_id, proc in list(self.children.items()):
             code = proc.poll()
             if code is None:
@@ -60,86 +86,151 @@ class Supervisor:
             run_dir = self.artifacts / run_id
             job = jobs.read_job(run_dir)
             jobs.append_event(run_dir, "child_exit", code=code, state=(job or {}).get("state"))
-            if job and job.get("state") in ("running", "stopping"):
-                self._interrupted(run_dir, job, f"执行进程意外退出（exit {code}）")
+            exits[run_id] = f"执行进程意外退出（exit {code}）"
 
         queued: list[tuple[str, Path, dict[str, Any]]] = []
+        inherited = 0
         for run_dir in self._run_dirs():
-            job = jobs.read_job(run_dir)
-            if not job:
-                continue
-            state = job.get("state")
-            if state in ("running", "stopping") and run_dir.name not in self.children:
-                # Started by an earlier supervisor (container restart) or orphaned.
-                self._interrupted(run_dir, job, "执行进程已不存在（worker 重启或进程被终止）")
-                job = jobs.read_job(run_dir) or {}
-                state = job.get("state")
-            if state == "queued" and run_dir.name not in self.children:
-                queued.append((job.get("queued_at", ""), run_dir, job))
+            try:
+                inherited += self._scan_project(run_dir, queued, exits)
+            except OSError as exc:
+                logger.error("Cannot inspect %s (%s)", run_dir.name, type(exc).__name__)
 
         now = datetime.now(timezone.utc)
         for _, run_dir, job in sorted(queued, key=lambda item: item[0]):
-            if len(self.children) >= self.max_concurrent:
+            if len(self.children) + inherited >= self.max_concurrent:
                 break
             not_before = job.get("not_before")
             if not_before and datetime.fromisoformat(not_before) > now:
                 continue
-            self._launch(run_dir)
+            try:
+                self._launch(run_dir)
+            except OSError as exc:
+                logger.error("Cannot launch %s (%s)", run_dir.name, type(exc).__name__)
+
+    def _scan_project(self, run_dir, queued, exits) -> int:
+        job = jobs.read_job(run_dir) or {}
+        state = job.get("state")
+        if state in ("queued", "running") and _campaign_stopped(run_dir, job):
+            if not jobs.cancel_requested(run_dir):
+                jobs.request_cancel(run_dir)
+            jobs.update_job(run_dir, expect_state=(state,), reason="用户已停止",
+                            state="stopped" if state == "queued" else "stopping")
+            state = (jobs.read_job(run_dir) or {}).get("state")
+        if run_dir.name in self.children:
+            return 0
+        if state in ("running", "stopping"):
+            with _execution_lease(run_dir) as lease:
+                if lease is None:
+                    return 1
+                latest = jobs.read_job(run_dir) or {}
+                if latest.get("state") in ("running", "stopping"):
+                    reason = exits.get(run_dir.name, "执行进程已不存在（worker 重启或进程被终止）")
+                    try:
+                        jobs.validate_schedule(run_dir, latest)
+                        self._interrupted(run_dir, latest, reason)
+                    except ValueError as exc:
+                        jobs.suspend_invalid(run_dir, latest, str(exc))
+                        return 0
+            job = jobs.read_job(run_dir) or {}
+            state = job.get("state")
+        if state == "queued":
+            try:
+                jobs.validate_schedule(run_dir, job)
+            except ValueError as exc:
+                jobs.suspend_invalid(run_dir, job, str(exc))
+                return 0
+            queued.append((job.get("queued_at", ""), run_dir, job))
+        return 0
 
     # -------------------------------------------------------------- actions
     def _launch(self, run_dir: Path) -> None:
-        job = jobs.update_job(run_dir, expect_state=("queued",), state="running",
-                              boot_id=self.boot_id, started_at=jobs.now())
-        if job is None:
-            return
-        proc = self.spawn(run_dir)
-        self.children[run_dir.name] = proc
-        jobs.update_job(run_dir, pid=proc.pid, attempts=int(job.get("attempts") or 0) + 1)
+        with _execution_lease(run_dir) as lease:
+            if lease is None:
+                return
+            if scientific_stop(run_dir):
+                jobs.update_job(run_dir, expect_state=("queued",), state="failed", pid=None,
+                                reason="正式结果已记录科学停止，不再执行", finished_at=jobs.now())
+                return
+            if jobs.cancel_requested(run_dir) or _campaign_stopped(run_dir, jobs.read_job(run_dir) or {}):
+                jobs.update_job(run_dir, expect_state=("queued",), state="stopped", pid=None, reason="用户已停止")
+                return
+            job = jobs.update_job(run_dir, expect_state=("queued",), state="running",
+                                  boot_id=self.boot_id, started_at=jobs.now())
+            if job is None:
+                return
+            proc = self.spawn(run_dir) if self.spawn else _default_spawn(run_dir, lease)
+            self.children[run_dir.name] = proc
+            jobs.update_job(run_dir, expect_state=("running",), pid=proc.pid, attempts=int(job.get("attempts") or 0) + 1)
         jobs.append_event(run_dir, "launch", pid=proc.pid, from_stage=job.get("from_stage"))
         logger.info("launched %s (pid %s)", run_dir.name, proc.pid)
 
     def _interrupted(self, run_dir: Path, job: dict[str, Any], reason: str) -> None:
+        if scientific_stop(run_dir):
+            jobs.update_job(run_dir, expect_state=("running", "stopping"), state="failed", pid=None,
+                            reason="正式结果已记录科学停止，不再恢复", finished_at=jobs.now())
+            return
         if job.get("state") == "stopping" or jobs.cancel_requested(run_dir):
             jobs.update_job(run_dir, state="stopped", pid=None, reason="用户已停止")
             jobs.clear_cancel(run_dir)
             return
         resumes = int(job.get("auto_resumes") or 0)
-        next_stage = jobs.next_stage_from_checkpoint(run_dir) or job.get("from_stage")
-        if resumes >= self.max_auto_resumes or not next_stage:
+        # Only child.on_start can confirm the brief, evidence and cost log
+        # have all been copied. A partial copy is safe to repeat in place.
+        initializing = job.get("materialized") is False or (
+            bool(job.get("brief")) and "materialized" not in job)
+        next_stage = job.get("from_stage") if initializing else (
+            jobs.next_stage_from_checkpoint(run_dir, first=job.get("from_stage") or 1, last=job.get("to_stage"))
+            or job.get("from_stage"))
+        if resumes >= self.max_auto_resumes or (not initializing and not next_stage):
             jobs.update_job(run_dir, state="interrupted", pid=None,
                             reason=f"{reason}；自动续跑已达上限 {self.max_auto_resumes} 次，请检查后手动恢复")
             jobs.append_event(run_dir, "give_up", reason=reason, auto_resumes=resumes)
             return
         from researchclaw.pipeline.stages import Stage
 
-        next_stage = min(int(next_stage), int(job.get("to_stage") or max(Stage)))
-        archived = jobs.archive_resume_outputs(run_dir, next_stage)
+        if not initializing:
+            next_stage = min(int(next_stage), int(job.get("to_stage") or max(Stage)))
+        archived = None if initializing else jobs.archive_resume_outputs(run_dir, next_stage)
         with (run_dir / "resume_history.jsonl").open("a") as history:
-            history.write(json.dumps({"at": jobs.now(), "from_stage": Stage(next_stage).name,
-                                      "archived": str(archived.relative_to(run_dir)), "auto": True,
+            history.write(json.dumps({"at": jobs.now(), "from_stage": Stage(next_stage).name if next_stage else None,
+                                      "archived": str(archived.relative_to(run_dir)) if archived else None,
+                                      "initializing": initializing, "auto": True,
                                       "reason": reason}, ensure_ascii=False) + "\n")
         delay = min(600.0, self.backoff_base_sec * (2 ** resumes))
         not_before = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
-        jobs.update_job(run_dir, state="queued", pid=None, from_stage=next_stage, materialized=True,
+        jobs.update_job(run_dir, state="queued", pid=None, from_stage=next_stage, materialized=not initializing,
                         auto_resumes=resumes + 1, queued_at=jobs.now(), not_before=not_before,
                         reason=reason)
         jobs.append_event(run_dir, "auto_resume", reason=reason, from_stage=next_stage,
                           auto_resumes=resumes + 1, delay_sec=delay)
         try:
             from researchclaw.pipeline.activity import emit
+            resume = ("重新完成任务初始化。" if initializing else
+                      f"从阶段 {next_stage} 继续，原产物已保留在历史记录中。")
             emit("run", "执行中断，已安排自动续跑",
-                 f"{reason}。约 {int(delay)} 秒后从阶段 {next_stage} 继续，原产物已保留在历史记录中。",
+                 f"{reason}。约 {int(delay)} 秒后{resume}",
                  run_dir=run_dir, status="running", phase="pipeline")
         except Exception:  # noqa: BLE001
             logger.debug("activity emit failed", exc_info=True)
 
     def serve_forever(self, interval: float = 5.0) -> None:
+        from researchclaw.worker.campaign_supervisor import CampaignSupervisor
+
+        campaigns = CampaignSupervisor(self.artifacts, max_concurrent=self.max_concurrent,
+                                       max_auto_resumes=self.max_auto_resumes)
         logger.info("rc-worker supervisor started (boot %s, artifacts=%s)", self.boot_id, self.artifacts)
         while True:
             try:
                 self.scan_once()
             except Exception:  # noqa: BLE001
                 logger.exception("supervisor scan failed")
+            # A campaign can be waiting for a pipeline child. It must never
+            # occupy the only slot in which that child could be launched.
+            try:
+                campaigns.scan_once()
+            except Exception:  # noqa: BLE001
+                logger.exception("campaign supervisor scan failed")
             time.sleep(interval)
 
 

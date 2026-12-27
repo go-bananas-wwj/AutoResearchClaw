@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import json
 import shutil
+import uuid
 from pathlib import Path
 
 from researchclaw.data_acquisition.sources import REGISTRY
@@ -29,12 +30,14 @@ def feedback_for(data, plan, result, budget):
                   "tools": {name: tool.describe for name, tool in REGISTRY.items()}}, ensure_ascii=False)
 
 
-def redirect(run_dir, *, diagnosis=None):
+def redirect(run_dir, *, diagnosis=None, campaign_dir=None):
     from researchclaw.llm.client import LLMClient
 
     job = jobs.read_job(run_dir)
     if not job or not job.get("paper_campaign") or not job.get("auto_approve"):
         raise SessionError("仅处理显式委托的任务")
+    if jobs.cancel_requested(run_dir) or campaign_dir and jobs.cancel_requested(campaign_dir):
+        raise SessionError("项目已请求停止，不再转向")
     record = run_dir / "protocol_redirect.json"
     if record.is_file():
         return read_json(record)
@@ -55,8 +58,11 @@ def redirect(run_dir, *, diagnosis=None):
             plan = (read_json(proposals[-1], {}).get("plan") if proposals else {}) or {}
             result["acquisition"] = "仅为历史提案，未提交处理"
     sid, version, card_id = job["idempotency_key"].split(":")
-    service = IdeationService(run_dir.parent / "ideation", config, recover=False)
+    service = IdeationService(run_dir.parent / "ideation", config, recover=False, campaign_dir=campaign_dir)
     parent = service.snapshot(sid)
+    campaign_id = campaign_dir.name if campaign_dir else None
+    if parent.get("campaign_id") != campaign_id:
+        raise SessionError("调研委托来源不一致")
     if (parent.get("run_id") != run_dir.name or parent.get("confirmed_card_id") != card_id
             or parent["approved_revision"] != int(version) or parent["revision"] != int(version)):
         raise SessionError("历史调研与项目来源不一致")
@@ -78,11 +84,32 @@ def redirect(run_dir, *, diagnosis=None):
     jobs.append_event(run_dir, "protocol_veto", review=result["input_hash"])
     emit("review", "独立评审否决现有设计，保留证据并重新构思", result["assessment"],
          run_dir=run_dir, phase="planning", status="failed")
-    data = service.store.create(parent["direction"], parent["budget_usd"], parent["paper_limit"])
-    child = data["session_id"]
+    # Reserve the child before copying or inspecting data. A process killed
+    # mid-copy can resume the same session without spending another redirect.
+    reservation = run_dir / ".control/redirect.json"
+    if not reservation.exists():
+        write_json(reservation, {"session_id": "is-" + uuid.uuid4().hex[:20],
+                                 "review": result["input_hash"], "campaign_id": campaign_id})
+    pending = read_json(reservation)
+    if not pending or pending["review"] != result["input_hash"] or pending.get("campaign_id") != campaign_id:
+        raise SessionError("转向记录与评审或委托不一致")
+    child = pending["session_id"]
     old, new = service.store.directory(sid), service.store.directory(child)
+    if (new / "session.json").exists():
+        data = service.snapshot(child)
+        if (data.get("campaign_id") != campaign_id or data["status"] != "pending"
+                or data["direction"] != parent["direction"] or data.get("run_id")):
+            raise SessionError("转向调研已变更或被停止")
+        if (data.get("parent_campaign") or {}).get("review") == result["input_hash"]:
+            link = {"session_id": child, "revision": data["revision"], "source": data["parent_campaign"]}
+            write_json(record, link)
+            return link
+    else:
+        data = service.store.create(parent["direction"], parent["budget_usd"], parent["paper_limit"],
+                                    session_id=child, campaign_id=campaign_id)
     for name in ("fulltext", "related work"):
-        shutil.copytree(old / name, new / name)
+        if name == "fulltext" or (old / name).is_dir():
+            shutil.copytree(old / name, new / name, dirs_exist_ok=True)
     for key in ("revision", "approved_revision", "reading", "synthesis", "papers", "cards",
                 "curation_version", "usage", "cost_usd", "feedback", "plan", "search_log"):
         if key in parent:
@@ -100,6 +127,8 @@ def redirect(run_dir, *, diagnosis=None):
     feedback = feedback_for(data, plan, result,
                             {"max_credits": check.data_max_credits, "max_gb": check.data_max_gb})
     service._prepare_refinement(data, feedback, automatic=True)
+    if campaign_dir and jobs.cancel_requested(campaign_dir):
+        raise SessionError("委托已停止")
     service.store.save(data)
     link = {"session_id": child, "revision": data["revision"], "source": origin}
     write_json(record, link)

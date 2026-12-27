@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +48,14 @@ class PipelineStartRequest(BaseModel):
     idempotency_key: str | None = None
     resume_run_id: str | None = None
     write_from_results: bool = False
+
+
+class _ConfirmedHandoff(PipelineStartRequest):
+    """Constructed only by confirm_session after checking and exporting the evidence.
+
+    FastAPI always parses a public request as PipelineStartRequest. No JSON
+    field can opt a caller into this internal submission path.
+    """
 
 
 def _parse_from_stage(raw: str) -> "Any":
@@ -99,35 +109,148 @@ def _worker_mode(config: Any) -> bool:
     return getattr(config.server, "executor", "inprocess") == "worker"
 
 
+@asynccontextmanager
+async def _start_lock(req: PipelineStartRequest):
+    """Serialize the worker's origin lookup and queue commit across Web and CLI."""
+    async with _run_lock:
+        if not req.idempotency_key or not _worker_mode(_get_app_state()["config"]):
+            yield
+            return
+        import fcntl
+
+        root = Path("artifacts")
+        root.mkdir(exist_ok=True)
+        with (root / ".handoff.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
+def _resolve_handoff(req: PipelineStartRequest, state: dict[str, Any]) -> tuple[str | None, PipelineStartResponse | None]:
+    """Only a confirmed card may create or recover a task. A key can look one up."""
+    from researchclaw.research_loop.common import read_json
+    from researchclaw.worker import jobs
+
+    key = req.idempotency_key
+    assert key
+    confirmed = isinstance(req, _ConfirmedHandoff)
+    if not confirmed and any((req.topic is not None, req.brief is not None, req.config_overrides is not None,
+                              req.from_stage is not None, req.auto_approve, req.write_from_results)):
+        raise HTTPException(409, "调研编号仅可用于查询已有项目，请从调研会话确认创新点")
+    # A dashboard restart may have turned an unfinished handoff into an
+    # interrupted session. Its reserved card still owns this revision.
+    prefix = key.rsplit(":", 1)[0] + ":"
+    matches = []
+    for origin in Path("artifacts").glob("rc-*/ideation_origin.json"):
+        record = read_json(origin)
+        if not isinstance(record, dict) or not str(record.get("key", "")).startswith(prefix):
+            continue
+        if record["key"] != key:
+            if confirmed:
+                raise HTTPException(409, "本版调研已交接其他创新点，不能重复入队")
+            continue
+        matches.append((origin, record))
+    if not matches:
+        if not confirmed:
+            raise HTTPException(409, "未找到已交接项目，请从调研会话确认创新点")
+        return None, None
+    if len(matches) != 1:
+        raise HTTPException(409, "同一调研交接关联了多个项目，拒绝重复入队")
+    origin, record = matches[0]
+    root = _validated_run_dir(origin.parent.name)
+    if root.is_symlink() or origin.is_symlink() or (root / jobs.JOB_FILE).is_symlink():
+        raise HTTPException(409, "调研项目或交接记录无效")
+    if confirmed and "request_hash" in record and record["request_hash"] != _handoff_hash(req, state):
+        raise HTTPException(409, "交接任务书或授权已变化，拒绝复用原项目")
+    job = jobs.read_job(root)
+    if job:
+        if (job.get("run_id") != root.name or job.get("idempotency_key") not in (None, req.idempotency_key)
+                or job.get("state") not in (*jobs.ACTIVE_STATES, *jobs.FINAL_STATES)):
+            raise HTTPException(409, "调研来源与已有任务不一致")
+        if confirmed and (bool(job.get("paper_campaign")) != bool(state.get("delegated_choice"))
+                          or job.get("campaign_id") != (Path(state["campaign_dir"]).name if state.get("campaign_dir") else None)
+                          or (job.get("brief") and job["brief"] != req.brief)):
+            raise HTTPException(409, "已有项目与本次调研授权或任务书不一致")
+        return None, PipelineStartResponse(run_id=root.name, status=job["state"], output_dir=str(root))
+    if not _worker_mode(state["config"]) and not (root / jobs.JOB_FILE).exists():
+        active = _active_run or {}
+        status = active["status"] if active.get("run_id") == root.name else "interrupted"
+        return None, PipelineStartResponse(run_id=root.name, status=status, output_dir=str(root))
+    # A previous process may have stopped between the two atomic file writes.
+    # Never replace a damaged job, a cancellation, or any actual research outputs.
+    if (not confirmed or not req.brief or not req.from_stage or
+            any(p.name not in ("ideation_origin.json", "metric_direction.json", ".job.lock")
+                and not _re.fullmatch(r"\.job\.json\.\d+\.tmp", p.name) for p in root.iterdir())):
+        raise HTTPException(409, "调研交接尚未提交，须按原任务书与授权重试，不能覆盖已有产物")
+    return root.name, None
+
+
+def _handoff_hash(req: PipelineStartRequest, state: dict[str, Any]) -> str:
+    from researchclaw.ideation.store import fingerprint
+
+    inputs = [req.topic, req.brief, req.from_stage, req.config_overrides, req.auto_approve,
+              bool(state.get("delegated_choice"))]
+    if state.get("campaign_venue"):
+        inputs.extend([Path(state["campaign_dir"]).name, state["campaign_venue"]])
+    return fingerprint(inputs)
+
+
+def _reserve_run_dir(timestamp: str, suffix: str) -> Path:
+    """Reserve a new project atomically, including when two callers use the same topic."""
+    for _ in range(10):
+        directory = _validated_run_dir(f"rc-{timestamp}-{suffix}")
+        try:
+            directory.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            suffix = secrets.token_hex(3)
+        else:
+            return directory
+    raise HTTPException(409, "无法分配独立项目目录，请稍后重试")
+
+
 @router.post("/pipeline/start", response_model=PipelineStartResponse)
 async def start_pipeline(req: PipelineStartRequest) -> PipelineStartResponse:
     """Start a new pipeline run."""
     global _active_run, _run_task, _run_cancel_event
 
-    async with _run_lock:
+    async with _start_lock(req):
+        state = _get_app_state()
+        config = state["config"]
+        reserved_id = None
         resume_dir = None
         if req.resume_run_id:
             if req.idempotency_key or req.brief or not req.from_stage:
                 raise HTTPException(400, detail="恢复原项目须指定起始阶段，不能同时传入新任务书或选题交接标识")
             resume_dir = _validated_run_dir(req.resume_run_id)
+            if (resume_dir / "scientific_stop.json").is_file():
+                raise HTTPException(409, detail="正式结果已记录科学停止，不能重开或归档原实验")
             if (resume_dir / "replication.json").is_file():
                 raise HTTPException(409, detail="独立复验须由原委托监管按已冻结的检查点恢复，不能手动重开比较")
             if not (resume_dir / 'checkpoint.json').is_file():
                 raise HTTPException(404, detail="未找到可恢复的项目检查点")
-        if req.idempotency_key:
+        if req.idempotency_key is not None:
             if not _re.fullmatch(r"is-[a-f0-9]{20}:\d+:r\d+-(?:c\d+|spark-\d+)", req.idempotency_key):
                 raise HTTPException(400, detail="无效的调研交接标识")
-            for origin in Path("artifacts").glob("rc-*/ideation_origin.json"):
-                record = json.loads(origin.read_text())
-                if record.get("key") == req.idempotency_key:
-                    return PipelineStartResponse(run_id=origin.parent.name,
-                        status=(_active_run or {}).get("status", "interrupted"), output_dir=str(origin.parent))
-        state = _get_app_state()
-        config = state["config"]
+            reserved_id, existing = _resolve_handoff(req, state)
+            if existing:
+                return existing
+        elif source := (req.brief or {}).get("source_ideation_run"):
+            # A plain Chat brief may still reuse a historical id-* survey.
+            # The newer is-* exports must always carry the confirmed card.
+            from researchclaw.ideation.brief import resolve_artifact_ref
+
+            try:
+                path = resolve_artifact_ref(str(source))
+                parts = (*path.parts, *path.resolve().parts)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise HTTPException(400, "无效的调研来源路径") from exc
+            if any(_re.fullmatch(r"is-[a-f0-9]{20}", part) for part in parts):
+                raise HTTPException(409, "请从原调研会话确认创新点，不能直接复用会话目录")
         previous_job = {}
         if _worker_mode(config):
             from researchclaw.worker.jobs import ACTIVE_STATES, read_job
             previous_job = (read_job(resume_dir) or {}) if resume_dir else {}
+            if previous_job.get("paper_campaign"):
+                raise HTTPException(409, detail="原项目须由委托监管按原任务书恢复，不能转为普通任务重跑")
             if resume_dir is not None and previous_job.get("state") in ACTIVE_STATES:
                 raise HTTPException(status_code=409, detail="该项目已在排队或运行中")
         elif _active_run and _active_run.get("status") in ("running", "stopping"):
@@ -229,9 +352,8 @@ async def start_pipeline(req: PipelineStartRequest) -> PipelineStartResponse:
             raise HTTPException(409, detail="只能从已就绪的实验结果继续撰稿")
         ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         topic_hash = hashlib.sha256((config.research.topic + (req.idempotency_key or "")).encode()).hexdigest()[:6]
-        run_id = req.resume_run_id or f"rc-{ts}-{topic_hash}"
-        run_dir = _validated_run_dir(run_id)
-        run_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = resume_dir or (_validated_run_dir(reserved_id) if reserved_id else _reserve_run_dir(ts, topic_hash))
+        run_id = run_dir.name
         if (req.config_overrides or {}).get('metric_direction') in ('minimize', 'maximize'):
             (run_dir / 'metric_direction.json').write_text(json.dumps({
                 'metric_key': config.experiment.metric_key,
@@ -246,7 +368,10 @@ async def start_pipeline(req: PipelineStartRequest) -> PipelineStartResponse:
             emit("run", "正在恢复原项目", f"从阶段 {int(forced_from_stage)} 继续，原产物已保留在历史记录中。",
                  run_dir=run_dir, status="running", phase="pipeline")
         if req.idempotency_key:
-            (run_dir / "ideation_origin.json").write_text(json.dumps({"key": req.idempotency_key}))
+            from researchclaw.research_loop.common import write_json
+
+            record = {"key": req.idempotency_key, "request_hash": _handoff_hash(req, state)}
+            write_json(run_dir / "ideation_origin.json", record)
         job = {
             "run_id": run_id,
             "config_path": state.get("config_path", ""),
@@ -264,6 +389,10 @@ async def start_pipeline(req: PipelineStartRequest) -> PipelineStartResponse:
             # 新调研项目先交付实验结果。重试仍遵守原任务的终点。
             if state.get("delegated_choice") and req.idempotency_key and req.auto_approve:
                 job["paper_campaign"] = True
+                if state.get("campaign_dir"):
+                    job["campaign_id"] = Path(state["campaign_dir"]).name
+                    if state.get("campaign_venue"):
+                        job["campaign_venue"] = state["campaign_venue"]
             elif (req.idempotency_key and config.server.results_first) or (
                 previous_job.get("to_stage") and forced_from_stage <= previous_job["to_stage"]
             ):
@@ -272,7 +401,11 @@ async def start_pipeline(req: PipelineStartRequest) -> PipelineStartResponse:
             if req.write_from_results:
                 job["write_from_results"] = True
                 job["auto_approve"] = False
-            _jobs.clear_cancel(run_dir)
+            if req.resume_run_id:
+                _jobs.clear_cancel(run_dir)
+            elif _jobs.cancel_requested(run_dir) or (
+                    state.get("campaign_dir") and _jobs.cancel_requested(Path(state["campaign_dir"]))):
+                raise HTTPException(409, "已请求停止，拒绝入队")
             _jobs.write_job(run_dir, {**job, "state": "queued", "queued_at": _jobs.now(),
                                       "auto_resumes": 0, "attempts": 0})
             _jobs.append_event(run_dir, "queued", source="web")

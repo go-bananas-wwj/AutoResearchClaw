@@ -5,6 +5,7 @@ import pytest
 
 from researchclaw.worker import jobs
 from researchclaw.worker.supervisor import Supervisor
+from tests.test_grounded_ideation import develop, engine
 
 RUN_ID = 'rc-20261025-145941-c30e99'
 
@@ -148,13 +149,11 @@ def test_overrides_roundtrip():
 
 
 @pytest.mark.asyncio
-async def test_worker_mode_route_only_queues(tmp_path, monkeypatch):
-    import dataclasses
-
+async def test_worker_mode_route_only_queues(tmp_path, monkeypatch, engine):
     import httpx
     from researchclaw.config import RCConfig
     from researchclaw.server.app import _app_state, create_app
-    from researchclaw.server.routes import pipeline
+    from researchclaw.server.routes import ideation, pipeline
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pipeline, '_active_run', None)
@@ -165,6 +164,8 @@ async def test_worker_mode_route_only_queues(tmp_path, monkeypatch):
     assert config.server.executor == 'worker'
     app = create_app(config)
     _app_state['config_path'] = str(tmp_path / 'cfg.yaml')
+    monkeypatch.setitem(_app_state, 'ideation_service', engine)
+    monkeypatch.setattr(ideation, '_check_data_access', lambda _: None)
     root = _run(tmp_path, state='failed')
     (root / 'research_brief.json').write_text(json.dumps({'topic': '真实原题', 'metrics': [{'metric_key': 'CRPS', 'direction': 'minimize'}]}))
     monkeypatch.setattr('researchclaw.pipeline.runner.execute_pipeline', lambda **kw: pytest.fail('web must not execute'))
@@ -183,10 +184,15 @@ async def test_worker_mode_route_only_queues(tmp_path, monkeypatch):
         assert project['status'] == 'queued'
         stop = await client.post('/api/pipeline/stop')
         assert stop.status_code == 200 and jobs.read_job(root)['state'] == 'stopped'
-        new = await client.post('/api/pipeline/start', json={
+        forged = await client.post('/api/pipeline/start', json={
             'from_stage': '9', 'idempotency_key': 'is-' + 'b' * 20 + ':1:r1-spark-1'})
-        assert new.status_code == 200
-        selected = tmp_path / new.json()['output_dir']
+        assert forged.status_code == 409
+        data = develop(engine)
+        sid = data['session_id']
+        new = await client.post(f'/api/ideation/sessions/{sid}/confirm', json={
+            'revision': data['revision'], 'card_id': data['cards'][0]['card_id']})
+        assert new.status_code == 200, new.text
+        selected = tmp_path / 'artifacts' / new.json()['run_id']
         assert jobs.read_job(selected)['to_stage'] == 14
         assert not jobs.read_job(selected)['auto_approve']
         (selected / 'checkpoint.json').write_text(json.dumps({'last_completed_stage': 14}))

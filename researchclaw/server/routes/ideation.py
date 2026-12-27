@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -294,15 +295,82 @@ def _check_data_access(card):
             raise SessionError("数据来源无法访问或需要登录，请补充可用数据入口后重试。") from exc
 
 
-@router.post("/ideation/sessions/{sid}/confirm")
-async def confirm_session(sid: str, req: ConfirmRequest):
-    from researchclaw.server.routes.pipeline import PipelineStartRequest, start_pipeline
+@asynccontextmanager
+async def _handoff_owner(sid: str):
+    """A crashed CLI and a live Web request must not both confirm the session."""
+    from researchclaw.server.app import _app_state
+    from researchclaw.server.routes.pipeline import _worker_mode
+
     async with _confirm_lock:
         service = get_service()
-        data, card = invoke(service.confirmation, sid, req.revision, req.card_id)
-        if data.get("run_id"):
+        if not _worker_mode(_app_state["config"]):
+            yield service, False
+            return
+        import fcntl
+
+        directory = invoke(service.store.directory, sid)
+        if not directory.is_dir():
+            raise HTTPException(404, "调研会话不存在")
+        with (directory / ".confirmation.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise HTTPException(409, "调研交接进行中") from None
+            yield service, True
+
+
+def _verify_handoff_export(data, card, snapshot: Path) -> None:
+    """Retries reuse an existing export. It must still contain the reviewed originals."""
+    from researchclaw.ideation.store import fingerprint
+    from researchclaw.research_loop.common import read_json
+
+    manifest = read_json(snapshot / "manifest.json")
+    if (snapshot.is_symlink() or not isinstance(manifest, dict)
+            or any(manifest.get(k) != data[k] for k in ("session_id", "revision", "approved_revision", "reading"))
+            or read_json(snapshot / "stage-08/hypotheses.md") != card):
+        raise SessionError("交接快照与所确认的版本或创新点不一致")
+    for note in data["reading"].values():
+        source = snapshot / "fulltext" / (note["paper_id"] + ".json")
+        if (source.is_symlink() or not source.resolve().is_relative_to(snapshot.resolve())
+                or fingerprint(read_json(source)) != note["source_hash"]):
+            raise SessionError("交接快照中的原文与精读版本不一致")
+
+
+@router.post("/ideation/sessions/{sid}/confirm")
+async def confirm_session(sid: str, req: ConfirmRequest):
+    from researchclaw.server.app import _app_state
+    from researchclaw.server.routes.pipeline import (
+        PipelineStartRequest, _ConfirmedHandoff, _validated_run_dir, start_pipeline,
+    )
+    from researchclaw.research_loop.common import read_json
+    from researchclaw.worker import jobs
+
+    async with _handoff_owner(sid) as (service, worker):
+        key = f"{sid}:{req.revision}:{req.card_id}"
+        retry_missing = False
+        if worker:
+            saved = invoke(service.snapshot, sid)
+            campaign_dir = _app_state.get("campaign_dir")
+            if campaign_dir and (saved.get("campaign_id") != Path(campaign_dir).name
+                                 or jobs.cancel_requested(Path(campaign_dir))):
+                raise HTTPException(409, "调研会话不属于当前委托或委托已停止")
+            if saved.get("run_id"):
+                run = _validated_run_dir(saved["run_id"])
+                if not jobs.read_job(run):
+                    origin = read_json(run / "ideation_origin.json")
+                    if not isinstance(origin, dict) or origin.get("key") != key:
+                        raise HTTPException(409, "交接记录没有对应的任务或调研来源，不能确认已启动")
+                    retry_missing = True
+            if saved.get("campaign_id") and not campaign_dir and (not saved.get("run_id") or retry_missing):
+                raise HTTPException(409, "请由原后台委托继续交接")
+        data, card = invoke(service.confirmation, sid, req.revision, req.card_id,
+                            resume_handoff=worker, retry_missing=retry_missing)
+        if card is None:
+            if worker:
+                existing = await start_pipeline(PipelineStartRequest(idempotency_key=key))
+                if existing.run_id != data["run_id"]:
+                    raise HTTPException(409, "调研交接记录与已有项目不一致")
             return {"run_id": data["run_id"], "started": True, "from_stage": "EXPERIMENT_DESIGN"}
-        from researchclaw.server.app import _app_state
         delegated = _app_state.get("delegated_choice")
         if delegated and (delegated not in data["reviews"] or delegated["revision"] != req.revision
                           or delegated["result"]["card_id"] != req.card_id):
@@ -317,15 +385,17 @@ async def confirm_session(sid: str, req: ConfirmRequest):
             if not card.get('selection_ready'):
                 await asyncio.to_thread(_check_data_access, card)
             brief, snapshot = await asyncio.to_thread(service.export, data, card)
+            await asyncio.to_thread(_verify_handoff_export, data, card, snapshot)
             if delegated:
+                if _app_state.get("campaign_venue") == "general":
+                    brief["target_conference"] = "generic"
                 choice = delegated["result"]
                 primary = (brief.get("metrics") or [{}])[0]
                 if not primary.get("metric_key") or primary.get("direction") not in ("minimize", "maximize"):
                     brief["metrics"] = [{"metric_key": choice["metric_key"], "direction": choice["direction"]}]
                 brief["experiment_scope"] += "\n委托选题评审意见（待实测，不是结果）：\n" + json.dumps(
                     {k: choice[k] for k in ("comparison", "validation", "risks")}, ensure_ascii=False)
-            key = f"{sid}:{req.revision}:{req.card_id}"
-            response = await start_pipeline(PipelineStartRequest(topic=card["title"], brief=brief,
+            response = await start_pipeline(_ConfirmedHandoff(topic=card["title"], brief=brief,
                 from_stage="EXPERIMENT_DESIGN", auto_approve=True, idempotency_key=key))
         except SessionError as exc:
             data.update(status="blocked", missing=[str(exc)])
@@ -336,8 +406,9 @@ async def confirm_session(sid: str, req: ConfirmRequest):
             service.store.save(data)
             raise
         data.update(run_id=response.run_id, confirmed_card_id=req.card_id, status="completed", phase="handed_off", missing=[])
-        data["reviews"].append({"type": "idea", "revision": req.revision, "card_id": req.card_id,
-                                "run_id": response.run_id, "at": now()})
+        if not any(r.get("type") == "idea" and r.get("run_id") == response.run_id for r in data["reviews"]):
+            data["reviews"].append({"type": "idea", "revision": req.revision, "card_id": req.card_id,
+                                    "run_id": response.run_id, "at": now()})
         service.store.save(data)
         return {"run_id": response.run_id, "started": True, "from_stage": "EXPERIMENT_DESIGN"}
 

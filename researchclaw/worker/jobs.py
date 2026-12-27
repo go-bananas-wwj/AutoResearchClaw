@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -93,12 +94,68 @@ def clear_cancel(run_dir: Path) -> None:
     (run_dir / CONTROL_DIR / "cancel").unlink(missing_ok=True)
 
 
-def next_stage_from_checkpoint(run_dir: Path) -> int | None:
+def validate_schedule(run_dir: Path, job: dict, *, campaign: bool = False) -> None:
+    """Reject invalid queue metadata before sorting, launching or moving any evidence."""
+    for key in ("auto_resumes", "attempts"):
+        if key in job and (type(job[key]) is not int or job[key] < 0):
+            raise ValueError(f"无效的调度字段 {key}")
+    for key in ("queued_at", "not_before"):
+        if key not in job:
+            continue
+        value = job[key]
+        if key == "not_before" and campaign:
+            if type(value) not in (int, float) or value < 0 or not math.isfinite(value):
+                raise ValueError("无效的调度字段 not_before")
+            continue
+        if not isinstance(value, str):
+            raise ValueError(f"无效的调度字段 {key}")
+        try:
+            if datetime.fromisoformat(value.replace("Z","+00:00")).tzinfo is None:
+                raise ValueError()
+        except ValueError:
+            raise ValueError(f"无效的调度字段 {key}") from None
+    if not campaign:
+        from researchclaw.pipeline.stages import Stage
+        if job.get("run_id", run_dir.name) != run_dir.name:
+            raise ValueError("任务编号与目录不一致")
+        for key in ("from_stage", "to_stage"):
+            if job.get(key) is not None and (type(job[key]) is not int or not 1 <= job[key] <= max(Stage)):
+                raise ValueError(f"无效的调度字段 {key}")
+        if (job.get("from_stage") or 1) > (job.get("to_stage") or max(Stage)):
+            raise ValueError("任务阶段范围倒置")
+
+
+def suspend_invalid(run_dir: Path, original: dict, reason: str) -> None:
+    """Keep the faulty project isolated and never replace a concurrently changed job."""
+    with _locked(run_dir):
+        if read_job(run_dir) != original:
+            return
+        _write(run_dir, {**original, "state":"interrupted", "pid":None,
+                         "updated_at":now(), "reason":reason, "invalid_record":True})
+    append_event(run_dir, "invalid_record", reason=reason)
+
+
+def next_stage_from_checkpoint(run_dir: Path, *, first: int = 1, last: int | None = None) -> int | None:
+    """Only absence permits a fresh start. Malformed or foreign progress is not reusable."""
+    from researchclaw.pipeline.stages import Stage
+    path = run_dir / "checkpoint.json"
+    if path.is_symlink():
+        raise ValueError("检查点不能为符号链接")
     try:
-        data = json.loads((run_dir / "checkpoint.json").read_text())
-        return int(data.get("last_completed_stage") or 0) + 1
-    except (OSError, ValueError, TypeError):
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
         return None
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("检查点无法读取") from None
+    if not isinstance(data, dict) or data.get("run_id", run_dir.name) != run_dir.name:
+        raise ValueError("检查点内容无效或项目编号不符")
+    completed = data.get("last_completed_stage")
+    if type(completed) is not int or not first - 1 <= completed <= (last or max(Stage)):
+        raise ValueError("检查点阶段无效或不在本次任务范围内")
+    if ("last_completed_name" in data
+            and data["last_completed_name"] != (Stage(completed).name if completed else "")):
+        raise ValueError("检查点阶段名称与编号不符")
+    return completed + 1
 
 
 def archive_resume_outputs(run_dir: Path, from_stage: int) -> Path:

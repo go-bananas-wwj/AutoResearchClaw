@@ -128,8 +128,10 @@ def passages(paper_id: str, document: dict[str, Any]) -> list[dict[str, str]]:
 
 
 class IdeationService:
-    def __init__(self, root: Path, config: Any, llm: Any = None, sources: Any = None, *, recover: bool = True):
+    def __init__(self, root: Path, config: Any, llm: Any = None, sources: Any = None, *, recover: bool = True,
+                 campaign_dir: Path | None = None):
         self.store = SessionStore(root)
+        self.campaign_dir = campaign_dir.resolve() if campaign_dir else None
         self.config = config
         self.llm = llm
         self.sources = sources or Sources(config)
@@ -199,6 +201,8 @@ class IdeationService:
             data["budget_usd"] = 0
 
     def _check(self, data, event):
+        if self.campaign_dir and (self.campaign_dir / ".control/cancel").is_file():
+            event.set()
         if event.is_set():
             raise Cancelled()
         if data["budget_usd"] > 0 and data["cost_usd"] >= data["budget_usd"]:
@@ -397,6 +401,11 @@ class IdeationService:
         with self.store.lock:
             data = self.snapshot(sid)
             job = self.jobs.get(sid)
+            owner = self.store.active_campaign(data)
+            if owner and not data.get("run_id"):
+                from researchclaw.worker.campaign_supervisor import cancel
+                cancel(owner)
+                return {**data, "status": "stopping"}
             if data["status"] == "handoff":
                 raise SessionError("正在交接科研，请等待交接结果后在正式项目停止。")
             if job and job[0].is_alive():
@@ -410,6 +419,9 @@ class IdeationService:
             return data
 
     def _editable(self, data):
+        owner = self.store.active_campaign(data)
+        if owner and owner.resolve() != self.campaign_dir:
+            raise SessionError("该调研由后台委托管理，不能并发修改")
         if data["status"] in ("running", "stopping", "handoff"):
             raise SessionError("请先停止当前任务，等待停止完成后修改。")
         if data.get("run_id"):
@@ -1566,7 +1578,7 @@ class IdeationService:
                 data["rejected_cards"].append(item)
             self._save(data, event)
 
-    def confirmation(self, sid, revision, card_id):
+    def confirmation(self, sid, revision, card_id, *, resume_handoff=False, retry_missing=False):
         """Resolve a server-owned card and freeze its evidence before pipeline handoff."""
         with self.store.lock:
             data = self.snapshot(sid)
@@ -1574,9 +1586,22 @@ class IdeationService:
             if data.get("run_id"):
                 if data.get("confirmed_card_id") != card_id:
                     raise SessionError("此版本已确认另一个方案，请新建调研。")
-                return data, None
-            self._editable(data)
-            if data["phase"] != "idea_review" or data.get("approved_revision") != revision:
+                if not (resume_handoff and retry_missing):
+                    return data, None
+            retry = resume_handoff and (data["status"] == "handoff" or retry_missing)
+            if retry:
+                # The caller owns the cross-process handoff lock. Recheck all
+                # existing evidence, without allowing a new card or revision.
+                choices = [r for r in data["reviews"] if r.get("type") == "idea"
+                           and r.get("revision") == revision]
+                if (not choices or choices[-1].get("card_id") != card_id
+                        or data["status"] not in ("handoff", "completed", "interrupted", "blocked")):
+                    raise SessionError("交接记录与当前确认不一致。")
+                self._editable({**data, "run_id": None, "status": "interrupted"})
+            else:
+                self._editable(data)
+            expected_phase = "handed_off" if retry_missing else "idea_review"
+            if data["phase"] != expected_phase or data.get("approved_revision") != revision:
                 raise SessionError("须先完成当前版本的文献审核、全文精读与创新点审查。")
             card = next((c for c in data["cards"] if c["card_id"] == card_id), None)
             if not card or not (card.get("audit", {}).get("verdict") == "pass" or

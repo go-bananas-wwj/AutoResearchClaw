@@ -8,6 +8,7 @@ from researchclaw.ideation.campaign import advance, choose
 from researchclaw.ideation.service import IdeationService
 from researchclaw.ideation.store import SessionError
 from researchclaw.llm.client import IncompleteCompletion
+from tests.test_grounded_ideation import engine
 
 
 @pytest.fixture
@@ -61,12 +62,14 @@ def test_invalid_card_or_direction_is_not_accepted(survey, monkeypatch):
 
 
 @pytest.mark.parametrize('delegated', [True, False])
-def test_explicit_delegation_reaches_worker_without_changing_default(tmp_path, monkeypatch, delegated):
+def test_explicit_delegation_reaches_worker_without_changing_default(tmp_path, monkeypatch, delegated, engine):
     from researchclaw.config import RCConfig
+    from researchclaw.ideation.idea_first import IdeaFirstBatch
     from researchclaw.server.app import _app_state
-    from researchclaw.server.routes import pipeline
+    from researchclaw.server.routes import ideation
     from researchclaw.worker.execution import load_job_config
     from researchclaw.worker.jobs import read_job
+    from tests.test_ideation_idea_first import comparisons, prepared
     from pathlib import Path
 
     path = str(Path('config.rc-remote-sensing.yaml').resolve())
@@ -74,12 +77,20 @@ def test_explicit_delegation_reaches_worker_without_changing_default(tmp_path, m
     monkeypatch.chdir(tmp_path)
     monkeypatch.setitem(_app_state, 'config', config)
     monkeypatch.setitem(_app_state, 'config_path', path)
-    monkeypatch.setitem(_app_state, 'delegated_choice', {'revision': 1} if delegated else None)
-    req = pipeline.PipelineStartRequest(topic='test', brief={'topic': 'test'},
-        idempotency_key='is-' + 'a' * 20 + ':1:r1-spark-1', auto_approve=True,
-        from_stage='EXPERIMENT_DESIGN')
-    started = asyncio.run(pipeline.start_pipeline(req))
-    job = read_job(Path(started.output_dir))
+    monkeypatch.setitem(_app_state, 'ideation_service', engine)
+    host, _ = prepared(engine)
+    monkeypatch.setattr(IdeaFirstBatch, 'model', comparisons)
+    host.run()
+    data = host.data
+    card_id = data['cards'][0]['card_id']
+    if delegated:
+        monkeypatch.setattr(engine, '_json', lambda *args: dict(
+            card_id=card_id, metric_key='error', direction='minimize',
+            comparison='comparison', validation='test', risks='risk'))
+    monkeypatch.setitem(_app_state, 'delegated_choice', choose(engine, data) if delegated else None)
+    req = ideation.ConfirmRequest(revision=data['revision'], card_id=card_id)
+    started = asyncio.run(ideation.confirm_session(data['session_id'], req))
+    job = read_job(tmp_path / 'artifacts' / started['run_id'])
     assert job['auto_approve'] is delegated
     assert job.get('to_stage') == (None if delegated else 14)
     assert load_job_config(job).experiment.research_loop.enabled is delegated
@@ -141,15 +152,18 @@ def test_entry_requires_explicit_delegation():
     assert error.value.code == 2
 
 
-def test_changed_direction_invalidates_delegation():
-    from researchclaw.autopaper import survey
-    service = SimpleNamespace(
-        create=lambda *a: {"session_id": "sid", "revision": 1},
-        jobs={"sid": (SimpleNamespace(join=lambda: None),)},
-        snapshot=lambda sid: {"phase": "literature_review", "status": "waiting",
-                              "revision": 2, "direction": "different direction"})
-    with pytest.raises(SessionError, match="旧委托失效"):
-        survey(service, "test", "", 10)
+def test_changed_direction_invalidates_delegation(tmp_path):
+    from researchclaw.worker.campaign_supervisor import ensure_session, submit, path_for
+    record = submit(tmp_path, "test.yaml", "test direction", delegated=True)
+    directory = path_for(tmp_path, record["campaign_id"])
+    service = IdeationService(tmp_path / "ideation", SimpleNamespace(), recover=False, campaign_dir=directory)
+    data = service.store.create("different direction", 0, 10, session_id=record["session_id"],
+                                campaign_id=directory.name)
+    data.update(revision=2, phase="literature_review", status="waiting")
+    service.store.save(data)
+    with pytest.raises(SessionError, match="方向"):
+        ensure_session(directory, record, service)
+
 
 
 @pytest.mark.parametrize("repaired", [True, False])

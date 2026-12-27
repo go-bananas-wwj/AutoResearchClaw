@@ -42,7 +42,13 @@ def load_job_config(job: dict[str, Any]) -> Any:
 
     config = apply_overrides(RCConfig.load(job["config_path"], check_paths=False), job.get("overrides") or {})
     if job.get("paper_campaign"):
-        loop = dataclasses.replace(config.experiment.research_loop, enabled=True)
+        loop = dataclasses.replace(config.experiment.research_loop, enabled=True,
+                                   venue=job.get("campaign_venue", config.experiment.research_loop.venue))
+        if job.get("campaign_venue") == "general":
+            # A deployment's example topic, domain and conference are not a new project's instructions.
+            config = dataclasses.replace(config, project=dataclasses.replace(config.project, profile=""),
+                                         research=dataclasses.replace(config.research, domains=()),
+                                         export=dataclasses.replace(config.export, target_conference="generic"))
         config = dataclasses.replace(config, experiment=dataclasses.replace(config.experiment, research_loop=loop))
     return config
 

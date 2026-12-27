@@ -53,18 +53,26 @@ class SessionStore:
             temp.write_text(json.dumps(data, ensure_ascii=False, indent=2))
             temp.replace(target)
 
-    def create(self, direction: str, budget: float, paper_limit: int = 20) -> dict[str, Any]:
+    def create(self, direction: str, budget: float, paper_limit: int = 20, *,
+               session_id: str | None = None, campaign_id: str | None = None) -> dict[str, Any]:
         direction = direction.strip()
         if not 4 <= len(direction) <= 4000:
             raise SessionError("研究方向须为4–4000字符", 400)
         if not isinstance(paper_limit, int) or isinstance(paper_limit, bool) or not 3 <= paper_limit <= 30:
             raise SessionError("文献上限须为3–30篇", 400)
-        data = {"paper_limit": paper_limit, "session_id": "is-" + uuid.uuid4().hex[:20], "direction": direction,
+        sid = session_id or "is-" + uuid.uuid4().hex[:20]
+        if (self.directory(sid) / "session.json").exists():
+            raise SessionError("会话已存在，不能重新初始化")
+        if campaign_id is not None and not re.fullmatch(r"cp-[a-f0-9]{20}", campaign_id):
+            raise SessionError("无效的后台委托编号")
+        data = {"paper_limit": paper_limit, "session_id": sid, "direction": direction,
                 "revision": 1, "created_at": now(), "status": "pending", "phase": "retrieval",
                 "papers": [], "cards": [], "rejected_cards": [], "reviews": [],
                 "approved_revision": None, "reading": {}, "synthesis": None,
                 "search_log": [], "usage": [], "cost_usd": 0.0,
                 "budget_usd": budget, "missing": [], "run_id": None, "feedback": ""}
+        if campaign_id:
+            data["campaign_id"] = campaign_id
         self.save(data)
         return data
 
@@ -98,8 +106,19 @@ class SessionStore:
         data.update(approved_revision=None, reading={}, synthesis=None, cards=[], rejected_cards=[],
                     status="waiting", phase="literature_review", missing=[])
 
+    def active_campaign(self, data):
+        cid = data.get("campaign_id")
+        if not isinstance(cid, str) or not re.fullmatch(r"cp-[a-f0-9]{20}", cid):
+            return None
+        from researchclaw.worker.jobs import read_job
+        path = self.root.parent / "campaigns" / cid
+        job = read_job(path) or {}
+        return path if job.get("state") in ("running", "queued", "awaiting_balance", "interrupted") else None
+
     def recover(self) -> None:
         for data in self.list():
+            if self.active_campaign(data) is not None:
+                continue
             if data["status"] in ("running", "stopping", "pending", "handoff"):
                 data.update(status="interrupted", missing=["服务重启中断了任务，可从最近完成点继续。"])
                 self.save(data)
