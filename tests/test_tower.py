@@ -710,3 +710,28 @@ def test_oversized_inputs_pause_a_mission_instead_of_costing_code_attempts(tmp_p
     assert model.calls.count("rejected") == 1
     state = json.loads((tmp_path / ".tower/missions.json").read_text())
     assert state["missions"][0]["attempts"] == 0 and state["missions"][0]["status"] == "planned"
+
+
+def test_local_reviews_do_not_require_evidence_created_only_after_merge(tmp_path):
+    seen = []
+
+    class Client(FakeDeepSeek):
+        def chat(self, messages, system=None, **kw):
+            if system == tw.REVIEW_SYSTEM:
+                seen.append(json.loads(messages[0]["content"]))
+            return super().chat(messages, system=system, **kw)
+
+    model = Client(workers={"repair-1": _edit("main.py", "import methods", "import methods\n# repair")})
+    tower = _tower(tmp_path, model, check_runner=lambda path, module: (True, "assertions passed"))
+    tower.run()
+    tower.repair("integration requires a correction")
+    assert {r["mission_kind"] for r in seen} == {"layout", "req", "wire", "repair"}
+    for row in seen:
+        if row["mission_kind"] == "req":
+            assert "已在实验沙箱中实际运行" in row["check_result"]
+        else:
+            assert "合并前" in row["verification_scope"] and "合并后" in row["check_result"]
+            assert "RC_VALIDATION" in row["later_checks"] and "data_receipts" in row["later_checks"]
+    assert "仅在准入通过后" in tw.WIRE and "禁止打印或填入占位指标" in tw.WIRE
+    assert "不能单因没有整套运行凭据" in tw.REVIEW_SYSTEM
+    assert not (tmp_path / "stage-10/execution_acceptance.json").exists()
