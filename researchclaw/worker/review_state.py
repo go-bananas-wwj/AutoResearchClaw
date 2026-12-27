@@ -53,6 +53,14 @@ def disposition(root: Path, stage: int | None) -> str:
         return "scientific_stop"
     if (root / "formal_recovery_hold.json").is_file():
         return "awaiting_new_evidence"
+    repair = False
+    if (root / "validation_reviews").exists():
+        from researchclaw.pipeline.validation_review import disposition as validation_disposition
+        veto = validation_disposition(root)
+        if veto == "diagnostic_repair":
+            repair = True
+        elif veto:
+            return veto
     loop = root / "research_loop"
     for path, key, stops in (
         (root / "stage-16/protocol_check.json", "verdict", ("stop",)),
@@ -72,7 +80,6 @@ def disposition(root: Path, stage: int | None) -> str:
 
     from researchclaw.research_loop.diagnostic import pending_measurement
 
-    repair = False
     for folder in (loop / "diagnostics").glob("round-*"):
         if not re.fullmatch(r"round-\d+", folder.name):
             continue

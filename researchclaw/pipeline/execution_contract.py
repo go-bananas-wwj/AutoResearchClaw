@@ -585,7 +585,8 @@ def execution_failure(result: Any, metric: str = "", *, plan: dict | None = None
         from researchclaw.experiment.sandbox import parse_metrics
         metrics = parse_metrics(result.stdout or "")
     if not has_real_metric(metrics, metric):
-        return ("没有有限的目标科研指标，退出码 0 不构成通过。宿主只从 stdout 解析指标，接受两种格式："
+        return ("没有有限的目标科研指标，退出码 0 不构成通过。先核查登记门槛和输入范围，停止时不得补造指标。"
+                "允许继续时在工作区根目录的 results.json 保存真实结果，stdout 也可用两种格式："
                 f"单独一行 `{metric or '<主指标键>'}: <数值>`，或单独一行 "
                 f"`METRICS {{\"{metric or '<主指标键>'}\": <数值>, ...}}`（键须与主指标键完全一致）")
     if plan is not None and metric:
@@ -715,6 +716,38 @@ def declared_stop(report: dict) -> str:
     return ""
 
 
+def inspect_reports(project: Path, boundary: Path, plan: dict, *, full: bool):
+    """Only the canonical result may pass. A misplaced stop cannot be erased by a metric."""
+    from researchclaw.pipeline.result_checks import VERSION, observed_checks
+
+    accepted, errors = None, []
+    for name in ("results.json", "outputs/results.json"):
+        path = project / name
+        if (project.is_symlink() or path.parent.is_symlink() or path.is_symlink()
+                or not path.resolve().is_relative_to(boundary.resolve())):
+            errors.append(f"{name} 不是本次运行的常规文件")
+            continue
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        try:
+            report = _strict_result_object(raw)
+            stopped, issues = observed_checks(report, plan, full=full or plan.get("result_contract") == VERSION)
+            reason = stopped or declared_stop(report)
+        except (ValueError, RecursionError, OverflowError) as exc:
+            errors.append(f"{name} 格式无效：{exc}")
+            continue
+        if reason:
+            return (name, raw, report), reason, errors
+        if name != "results.json":
+            if not accepted or accepted[1] != raw:
+                errors.append("请仅写工作区根目录的 results.json，不得把结果放入 outputs 子目录或保留相冲突的副本")
+            continue
+        accepted = (name, raw, report)
+        errors.extend(issues)
+    return accepted, "", errors
+
+
 def _check_stdout_metric(stdout: str, key: str, value: float, rows: dict, plan: dict) -> None:
     """Check explicit values, not parse_metrics' aliases of the last baseline or seed."""
     from researchclaw.pipeline.experiment_tree import primary_value
@@ -754,13 +787,13 @@ def accept_formal_result(result: Any, project: Path, *, config: Any, run_dir: Pa
     """Validate an actual run before promoting its exact result, shared by stages 12 and 13."""
     from researchclaw.pipeline.experiment_tree import is_paper_campaign, primary_value, result_path
 
-    strict = is_paper_campaign(run_dir)
+    strict = is_paper_campaign(run_dir) or bool(plan.get("result_contract"))
     raw = None
     failure = ""
     if strict:
         result = _with_metrics(result, {})
         try:
-            from researchclaw.pipeline.result_checks import observed_checks, preserve_stop, scientific_stop
+            from researchclaw.pipeline.result_checks import preserve_stop, scientific_stop
             if scientific_stop(run_dir):
                 return result, "正式实验已触发停止条件，禁止再次执行或晋级", None
             if not node or tree.node(node) is None:
@@ -768,23 +801,19 @@ def accept_formal_result(result: Any, project: Path, *, config: Any, run_dir: Pa
             # A program may deliberately exit non-zero after recording an
             # ineligible experiment. Preserve the stop before considering repair.
             failed_process = result.returncode != 0 or result.timed_out
-            path = project / "results.json"
-            if (path.is_file() and not path.is_symlink() and not project.is_symlink()
-                    and path.resolve().is_relative_to(run_dir.resolve())):
-                raw = path.read_bytes()
-                structured = _strict_result_object(raw)
-                reason, missing = observed_checks(structured, plan, full=True)
-                reason = reason or declared_stop(structured)
+            report, reason, missing = inspect_reports(project, run_dir, plan, full=True)
+            if report:
+                source, raw, structured = report
                 if reason:
-                    preserve_stop(run_dir, node, reason, raw, plan)
+                    preserve_stop(run_dir, node, reason, raw, plan, source=source)
                     raise ValueError(reason)
             if failed_process:
                 failure = execution_failure(result, metric_key, plan=plan)
             else:
-                if raw is None:
-                    raise ValueError("缺少本次运行生成的常规文件")
                 if missing:
                     raise ValueError("；".join(missing))
+                if raw is None:
+                    raise ValueError("缺少本次运行生成的常规文件")
                 rows = _result_scalars(structured, strict=True)
                 value = primary_value(rows, metric_key, plan)
                 if value is None:
@@ -938,7 +967,8 @@ def formal_data_failure(project: Path, plan: dict, config: Any, run_dir: Path,
     return record.get("error", "")
 
 
-def validate_workspace(workspace: Path, *, timeout: int = 180, plan: dict | None = None) -> int:
+def validate_workspace(workspace: Path, *, timeout: int = 180, plan: dict | None = None,
+                       on_refusal=None) -> int:
     """Agent-callable host tool; actually execute in the configured sandbox."""
     from researchclaw.config import _parse_experiment_config
     from researchclaw.experiment.factory import create_sandbox
@@ -979,21 +1009,45 @@ def validate_workspace(workspace: Path, *, timeout: int = 180, plan: dict | None
     result = read_sandbox_metrics(sandbox, result, exp.mode)
     project = sandbox_project(sandbox, exp.mode)
     failure = execution_failure(result, exp.metric_key, plan=plan)
-    if plan and plan.get("protocol_review") and (project / "results.json").is_file():
+    refusal, report_hash = {}, ""
+    if plan and (plan.get("protocol_review") or plan.get("result_contract")):
         try:
-            structured = _strict_result_object((project / "results.json").read_bytes())
-            from researchclaw.pipeline.result_checks import observed_checks
-            stopped, errors = observed_checks(structured, plan, full=False)
-            failure = stopped or declared_stop(structured) or "；".join(errors) or failure
+            report, stopped, errors = inspect_reports(project, sandbox.workdir, plan, full=False)
+            if stopped:
+                from researchclaw.pipeline.activity import clean
+                source, raw, _ = report
+                (output / "validation_stop.json").write_bytes(raw)
+                refusal = {"source": source, "reason": clean(stopped, 2000),
+                           "sha256": hashlib.sha256(raw).hexdigest()}
+                failure = ("试跑报告准入条件未通过，禁止用占位值、削弱判据或打印指标修复。"
+                           "核对全量与试跑范围、读取接口及计算依据。" + source + "：" + refusal["reason"])
+            elif errors:
+                failure = "；".join(errors)
+            elif not report and plan.get("result_contract") and not failure:
+                failure = "未在工作区根目录生成完整 results.json，不能只凭 stdout 通过试跑"
+            elif report and plan.get("result_contract") and not failure:
+                from researchclaw.pipeline.experiment_tree import primary_value
+                _, raw, data = report
+                rows = _result_scalars(data, strict=True)
+                value = primary_value(rows, exp.metric_key, plan)
+                if value is None:
+                    raise ValueError("缺少可核对的主指标，不能只凭 stdout 通过试跑")
+                _check_stdout_metric(result.stdout or "", exp.metric_key, value, rows, plan)
+                report_hash = hashlib.sha256(raw).hexdigest()
+                (output / "validation_result.json").write_bytes(raw)
         except (ValueError, OSError, RecursionError) as exc:
             failure = f"验收结果格式无效：{exc}"
+    if refusal and on_refusal is not None:
+        on_refusal(refusal, raw)
     write_json(output / "execution.json", {"returncode": result.returncode,
         "stdout": result.stdout, "stderr": result.stderr, "metrics": result.metrics,
-        "failure": failure})
+        "failure": failure, **({"validation_stop": refusal} if refusal else {}),
+        **({"result_sha256": report_hash} if report_hash else {})})
     print(json.dumps({"failure": failure, "metrics": result.metrics,
                       "stdout_tail": result.stdout[-5000:], "stderr_tail": result.stderr[-5000:]}, ensure_ascii=False))
     if failure:
-        emit("validation", "沙箱试跑失败", failure + "\n" + result.stdout[-3000:] + "\n" + result.stderr[-3000:],
+        emit("validation", "试跑报告准入条件未通过" if refusal else "沙箱试跑失败",
+             failure + "\n" + result.stdout[-3000:] + "\n" + result.stderr[-3000:],
              run_dir=activity_root, phase="validation", status="failed")
         return 1
     emit("validation", "沙箱试跑获得有效指标", json.dumps(result.metrics, ensure_ascii=False),
@@ -1221,8 +1275,13 @@ def accept_final_code(files: dict[str, str], plan: dict, config: Any, run_dir: P
                       stage_dir: Path, llm: Any, *, workspace: Path | None = None,
                       tree_parent: str | None = None, tree_action: str = "implement", stage: int = 10) -> str:
     """Gate a candidate and record it as an experiment-tree node; returns the node id."""
+    from researchclaw.pipeline import validation_review
+    from researchclaw.pipeline.experiment_tree import is_paper_campaign
+    from researchclaw.pipeline.experiment_prep import prepared_root
     if llm is None:
         raise ExecutionContractError("缺少独立方法实现审查模型")
+    manifest_hashes = _manifest_hashes(plan, prepared_root(config, run_dir))
+    validation_review.require_repair(run_dir, files, plan, manifest_hashes, llm)
     exp_dir = workspace if workspace is not None else stage_dir / "experiment"
     # 清掉上一轮验收输出，失败反馈只能来自本轮
     for stale in (stage_dir / "method_acceptance.json", stage_dir / "execution_acceptance.json",
@@ -1231,7 +1290,7 @@ def accept_final_code(files: dict[str, str], plan: dict, config: Any, run_dir: P
     tree = _tree(run_dir, config)
     node = tree.add(files, action=tree_action, parent=tree_parent, stage=stage)["id"]
     syntax = []
-    for name in ("results.json", "data_manifest.json"):
+    for name in ("results.json", "data_manifest.json", "outputs/results.json"):
         if (exp_dir / name).exists():
             syntax.append(f"{name} 只能由本次入口运行生成，不能预置在源码目录")
     for name, code in files.items():
@@ -1245,11 +1304,12 @@ def accept_final_code(files: dict[str, str], plan: dict, config: Any, run_dir: P
         raise ExecutionContractError("语法检查未通过：" + "; ".join(syntax))
     (exp_dir.parent / ".rc_plan.yaml").write_text(yaml.safe_dump(plan, allow_unicode=True))
     prepare_agent_tools(exp_dir, config.experiment)
-    from researchclaw.pipeline.experiment_prep import prepared_root
-    manifest_hashes = _manifest_hashes(plan, prepared_root(config, run_dir))
     timeout = config.experiment.execution_check.validation_timeout_sec
     # 先实际执行（方法断言 → dry-run → 数据回执），再做模型审查：能跑通的代码才值得审
-    code = validate_workspace(exp_dir, timeout=timeout, plan=plan)
+    registered = is_paper_campaign(run_dir) or bool(plan.get("result_contract"))
+    def on_refusal(stop, raw):
+        validation_review.seal(run_dir, stage_dir, stop, raw, files, plan, manifest_hashes, llm)
+    code = validate_workspace(exp_dir, timeout=timeout, plan=plan, on_refusal=on_refusal if registered else None)
     out = exp_dir / ".rc-validation"
     def _read(name: str) -> dict:
         try:
@@ -1264,12 +1324,22 @@ def accept_final_code(files: dict[str, str], plan: dict, config: Any, run_dir: P
         tree.gate(node, "data_hash", (out / "data_receipts.json").is_file() or not plan.get("execution", {}).get("datasets"),
                   "data_receipts.json")
     if code != 0:
-        raise ExecutionContractError("最终代码未通过实际执行/方法断言，见 experiment/.rc-validation/")
+        if dry.get("validation_stop") and registered:
+            validation_review.require_repair(run_dir, files, plan, manifest_hashes, llm)
+            raise validation_review.ValidationHold("准入停止未找到匹配的独立复核")
+        raise ExecutionContractError("最终代码未通过实际执行/方法断言，见 experiment/.rc-validation/"
+                                     + (("\n" + dry["failure"]) if dry.get("validation_stop") else ""))
     emit("review", "正在验收最终代码与方法对应关系", run_dir=run_dir, phase="validation", status="running")
     audit_args = {}
     if plan.get("protocol_review"):
         from researchclaw.worker.campaign import observed_interfaces
         audit_args["observations"] = observed_interfaces(run_dir, stage_dir)
+        prior = validation_review.records(run_dir)
+        if prior:
+            audit_args["observations"]["prior_validation_repairs"] = [row["decision"] for row in prior]
+            audit_args["observations"]["required_recheck"] = (
+                "逐项核对此前试跑停止的修复依据，须保留冻结判据、测量范围和分母。"
+                "若通过修改门槛、过滤样本、跳过检查或填造指标掩盖失败，必须拒绝。")
     audit = audit_implementation(files, plan, confirmed_method(run_dir, plan), llm, **audit_args)
     write_json(stage_dir / "method_acceptance.json", audit)
     tree.gate(node, "review", audit["ok"], "; ".join(map(str, audit["issues"])))
@@ -1277,10 +1347,14 @@ def accept_final_code(files: dict[str, str], plan: dict, config: Any, run_dir: P
         emit("review", "方法实现需要修复", "\n".join(map(str, audit["issues"])),
              run_dir=run_dir, phase="validation", status="failed")
         raise ExecutionContractError("方法实现未通过验收：" + "; ".join(map(str, audit["issues"])))
+    validation = {}
+    if plan.get("result_contract"):
+        validation["validation_hashes"] = _validation_hashes(exp_dir, plan)
+        validation["validation_reviews"] = [row["decision_hash"] for row in validation_review.records(run_dir)]
     write_json(stage_dir / "execution_acceptance.json", {"ok": True, "code_hash": digest(files),
         "files": {name: hashlib.sha256(content.encode()).hexdigest() for name, content in files.items()},
         "plan_hash": digest(plan), "source_hash": audit["source_hash"], "validation_level": plan["execution"]["validation_level"],
-        "node": node, "data_manifest_hashes": manifest_hashes})
+        "node": node, "data_manifest_hashes": manifest_hashes, **validation})
     return node
 
 
@@ -1320,6 +1394,29 @@ def is_code_path(parts: tuple[str, ...]) -> bool:
     return not name.startswith(".") and not any(d.startswith((".", "__")) for d in dirs)
 
 
+def _validation_hashes(exp_dir: Path, plan: dict) -> dict:
+    from researchclaw.pipeline.result_checks import observed_checks
+    output = exp_dir / ".rc-validation"
+    inputs = ["method_tests.json", "execution.json", "validation_result.json"]
+    if plan.get("execution", {}).get("datasets"):
+        inputs.append("data_receipts.json")
+    if output.is_symlink() or any(not (output / key).is_file() or (output / key).is_symlink() for key in inputs):
+        raise ExecutionContractError("缺少受本次准入检查约束的试跑回执，需要重新验收")
+    try:
+        bodies = {key: (output / key).read_bytes() for key in inputs}
+        hashes = {key: hashlib.sha256(value).hexdigest() for key, value in bodies.items()}
+        execution = _strict_result_object(bodies["execution.json"])
+        report = _strict_result_object(bodies["validation_result.json"])
+        stopped, missing = observed_checks(report, plan, full=True)
+        if (stopped or missing or declared_stop(report) or execution.get("failure") or execution.get("validation_stop")
+                or execution.get("returncode") != 0 or execution.get("result_sha256") != hashes["validation_result.json"]
+                or _strict_result_object(bodies["method_tests.json"]).get("ok") is not True):
+            raise ValueError("试跑报告与验收条件不符")
+        return hashes
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ExecutionContractError(f"试跑凭据校验失败：{exc}") from exc
+
+
 def verify_accepted_code(exp_dir: Path, run_dir: Path) -> dict:
     """Bind formal execution to the exact accepted code, method and plan."""
     receipt_path = exp_dir.parent / "execution_acceptance.json"
@@ -1327,16 +1424,30 @@ def verify_accepted_code(exp_dir: Path, run_dir: Path) -> dict:
         raise ExecutionContractError("缺少最终代码验收记录，请从 CODE_GENERATION 恢复")
     receipt = json.loads(receipt_path.read_text())
     plan = yaml.safe_load((run_dir / "stage-09" / "exp_plan.yaml").read_text())
-    files = {name: (exp_dir / name).read_text() for name in receipt.get("files", {})}
+    names = receipt.get("files", {})
+    if (not isinstance(names, dict) or any(Path(name).is_absolute() or ".." in Path(name).parts
+            or (exp_dir / name).is_symlink() or not (exp_dir / name).resolve().is_relative_to(exp_dir.resolve())
+            for name in names)):
+        raise ExecutionContractError("代码验收文件不属于本次工作区")
+    files = {name: (exp_dir / name).read_text() for name in names}
     current_names = {str(p.relative_to(exp_dir)) for p in exp_dir.rglob("*.py")
                      if is_code_path(p.relative_to(exp_dir).parts)}
     approved_names = {name for name in files if name.endswith(".py")}
     if (receipt.get("ok") is not True or current_names != approved_names
-            or any((exp_dir / name).exists() for name in ("results.json", "data_manifest.json"))
+            or any((exp_dir / name).exists() for name in ("results.json", "data_manifest.json", "outputs/results.json"))
             or digest(files) != receipt.get("code_hash")
             or digest(plan) != receipt.get("plan_hash")
             or digest(confirmed_method(run_dir, plan)) != receipt.get("source_hash")):
         raise ExecutionContractError("代码、任务书或计划在验收后发生变化，请重新验收")
+    from researchclaw.pipeline import validation_review
+    if validation_review.disposition(run_dir):
+        raise ExecutionContractError("独立试跑复核未放行，禁止启动正式运行")
+    if plan.get("result_contract"):
+        reviews = {row["decision_hash"] for row in validation_review.records(run_dir)}
+        if (_validation_hashes(exp_dir, plan) != receipt.get("validation_hashes")
+                or not isinstance(receipt.get("validation_reviews"), list)
+                or not all(key in reviews for key in receipt["validation_reviews"])):
+            raise ExecutionContractError("试跑验收证据已变化，禁止启动正式运行")
     return plan
 
 
@@ -1344,6 +1455,8 @@ def refine_with_opencode(stage_dir: Path, run_dir: Path, config: Any, llm: Any) 
     """Use the same tool-using agent and acceptance gates for later revisions."""
     from researchclaw.pipeline.opencode_bridge import OpenCodeBridge
     from researchclaw.experiment.factory import create_sandbox
+    from researchclaw.pipeline.validation_review import ValidationHold
+    from researchclaw.pipeline.result_checks import scientific_stop
     plan = yaml.safe_load((run_dir / "stage-09" / "exp_plan.yaml").read_text())
     original = run_dir / "stage-10" / "experiment"
     verify_accepted_code(original, run_dir)
@@ -1393,9 +1506,12 @@ def refine_with_opencode(stage_dir: Path, run_dir: Path, config: Any, llm: Any) 
                 raise ExecutionContractError("本轮优化已到总时间预算，保留原已验收实现")
             sandbox = create_sandbox(config.experiment, candidate / "sandbox")
             rerun = sandbox.run_project(experiment, timeout_sec=min(config.experiment.time_budget_sec, remaining))
-            rerun = read_sandbox_metrics(sandbox, rerun, config.experiment.mode)
-            failure = execution_failure(rerun, config.experiment.metric_key, plan=plan) or formal_data_failure(
-                sandbox_project(sandbox, config.experiment.mode), plan, config, run_dir, candidate, candidate, node)
+            rerun, failure, _ = accept_formal_result(
+                rerun, sandbox_project(sandbox, config.experiment.mode), config=config, run_dir=run_dir,
+                plan=plan, metric_key=config.experiment.metric_key, tree=_tree(run_dir, config), node=node,
+                accepted_dir=candidate, output_dir=candidate)
+            if scientific_stop(run_dir):
+                raise ValidationHold("正式运行已触发停止，禁止继续优化")
             record.update(node=node, formal_failure=failure)
             record["sandbox"] = {"stdout": rerun.stdout, "stderr": rerun.stderr,
                 "metrics": rerun.metrics, "returncode": rerun.returncode,
@@ -1412,6 +1528,8 @@ def refine_with_opencode(stage_dir: Path, run_dir: Path, config: Any, llm: Any) 
                 best_receipt = json.loads((candidate / "execution_acceptance.json").read_text())
                 record["improved"] = True
             feedback = json.dumps(record, ensure_ascii=False)
+        except ValidationHold:
+            raise
         except (ExecutionContractError, OSError, RuntimeError, ValueError) as exc:
             record["error"] = str(exc)
             feedback = json.dumps(record, ensure_ascii=False)

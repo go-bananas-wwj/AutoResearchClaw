@@ -30,7 +30,14 @@ def _stop_receipt(root: Path) -> dict:
     node = marker.get("node")
     if not isinstance(node, str) or not re.fullmatch("n[0-9]+", node):
         raise ValueError("停止回执缺少有效正式节点")
-    raw = result_path(root, node)
+    source = marker.get("source", "results.json")
+    if source not in ("results.json", "outputs/results.json") and not (
+            re.fullmatch("[a-f0-9]{64}", str(marker.get("results_sha256")))
+            and source == "refusal-" + marker["results_sha256"] + ".json"):
+        raise ValueError("停止回执中的结果路径无效")
+    raw = result_path(root, node).parent / source
+    if raw.parent.is_symlink():
+        raise ValueError("停止证据目录无效")
     if _proof(root, raw) != marker.get("results_sha256"):
         raise ValueError("停止回执与本轮结果不符")
     return {"node":node, "reason":clean(str(marker.get("reason","")),600),
@@ -58,6 +65,14 @@ def _project(root: Path, owner: str, terminal: str) -> dict:
              "research_loop/response/review.json","research_loop/response/after.json","stage-16/protocol_check.json",
              "stage-16/paper_status.json","stage-23/decision.json","pipeline_summary.json","checkpoint.json")
     proof["evidence"] = {name:_proof(root,root/name) for name in files if (root/name).exists()}
+    if (root / "validation_reviews").exists():
+        from researchclaw.pipeline.validation_review import records
+        checks = records(root)
+        if checks:
+            proof["validation_reviews"] = [{"decision_hash": row["decision_hash"], "action": row["decision"]["action"]}
+                                            for row in checks]
+            if terminal == "completed" and any(row["decision"]["action"] == "hold" for row in checks):
+                raise ValueError("试跑准入停止仍然有效，不能确认交付")
     if terminal == "completed":
         if (job.get("state") != "completed" or summary.get("final_stage") != 23
                 or summary.get("final_status") != "done" or summary.get("stages_failed") != 0):
