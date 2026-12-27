@@ -753,55 +753,9 @@ def _execute_experiment_run(
     )
 
 
-def _registered_candidate(*, files, workspace, stage_dir, run_dir, config, llm, plan, record):
-    """The linear co-pilot path must authorize a candidate before its first full execution."""
-    from researchclaw.experiment.factory import create_sandbox
-    from researchclaw.pipeline import execution_contract as contract
-    from researchclaw.pipeline.experiment_tree import primary_value
-    from researchclaw.pipeline.result_checks import scientific_stop
-    from researchclaw.pipeline.validation_review import ValidationHold
-    from researchclaw.worker import jobs, review_state
-
-    def require_active():
-        if jobs.cancel_requested(run_dir):
-            raise InterruptedError("已停止候选评估")
-        if review_state.disposition(run_dir, 13) not in ("", "diagnostic_repair"):
-            raise ValidationHold("项目已有停止或待处理的审查凭据，保留原实验记录")
-
-    require_active()
-    tree = contract._tree(run_dir, config)
-    accepted = stage_dir / f"acceptance_v{record['iteration']}"
-    accepted.mkdir(exist_ok=True)
-    node = contract.accept_final_code(files, plan, config, run_dir, accepted, llm, workspace=workspace,
-                                      tree_parent=(tree.best() or {}).get("node"), tree_action="improve", stage=13)
-    if contract.verify_accepted_code(workspace, run_dir, accepted_dir=accepted) != plan:
-        raise contract.ExecutionContractError("候选代码或输入与验收记录不符")
-    contract.verify_formal_inputs(run_dir, config, plan, accepted, node=node)
-    record.update(node=node, method_accepted=True)
-    require_active()
-    exp = config.experiment
-    sandbox = create_sandbox(exp, accepted / "sandbox")
-    if hasattr(sandbox, "run_project_detached"):
-        key = f"{run_dir.name[-6:]}-{node}"
-        state_root = run_dir / ".formal_runs"
-        result = sandbox.run_project_detached(workspace, run_key=key, state_root=state_root,
-                                              timeout_sec=exp.time_budget_sec)
-        project = state_root / key
-    else:
-        result = sandbox.run_project(workspace, timeout_sec=exp.time_budget_sec)
-        project = contract.sandbox_project(sandbox, exp.mode)
-    checked, failure, _ = contract.accept_formal_result(
-        result, project, config=config, run_dir=run_dir, plan=plan, metric_key=exp.metric_key,
-        tree=tree, node=node, accepted_dir=accepted, output_dir=accepted)
-    record["formal_failure"] = failure
-    record["sandbox"] = {"returncode": checked.returncode, "metrics": checked.metrics if not failure else {},
-                         "elapsed_sec": checked.elapsed_sec, "timed_out": checked.timed_out,
-                         "stdout": (checked.stdout or "")[:50000], "stderr": (checked.stderr or "")[:2000]}
-    if scientific_stop(run_dir):
-        raise ValidationHold("正式候选触发停止，禁止继续优化或改报其他结果")
-    record["ratchet_blocked"] = (tree.best() or {}).get("node") != node
-    record["metric"] = None if failure else primary_value(checked.metrics, exp.metric_key, plan)
-    return record["metric"]
+def _registered_candidate(**kwargs):
+    from researchclaw.pipeline.linear_formal import candidate
+    return candidate(**kwargs)
 
 
 def _execute_iterative_refine(
@@ -1325,7 +1279,33 @@ def _execute_iterative_refine(
     # P1: Track metrics history for saturation detection
     _metrics_history: list[float | None] = [baseline_metric]
 
-    for iteration in range(1, max_iterations + 1):
+    start_iteration = 1
+    if registered:
+        from researchclaw.pipeline.linear_formal import replay
+        for record in replay(run_dir, stage_dir, config, plan):
+            start_iteration = record["iteration"] + 1
+            metric_val = record.get("metric")
+            _metrics_history.append(metric_val)
+            if metric_val is not None:
+                consecutive_no_metrics = 0
+                if _is_better(metric_val, best_metric) and not record.get("ratchet_blocked"):
+                    best_metric = metric_val
+                    best_version = f"experiment_v{record['iteration']}/"
+                    best_files = load_project_files(stage_dir / best_version)
+                    record["improved"] = True
+                    no_improve_streak = 0
+                else:
+                    no_improve_streak += 1
+            else:
+                consecutive_no_metrics += 1
+            log["iterations"].append(record)
+        if no_improve_streak >= 2 or consecutive_no_metrics >= 3:
+            log["converged"] = no_improve_streak >= 2
+            log["stop_reason"] = ("no_improvement_for_2_iterations" if log["converged"]
+                                  else "consecutive_no_metrics")
+            start_iteration = max_iterations + 1
+
+    for iteration in range(start_iteration, max_iterations + 1):
         # BUG-57: Check wall-clock time before starting a new iteration
         _elapsed = _time_bug57.monotonic() - _refine_start_time
         if _elapsed > _max_refine_wall_sec:
@@ -1548,7 +1528,7 @@ def _execute_iterative_refine(
             try:
                 metric_val = _registered_candidate(
                     files=candidate_files, workspace=version_dir, stage_dir=stage_dir, run_dir=run_dir,
-                    config=config, llm=llm, plan=plan, record=iter_record)
+                    config=config, llm=llm, plan=plan, record=iter_record, prior=log["iterations"])
             except ExecutionContractError as exc:
                 iter_record.update(method_accepted=False, acceptance_error=str(exc), metric=None)
                 logger.warning("Registered candidate rejected: %s", exc)

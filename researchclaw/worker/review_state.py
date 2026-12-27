@@ -53,6 +53,13 @@ def disposition(root: Path, stage: int | None) -> str:
         return "scientific_stop"
     if (root / "formal_recovery_hold.json").is_file():
         return "awaiting_new_evidence"
+    if (root / ".linear_formal").exists():
+        from researchclaw.pipeline.linear_formal import pending_node
+        try:
+            if pending_node(root) and stage is not None and stage != 13:
+                return "invalid_review"
+        except (OSError, ValueError, TypeError, KeyError):
+            return "invalid_review"
     repair = False
     if (root / "validation_reviews").exists() or (root / ".validation_trials").exists():
         from researchclaw.pipeline.validation_review import disposition as validation_disposition

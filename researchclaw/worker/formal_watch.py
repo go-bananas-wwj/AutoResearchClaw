@@ -136,6 +136,12 @@ def matches_resume(root: Path, key: str, stage: int | None) -> bool:
     if stage == 12:
         directory = root / "stage-10"
     elif stage in (13, 16):
+        if stage == 13 and (root / ".linear_formal").exists():
+            from researchclaw.pipeline.linear_formal import pending_node
+            try:
+                return pending_node(root) == node
+            except (OSError, ValueError, TypeError, KeyError):
+                return False
         loop = root / "research_loop"
         number = read(loop / "state.json").get("round")
         if type(number) is not int or number < 1:

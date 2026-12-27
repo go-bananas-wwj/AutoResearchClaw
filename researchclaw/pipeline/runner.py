@@ -634,8 +634,8 @@ def execute_pipeline(
                                        artifacts=(), evidence_refs=("scientific_stop.json",),
                                        error="已记录科学停止，不能继续执行或写作"))
             break
-        if any((run_dir / name).exists() for name in ("validation_reviews", ".validation_trials")):
-            from researchclaw.pipeline.validation_review import disposition
+        if any((run_dir / name).exists() for name in ("validation_reviews", ".validation_trials", ".linear_formal")):
+            from researchclaw.worker.review_state import disposition
             if disposition(run_dir, int(stage)) not in ("", "diagnostic_repair"):
                 results.append(StageResult(stage=stage, status=StageStatus.FAILED,
                                            artifacts=(), evidence_refs=(),
