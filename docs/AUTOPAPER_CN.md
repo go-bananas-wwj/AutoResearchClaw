@@ -77,6 +77,7 @@ docker compose exec -T worker python -m researchclaw.autopaper --resume "$CAMPAI
 
 - 当前实现覆盖能够在 Docker 中完成数据准备、程序化实验和评测的项目。实验要求、方法、对照、指标及数据来源由科研模型写入本次运行目录。数据接入仍需配套工具。仅凭任意网页地址、需要登录的门户或实验室采样无法自动取得数据。
 - 公开文件工具 `http_file` 要求完整 HTTPS 直链逐字出现在入选论文正文，端口 443、无凭据、无跳转、大小可核实。长文和后续论文均会进入带出处的链接索引。普通文件不要求地理坐标。空间数据工具保留自身的坐标、目录、影像对与授权检查。
+- 公开数据存档工具 `zenodo_record` 只使用在已选论文原文里出现的明确版本 DOI。经 [Zenodo Records 接口](https://developers.zenodo.org/) 核实记录、公开状态、数据类型和许可标识后，由模型指定文件名列表或选择全部文件。元数据变更、下载字节数不符或发布方校验值不符会拒绝入库。概念 DOI、需要跳转或授权的受限记录不能用作已核准文件。
 - 模板使用 DeepSeek Flash，关闭兜底模型与自动外发。密钥只放在宿主环境或未跟踪的 `.env`。数据目录在控制面与沙箱同路径挂载，沙箱只读。换机器时同步调整 `data_base`、`docker.data_mounts`、Compose 挂载与 `RC_HOST_REPO`。
 - 当前本地配置美元上限为 0，表示不限额。日志用量含保守预留，实际费用以供应商为准。数据处理额度和容量按单个项目计划核验，转向可能产生额外用量。异步付费工具在发请求前写入本机共享记录，超时或回执丢失时先对账。不能仅凭远端列表暂时为空重复付费。
 - 可用 `python -m researchclaw.worker.snapshot artifacts/RUN_ID artifacts/reports/RUN_ID --bundle` 在 worker 内导出内部核验包。包内可能含本机路径，不含原始数据与预处理数组。解压后执行 `sha256sum -c SHA256SUMS` 可核对一致性。停止记录单独保存，不写入论文交付目录。

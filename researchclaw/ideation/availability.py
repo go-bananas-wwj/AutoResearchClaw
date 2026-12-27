@@ -56,17 +56,16 @@ def inventory(service, data):
                 continue
             params = acq.get("params") or {}
             receipt = plan.get("estimates", {}).get(str(index), {})
-            published = getattr(tool, "requires_published_url", False) is True
+            published = planner.requires_fulltext(tool)
             if published:
                 # Never probe or expose a previous link merely because its paper ID survived.
                 try:
                     text = "\n\n".join(p["location"] + "\n" + p["text"] for p in material["pages"])
-                    source_hash = planner._published_source(target, params, text)
-                    previous = {k: v for k, v in receipt.items() if k != "selection_sha256"}
-                    if (source_hash != previous.get("source_text_sha256")
-                            or planner._selection_hash(acq, target, previous) != receipt.get("selection_sha256")):
+                    source_hash = planner._published_source(target, params, text,tool)
+                    if source_hash != receipt.get("source_text_sha256"):
                         continue
-                except (KeyError, ValueError, TypeError):
+                    previous = planner._load_selection(root,acq,target,receipt,source_hash=source_hash)
+                except (KeyError, ValueError, TypeError, OSError):
                     continue
             record = {"tool": acq["tool"], "target": target, "params": params, "origin": rid}
             records.append(record)
@@ -77,8 +76,11 @@ def inventory(service, data):
                                            ("items", "collection", "asset", "bytes", "gb") if k in estimate}
                     if published:
                         record["catalogue"]["version"] = (
-                            "changed" if estimate.get("etag") != previous.get("etag")
+                            "changed" if estimate.get("assets") != previous.get("assets")
+                            or estimate.get("license") != previous.get("license")
+                            or estimate.get("etag") != previous.get("etag")
                             or estimate["bytes"] != previous.get("bytes")
+                            else "matching_catalogue" if estimate.get("assets")
                             else "matching_etag" if estimate.get("etag") else "unverified")
                     continue
                 if remote is None:

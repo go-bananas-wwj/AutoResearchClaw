@@ -170,6 +170,9 @@ def _registered(base, path, *, verify=False):
         elif kind == "http_file":
             _require(entry.get("source_url"), "直链文件缺少原始来源")
             result.products.add(("http", _url(entry["source_url"])))
+        elif kind == "zenodo_record":
+            _require(entry.get("collection") and entry.get("source_url"), "归档来源缺少数据集系列或文件地址")
+            result.products.add(("zenodo",entry["collection"]))
         else:
             raise _Invalid("存在尚无法核对独立性的原始数据类型")
     if result.products:
@@ -294,6 +297,10 @@ def _candidate(root, plan, estimates):
             url = _url(req["params"]["url"])
             products.products.add(("http", url))
             products.urls.add(url)
+        elif tool == "zenodo_record":
+            _require(selected.get("collection") and selected.get("assets"), "归档记录缺少具体版本文件")
+            products.products.add(("zenodo",selected["collection"]))
+            products.urls.update(_url(item["url"]) for item in selected["assets"].values())
         else:
             raise _Invalid("所选来源尚无法证明观测独立性")
     _require(products.products, "新的独立观测不能为空")

@@ -82,7 +82,10 @@ def _candidate_urls(text: str) -> dict[str, int]:
 
 def link_evidence(paper_id: str, original: str, safe: str) -> dict | None:
     """Inspect the entire paper, including appendices beyond the model's full-text window."""
+    from researchclaw.data_acquisition.zenodo import identifiers
     urls = _candidate_urls(safe)
+    dois = dict(identifiers(safe))
+    urls = {**dois, **urls}
     if not urls:
         return None
     rows = []
@@ -100,7 +103,7 @@ def link_evidence(paper_id: str, original: str, safe: str) -> dict | None:
             if url not in original:
                 continue
             excerpt = url
-        item = {"url": url, "excerpt": excerpt}
+        item = {"doi" if url in dois else "url": url, "excerpt": excerpt}
         remaining -= len(json.dumps(item, ensure_ascii=False).encode())
         if remaining < 0:
             break
@@ -117,6 +120,8 @@ def link_index(papers: list[dict]) -> dict:
         return {}
     result = {"papers": [], "boundary": "以下是入选全文中的 HTTPS 原文线索，未联网核验，不能证明可下载、"
               "内容、许可或适用性。由模型判断是否使用，仍须通过工具检索与预审。omitted 为各篇省略的链接数。"}
+    if any("doi" in lead for item in papers for lead in item["links"]):
+        result["boundary"] = result["boundary"].replace("HTTPS", "HTTPS 和数据集 DOI")
 
     def size(obj):
         return len(json.dumps(obj, ensure_ascii=False).encode())
@@ -204,7 +209,7 @@ def inspect_file(params: dict) -> dict:
             **({"etag": etag} if re.fullmatch(r'"[!#-~]{1,256}"', etag) else {})}
 
 
-def download(params: dict, ctx) -> tuple[Path, str]:
+def download(params: dict, ctx, *, checksum=None) -> tuple[Path, str]:
     """Bind downloaded bytes to the reviewed URL, byte budget and strong ETag."""
     name = filename(params)
     estimate = ctx.estimate or {}
@@ -219,12 +224,21 @@ def download(params: dict, ctx) -> tuple[Path, str]:
         raise ValueError("直链缓存路径越界或包含符号链接")
     root.mkdir(parents=True, exist_ok=True)
     entry_id = f"{ctx.target['id']}/http/{key}/{name}"
+    provider_hash = None
+    if checksum:
+        algorithm, _, expected = checksum.partition(":")
+        if algorithm not in ("md5","sha256"):
+            raise ValueError("不支持的公开归档文件校验值")
+        # The repository checksum checks transfer integrity. Host identity is always SHA-256.
+        provider_hash = hashlib.new(algorithm,usedforsecurity=False)
+        entry_id = f"{ctx.target['id']}/archive/{key}/{name}"
     previous = ctx.manifest.get(entry_id)
     if previous and previous.get("etag") == etag and previous.get("bytes") == size:
         sha = previous.get("sha256", "")
         if re.fullmatch(r"[a-f0-9]{64}", sha):
             cached = root / sha / name
-            if (etag and cached.resolve() == root.resolve() / sha / name and cached.is_file()
+            if ((etag or (checksum and previous.get("repository_checksum") == checksum))
+                    and cached.resolve() == root.resolve() / sha / name and cached.is_file()
                     and cached.stat().st_size == size and sha256_file(cached) == sha):
                 return cached, entry_id
 
@@ -247,8 +261,12 @@ def download(params: dict, ctx) -> tuple[Path, str]:
                         raise ValueError("直链下载超过已批准字节数")
                     stream.write(data)
                     digest.update(data)
+                    if provider_hash:
+                        provider_hash.update(data)
         if received != size:
             raise ValueError("直链下载与已批准字节数不符")
+        if provider_hash and provider_hash.hexdigest() != expected:
+            raise ValueError("归档数据文件内容与发布方校验值不符")
         sha = digest.hexdigest()
         if (previous and previous.get("etag") == etag and previous.get("bytes") == size
                 and previous.get("sha256") != sha):

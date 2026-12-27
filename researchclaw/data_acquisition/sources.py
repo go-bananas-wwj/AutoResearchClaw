@@ -32,6 +32,7 @@ from researchclaw.data_acquisition import public_file
 from researchclaw.data_acquisition.download import fetch
 from researchclaw.data_acquisition.manifest import Manifest
 from researchclaw.data_acquisition.submissions import Submissions, request_key
+from researchclaw.data_acquisition.zenodo import ZenodoRecord
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,7 @@ class Context:
         previous = self.manifest.get(entry_id)
         if not previous or previous.get("path") != str(path.relative_to(self.manifest.root)):
             self.manifest.add_file(entry_id, path, **metadata)
-        elif metadata.get("kind") == "http_file":
+        elif metadata.get("kind") in ("http_file", "zenodo_record"):
             # A new validator or license can describe the same physical bytes.
             previous.update(metadata)
         # Preserve the recorded hash on reuse. Manifest.verify checks it again.
@@ -640,4 +641,4 @@ class HttpFile:
         return {"files": 1}
 
 
-REGISTRY = {tool.name: tool for tool in (AsfInsarBurst(), PlanetaryComputer(), HttpFile())}
+REGISTRY = {tool.name: tool for tool in (AsfInsarBurst(), PlanetaryComputer(), HttpFile(), ZenodoRecord())}

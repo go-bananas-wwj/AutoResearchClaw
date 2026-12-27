@@ -154,13 +154,19 @@ def evidence(run_dir: Path, *, fulltext_papers: int = 8, fulltext_chars: int = 4
     return result
 
 
-def _published_source(target: dict, params: dict, text: str) -> str:
+def requires_fulltext(tool):
+    return any(getattr(tool,field,False) is True for field in ("requires_published_url","requires_published_doi"))
+
+
+def _published_source(target: dict, params: dict, text: str, tool=None) -> str:
     """Do not let a partial URL, a fabricated quote, or a guessed path authorize a request."""
-    public_file.filename(params)
     ref = target["reference"] if isinstance(target.get("reference"), dict) else {}
     quote = ref.get("quote")
     if not text or not isinstance(quote, str) or len(norm(quote)) < 6 or norm(quote) not in norm(text):
         raise ValueError("缺少入选文献中逐字核对的直链数据依据")
+    if getattr(tool,"requires_published_doi",False) is True:
+        return tool.validate_identifier(params,text)
+    public_file.filename(params)
     url = params["url"]
     if not re.search(r'(?<![a-zA-Z0-9_:/=])' + re.escape(url) +
                      r"""(?=$|[\s<>"'，。、；）】]|[.,;:)\]](?:$|\s))""", text):
@@ -194,7 +200,7 @@ def _selection_receipt(run_dir: Path, request: dict, target: dict, estimate: dic
     return _selection_summary(estimate, key)
 
 
-def _load_selection(run_dir: Path, request: dict, target: dict, receipt: dict) -> dict:
+def _load_selection(run_dir: Path, request: dict, target: dict, receipt: dict, *, source_hash=None) -> dict:
     key = receipt.get("selection_sha256")
     if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{64}", key):
         raise ValueError("缺少检索凭证，请重新预审")
@@ -209,7 +215,11 @@ def _load_selection(run_dir: Path, request: dict, target: dict, receipt: dict) -
             # Recovery may have archived the snapshot. Only an identical new
             # search can reuse the old authorization, even at the same cost.
             tool = REGISTRY[request["tool"]]
+            if requires_fulltext(tool) and (not source_hash or receipt.get("source_text_sha256") != source_hash):
+                raise ValueError("当前原文未授权重新查询该目录")
             estimate = tool.estimate(request.get("params") or {}, target)
+            if source_hash:
+                estimate["source_text_sha256"] = source_hash
             if _selection_hash(request, target, estimate) == key:
                 _selection_receipt(run_dir, request, target, estimate)
     if _selection_hash(request, target, estimate) != key or _selection_summary(estimate, key) != receipt:
@@ -288,9 +298,9 @@ def validate(plan: Any, run_dir: Path, budget: dict[str, float]) -> tuple[list[s
             continue
         try:
             params = acq.get("params") or {}
-            published = getattr(tool, "requires_published_url", False) is True
+            published = requires_fulltext(tool)
             if published:
-                source_hash = _published_source(target, params, originals[acq["target"]] if selected else "")
+                source_hash = _published_source(target, params, originals[acq["target"]] if selected else "",tool)
             est = tool.estimate(params, target)
             if published:
                 est["source_text_sha256"] = source_hash
@@ -526,11 +536,14 @@ def execute(plan: dict[str, Any], run_dir: Path, base: Path, *, should_stop: Cal
         if should_stop():
             raise InterruptedError("运行已被停止")
         target = targets[acq["target"]]
-        estimate = _load_selection(run_dir, acq, target, plan.get("estimates", {}).get(str(i), {}))
-        if getattr(REGISTRY[acq["tool"]], "requires_published_url", False) is True:
+        tool = REGISTRY[acq["tool"]]
+        source_hash = None
+        if requires_fulltext(tool):
             text = _approved_text(run_dir, target["reference"]["paper_id"], selected) if selected else ""
-            if estimate.get("source_text_sha256") != _published_source(target, acq["params"], text):
+            source_hash = _published_source(target, acq["params"], text,tool)
+            if plan.get("estimates",{}).get(str(i),{}).get("source_text_sha256") != source_hash:
                 raise ValueError("直链原文版本与检索凭证不符，请重新预审")
+        estimate = _load_selection(run_dir,acq,target,plan.get("estimates",{}).get(str(i),{}),source_hash=source_hash)
         contexts.append((acq, Context(base, manifest, target, should_stop, emit, poll_sec,
                                       estimate=estimate, submitted_pairs=submitted)))
     if not contexts:
