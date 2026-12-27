@@ -100,7 +100,7 @@ class FakeLLM:
                                           'issue': 'unexplained notation', 'change': 'define the symbol'}]})
         elif '翻译' in system:
             out = '中文 ' + messages[0]['content']
-        elif system.startswith('为这篇 IEEE GRSL letter 写英文摘要'):
+        elif system.startswith(pp.ABSTRACT_SYSTEM):
             out = f'CRPS is 413.45 mm against 15.89 mm for SBAS.'
         else:
             out = 'The leave-one-landslide CRPS is 413.45 mm \\cite{smith2020}, see Fig.~\\ref{fig:crps}.'
@@ -155,7 +155,7 @@ def test_unsupported_number_is_sent_back_to_section(tmp_path, monkeypatch):
         if '修改已有的这一节' in (system or ''):
             fixes.append(messages[0]['content'])
             return SimpleNamespace(content='The CRPS is 413.45 mm.')
-        if system and 'IEEE Geoscience and Remote Sensing Letters 投稿的一节' in system:
+        if system == pp.SECTION_SYSTEM:
             return SimpleNamespace(content='The CRPS dropped by 77.7 percent.')
         return orig(messages, system=system, **kw)
     llm.chat = chat
@@ -185,3 +185,39 @@ def test_compile_errors_without_line_use_last_opened_file(tmp_path, monkeypatch)
     monkeypatch.setattr(latex.subprocess, 'run', fake_run)
     out = latex.compile_tex(tmp_path, 'paper.tex')
     assert not out['ok'] and out['errors'][0].startswith('sections/results.tex:0: Missing $ inserted.')
+
+
+def test_general_profile_does_not_require_an_ieee_letter_or_figures(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from researchclaw.research_loop.venues import venue_profile
+    run, tree = _run(tmp_path)
+    cfg = _config()
+    cfg.experiment.research_loop = replace(cfg.experiment.research_loop, venue="general")
+    outline = {**OUTLINE, 'figures': [], 'sections': [{**s,'target_words':1200} for s in SECTIONS]}
+
+    class GenericLLM(FakeLLM):
+        def chat(self,messages,system=None,**kwargs):
+            assert "GRSL" not in system and "Geoscience" not in system
+            if "第一作者" in system:
+                return SimpleNamespace(content=json.dumps(outline,ensure_ascii=False))
+            if system.startswith(pp.ABSTRACT_SYSTEM) or system in (pp.REVIEW_SYSTEM, pp.SECTION_SYSTEM):
+                assert json.loads(messages[0]["content"])["venue"]["id"] == "general"
+            if system == pp.SECTION_SYSTEM:
+                return SimpleNamespace(content=r"Recorded numerical measurement \cite{smith2020}.")
+            return super().chat(messages,system=system,**kwargs)
+    def compile_fixture(workdir, tex='paper.tex', engine='pdf', timeout=300):
+        (workdir / tex.replace('.tex','.pdf')).write_bytes(b'%PDF')
+        return {'ok':True, 'pages':7,'errors':[], 'log_tail':''}
+    monkeypatch.setattr(pp,'compile_tex',compile_fixture)
+    writer = pp.PaperWriter(run,cfg,GenericLLM(),tree)
+    report = writer.run()
+    assert report["ok"] and report["max_pages"] == venue_profile("general")["max_pages"]
+    tex = (writer.dir/"paper.tex").read_text()
+    assert r"\documentclass[10pt,twocolumn]{article}" in tex and "IEEE" not in tex
+    assert "paper.tex" in pp.export_paper(run, run / "stage-22")
+    assert writer.venue["id"] == "general"
+    previous = writer.dir
+    with_other_format = pp.PaperWriter(run,_config(),None,tree)
+    assert with_other_format.venue["id"]=="grsl"
+    assert not (previous/"paper.tex").exists()
+    assert list(previous.parent.glob("paper_superseded_*/paper.tex"))

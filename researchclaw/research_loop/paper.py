@@ -1,9 +1,9 @@
-"""v2 写作：按目标期刊（GRSL）与论文方法论，从立项书、研究循环与证据账本写出可编译的英文稿。
+"""v2 写作：按指定稿件档案，从立项书、研究循环与证据账本写出可编译的英文稿。
 
 流程（每步产物落在 research_loop/paper/，已完成即复用；模型回复另有提示词哈希缓存）：
   方法论大纲（一个核心贡献、OCAR 叙事、每条主张指向账本/文献/图）→ 论文图（模型写 paper_figures.py
   在沙箱里从最佳节点的结果画图；示意图用 TikZ）→ 逐节写作（每节独立请求）→ 摘要 →
-  真实编译 + 页数 + 主张校验，问题回给对应小节修改 → 独立审稿人（GRSL 审稿口径），重大问题回到小节修订
+  真实编译 + 页数 + 主张校验，问题回给对应小节修改 → 独立审稿人，重大问题回到小节修订
   → 中文对照稿（逐节翻译，数字多重集对照）。
 宿主只做校验与组装；论文内容全部由模型撰写。"""
 
@@ -39,9 +39,9 @@ METHODOLOGY = """论文方法论（必须遵守）：
 - 结果如实：若成功标准未达到，就写机制可行性与失效归因，明确不作性能优越性声明；负结果也是结果。
 - 每段"背景—内容—结论"；每个数字都来自证据账本，每个引用都在文献列表里。"""
 
-OUTLINE_SYSTEM = """你是这篇期刊短文（letter）的第一作者，先写大纲。
+OUTLINE_SYSTEM = """你是这篇研究论文的第一作者，先写大纲。
 """ + METHODOLOGY + """
-期刊约束见 venue（页数上限、图数范围、语言）。GRSL letter 正文约 2500–3000 词（含图注），图 3–5 张。
+按 venue 指定的页数上限、图数范围、语言和正文词数目标规划大纲。未指定目标刊物时不要假设论文所属学科或投稿期刊。
 evidence 引用格式：result:<账本结果名>、setting:<账本设置名>、lit:<文献键>、fig:<图 id>、data:<数据来源名>，必须是输入中真实存在的名字。
 图分两类：kind=data（从结果文件画，data_keys 列出用到的结果键前缀，必须在 results_schema 中）或 kind=schematic（方法示意图，最多 1 张）。
 输出 JSON（字段名照抄）：
@@ -62,13 +62,13 @@ FIGURE_SYSTEM = """你为期刊论文编写画图脚本 paper_figures.py（Pytho
 只使用 results.json 里真实存在的数据，缺数据就打印原因并跳过该图（不得编造或插值造数据）；最后打印 RC_FIGURES_OK。
 只输出完整的 Python 源码，不要解释，不要 Markdown 围栏。"""
 
-SCHEMATIC_SYSTEM = """你为 IEEE 期刊论文画一张方法示意图，用 TikZ（只用 tikz 基本库与 arrows.meta、positioning、shapes 库）。
+SCHEMATIC_SYSTEM = """你为研究论文画一张方法示意图，用 TikZ（只用 tikz 基本库与 arrows.meta、positioning、shapes 库）。
 图中所有文字必须是英文 ASCII（论文用 pdflatex 编译，不能出现中文或其他非 ASCII 字符；希腊字母用数学模式如 $\\phi$）。
 若给出 previous_problems（上次编译错误），只修正这些问题。
 只输出一个 tikzpicture 环境（\\begin{tikzpicture}...\\end{tikzpicture}），宽度不超过单栏 3.5in（必要时用 scale），
 字体用 \\footnotesize，框图清楚表达方法的数据流与关键步骤。不要 Markdown 围栏，不要解释。"""
 
-SECTION_SYSTEM = """你在写 IEEE Geoscience and Remote Sensing Letters 投稿的一节（英文，学术、简洁、准确）。
+SECTION_SYSTEM = """你在写英文研究论文的一节。遵守 venue 给出的稿件要求，学术、简洁、准确。
 """ + METHODOLOGY + """
 写作规则：
 - 只输出该节正文的 LaTeX（不要 \\section 命令、不要 figure 环境、不要 preamble、不要 Markdown 围栏）。
@@ -82,11 +82,12 @@ SECTION_SYSTEM = """你在写 IEEE Geoscience and Remote Sensing Letters 投稿�
 FIX_SYSTEM = SECTION_SYSTEM + """
 现在你要修改已有的这一节：problems 列出编译错误、页数超限、无出处数字/引用或审稿意见。只修正这些问题，其余内容保持不变，输出修改后的完整小节 LaTeX。"""
 
-ABSTRACT_SYSTEM = """为这篇 IEEE GRSL letter 写英文摘要：150–250 词、一段、五句结构（背景、缺口、做法、关键结果带数字、意义），
+ABSTRACT_SYSTEM = """为这篇研究论文写英文摘要，按 venue.abstract_words 的词数范围写一段，使用五句结构（背景、缺口、做法、关键结果带数字、意义），
 数字只能来自 ledger，与正文一致，不要引用。只输出摘要正文（不要 abstract 环境，不要围栏）。"""
 
-REVIEW_SYSTEM = """你是 IEEE Geoscience and Remote Sensing Letters 的独立审稿人。仅根据当前论文与证据从零严格审查：
-新颖且重要、实验数据完整（方法、条件、对照）、结论被结果支持、写作清晰、≤5 页、3–5 张图、图注可独立阅读。
+REVIEW_SYSTEM = """你是独立审稿人。仅根据当前稿件、证据与指定的 venue 档案从零严格审查：
+新颖性与意义、实验数据完整性（方法、条件、对照）、结论被结果支持、写作清晰、图注可独立阅读。
+核对 venue 的页数与图数范围。通用稿件不推断特定期刊的政策、分区或录用可能。
 同时核对：论文数字是否与 ledger 一致；是否夸大（未达到 charter 成功标准却声称优越）；局限是否如实；
 是否回答了 charter 的科学问题；基线与对照是否公平；检查数据泄漏、统计有效性、反例及可复现性。
 逐条指出关键主张与证据间的缺口，具体定位到原文、图号或账本条目。不得凭文件名或哈希声称已目视检查图像。
@@ -442,8 +443,9 @@ def validate_outline(outline: dict[str, Any], *, ledger: dict[str, Any], lit_key
     if ids and (ids[0] != "introduction" or ids[-1] != "conclusion"):
         errors.append("第一节 id 须为 introduction，最后一节须为 conclusion")
     words = sum(int(s.get("target_words") or 0) for s in sections if isinstance(s, dict))
-    if not 1500 <= words <= 3000:
-        errors.append(f"各节 target_words 之和须在 1500–3000（当前 {words}），以满足 {venue['max_pages']} 页上限")
+    minimum, maximum = venue.get("body_words", (1500, 3000))
+    if not minimum <= words <= maximum:
+        errors.append(f"各节 target_words 之和须在 {minimum}–{maximum}（当前 {words}），以满足 {venue['max_pages']} 页上限")
     figures = outline.get("figures") or []
     lo, hi = venue["figures"]
     if not lo <= len(figures) <= hi:
@@ -469,7 +471,7 @@ def validate_outline(outline: dict[str, Any], *, ledger: dict[str, Any], lit_key
             errors.append(f"图 {fid} 缺少 caption")
     if schematics > 1:
         errors.append("示意图最多 1 张")
-    if sum(1 for f in figures if f.get("width") == "double") > 1:
+    if venue.get("template") == "grsl" and sum(1 for f in figures if f.get("width") == "double") > 1:
         errors.append("通栏图（width=double）最多 1 张：双栏 letter 中每张通栏图约占三分之一页，其余用单栏")
     names = {(e.get("kind"), e.get("name")) for e in ledger["entries"]}
     for s in sections:
@@ -566,7 +568,7 @@ class PaperWriter:
             return saved
         _emit(self.run_dir, "方法论大纲")
         payload = {**self.materials(), "results_schema": self.schema}
-        system = OUTLINE_SYSTEM
+        system = OUTLINE_SYSTEM + "\n各节 target_words 之和需在 " + str(self.venue.get("body_words", [1500, 3000])) + " 之间。"
         if self.ledger.get("addendum"):
             system += ("\n另有已绑定原始结果的补证材料。只按 addendum:<name> 引用 ledger.addendum.measurements，"
                        "在大纲中区分正式结果与补充验证，保留限制。数据图仍只允许使用原始 results_schema。")
@@ -682,7 +684,7 @@ class PaperWriter:
         if path.is_file():
             return path.read_text(encoding="utf-8")
         body = {s["id"]: self._section_path(s["id"]).read_text(encoding="utf-8") for s in outline["sections"]}
-        text = _chat_text(self.llm, ABSTRACT_SYSTEM, {"abstract_plan": outline["abstract_plan"], "sections": body,
+        text = _chat_text(self.llm, ABSTRACT_SYSTEM, {"venue": self.venue, "abstract_plan": outline["abstract_plan"], "sections": body,
                                                       "ledger": ledger_table(self.ledger, self.primary)}, self.max_tokens)
         path.write_text(text + "\n", encoding="utf-8")
         return text
@@ -697,7 +699,7 @@ class PaperWriter:
             path = self.dir / "sections" / "abstract.tex"
             current = path.read_text(encoding="utf-8")
             text = _chat_text(self.llm, ABSTRACT_SYSTEM + "\n修改已有摘要，只修正 problems 中的问题，输出完整摘要。",
-                              {"abstract": current, "problems": problems, "ledger": ledger_table(self.ledger, self.primary)},
+                              {"venue": self.venue, "abstract": current, "problems": problems, "ledger": ledger_table(self.ledger, self.primary)},
                               self.max_tokens)
             path.write_text(text + "\n", encoding="utf-8")
             return
@@ -741,6 +743,14 @@ class PaperWriter:
             front = (f"\\title{{{_tex_escape(outline['title'])}（中文对照稿）}}\n\\author{{}}\n\\date{{}}\n"
                      f"\\begin{{document}}\n\\maketitle\n\\begin{{abstract}}\n{abstract}\n\\par\\textbf{{关键词：}}{_tex_escape(terms)}\n"
                      "\\end{abstract}\n")
+            tail = "\\bibliographystyle{unsrt}\n\\bibliography{references}\n\\end{document}\n"
+        elif self.venue["template"] == "article":
+            head = ("\\documentclass[10pt,twocolumn]{article}\n\\usepackage[margin=0.75in]{geometry}\n"
+                    "\\usepackage{amsmath,amssymb,graphicx,booktabs,tikz}\n"
+                    "\\usetikzlibrary{arrows.meta,positioning,shapes}\n\\usepackage[hidelinks]{hyperref}\n")
+            front = (f"\\title{{{_tex_escape(outline['title'])}}}\n\\author{{}}\n\\date{{}}\n"
+                     f"\\begin{{document}}\n\\maketitle\n\\begin{{abstract}}\n{abstract}\n"
+                     f"\\par\\textbf{{Keywords}} {_tex_escape(terms)}\n\\end{{abstract}}\n")
             tail = "\\bibliographystyle{unsrt}\n\\bibliography{references}\n\\end{document}\n"
         else:
             head = ("\\documentclass[journal]{IEEEtran}\n\\usepackage{amsmath,amssymb,graphicx,booktabs}\n"
@@ -1066,7 +1076,7 @@ def _numbers(tex: str) -> Counter:
 
 def review_feedback_note(status: dict[str, Any]) -> str:
     """审稿人要求补实验的意见，写成研究循环下一轮的意见（与用户意见同一通道）。"""
-    lines = ["独立审稿人（GRSL 口径）认为以下问题需要补做或重做实验才能解决，请在下一轮针对性处理："]
+    lines = ["独立审稿人认为以下问题需要补做或重做实验才能解决，请在下一轮针对性处理："]
     for i in status.get("needs_experiments") or []:
         lines.append(f"- [{i.get('section')}] {i.get('issue')} → {i.get('change')}")
     return "\n".join(lines)

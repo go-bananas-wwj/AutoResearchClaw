@@ -5,6 +5,21 @@ from __future__ import annotations
 from typing import Any
 
 VENUES: dict[str, dict[str, Any]] = {
+    "general": {
+        "name": "General research manuscript",
+        "language": "en",
+        "template": "article",
+        "max_pages": 16,
+        "figures": [0, 8],
+        "body_words": [1500, 7000],
+        "abstract_words": [120, 300],
+        "notes": [
+            "Internal drafting targets only. No journal, subject area, ranking or acceptance is implied.",
+            "Use figures only for questions supported by the recorded measurements. Tables are allowed.",
+            "State the endpoint, independent units, uncertainty, limitations and data availability.",
+            "Give negative and inconclusive findings the same evidential scrutiny as positive findings.",
+        ],
+    },
     "grsl": {
         "name": "IEEE Geoscience and Remote Sensing Letters",
         "language": "en",

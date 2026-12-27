@@ -24,7 +24,7 @@ SYSTEM = """你是这项研究的负责人，正在为后续多轮实验写立�
 - statistical_design：独立对象数 objects、交叉验证折数 folds、随机种子数 seeds（均为正整数）、以及在现有数据与时间预算下是否足够的说明 power_note。
 - round_plan：先做什么诊断、再做什么改进的粗略顺序（每轮只改一个关键变量）。
 - max_rounds：计划的最多轮数（不超过给定上限）。
-- venue_fit：在目标期刊页数与图数限制下，这项工作计划呈现的核心图表（3-5 个）。
+- venue_fit：依据输入的 venue 页数和图数范围，列出回答研究问题需要的核心图表。通用稿件不预设投稿期刊。
 只输出 JSON 对象，字段名必须与下面完全一致（不要改名、不要加单位后缀）：
 {"success_criteria": [{"metric": "<主指标键，与 primary_metric.key 完全相同>", "direction": "minimize|maximize",
   "threshold": <数值>, "rationale": "<理由>"}, ...可再加辅助指标条件，同样四个字段],
