@@ -5,9 +5,26 @@ import re
 from collections import Counter
 from datetime import datetime, timezone
 
-from researchclaw.data_acquisition import planner, sources
+from researchclaw.data_acquisition import planner, public_file, sources
 from researchclaw.research_loop.common import read_json
 from researchclaw.worker.jobs import read_job
+
+
+def public_link_index(service, data) -> dict:
+    """Expose the same unprobed, full-paper leads before a delegated choice as at stage 9."""
+    links = []
+    for paper in data.get("papers", []):
+        if paper.get("selected") is not True or not paper.get("asset_document_hash"):
+            continue
+        pid = paper.get("paper_id")
+        root = service.store.directory(data["session_id"]).resolve()
+        text = planner.verified_archive_text(root, pid, paper["asset_document_hash"])
+        if not text or not service._summary_material(data, paper):
+            continue
+        lead = public_file.link_evidence(pid, text, public_file.prompt_text(text))
+        if lead:
+            links.append(lead)
+    return public_file.link_index(links)
 
 
 def inventory(service, data):

@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import ipaddress
+import json
 from pathlib import Path
 import re
 import socket
@@ -18,7 +19,11 @@ import urllib3
 
 from researchclaw.data_acquisition.download import sha256_file
 
-_SIGNED = re.compile(r"x-(amz|goog)-|token|key|^sig(nature)?$|^auth(oriz.*)?$|credential|password|secret|expires", re.I)
+_SIGNED = re.compile(r"x-(amz|goog)-|token|key|(?:^|[;_-])(sig(nature)?|auth(oriz.*)?|session(id)?)$"
+                     r"|credential|password|secret|expires", re.I)
+_LINK = re.compile(r"""https?://[^\s<>"'，。、；）】]+""", re.I)
+_HIDDEN = "[已隐藏凭据]"
+LINK_INDEX_BYTES = 96 * 1024
 
 
 def private_link(text: str) -> bool:
@@ -26,11 +31,109 @@ def private_link(text: str) -> bool:
     for value in re.findall(r'https?://[^"<>\s]+', text, re.I):
         try:
             parts = urlsplit(value)
-            if "@" in parts.netloc or any(_SIGNED.search(k) for k, _ in parse_qsl(parts.query, keep_blank_values=True)):
+            if "@" in parts.netloc or any(_SIGNED.search(k) for query in (parts.query, parts.fragment)
+                                         for k, _ in parse_qsl(query, keep_blank_values=True)):
                 return True
         except ValueError:
             return True
     return False
+
+
+def prompt_text(text: str) -> str:
+    """Redact before slicing so neither end of an excerpt can expose a partial credential."""
+    from researchclaw.pipeline.activity import clean
+
+    safe = _LINK.sub(lambda m: _HIDDEN if private_link(m[0]) else m[0], text)
+    return clean(safe, len(safe))
+
+
+def _public_host(host: str) -> bool:
+    """Reject obvious non-public literals offline. The transport always rechecks DNS."""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        name = host.rstrip(".")
+        return ("." in name and not re.fullmatch(r"[0-9.]+", name)
+                and not name.endswith((".localhost", ".local", ".internal")))
+    return address.is_global and not address.is_multicast and not address.is_reserved
+
+
+def _candidate_urls(text: str) -> dict[str, int]:
+    """Literal, distinct HTTPS references only. No DNS, network requests or file selection."""
+    found = {}
+    for match in _LINK.finditer(text):
+        start = match.start()
+        if start and re.match(r"[a-zA-Z0-9_:/=]", text[start - 1]):
+            continue
+        url = match[0]
+        if (match.end() == len(text) or text[match.end()].isspace()) and url[-1] in ".,;:)]":
+            url = url[:-1]
+        if url in found:
+            continue
+        try:
+            filename({"url": url})
+            if not _public_host(urlsplit(url).hostname or ""):
+                continue
+        except ValueError:
+            continue
+        found[url] = start
+    return found
+
+
+def link_evidence(paper_id: str, original: str, safe: str) -> dict | None:
+    """Inspect the entire paper, including appendices beyond the model's full-text window."""
+    urls = _candidate_urls(safe)
+    if not urls:
+        return None
+    rows = []
+    items = list(urls.items())
+    remaining = LINK_INDEX_BYTES
+    # Alternate from both ends so long bibliographies do not hide the appendix.
+    for i in range(len(items)):
+        url, start = items[i // 2 if i % 2 == 0 else -1 - i // 2]
+        if len(url) > 1024:
+            continue
+        left = safe[max(start - 96, 0):start].rsplit(_HIDDEN, 1)[-1]
+        right = safe[start + len(url):start + len(url) + 96].split(_HIDDEN, 1)[0]
+        excerpt = (left + url + right).strip()
+        if safe != original and excerpt not in original:
+            if url not in original:
+                continue
+            excerpt = url
+        item = {"url": url, "excerpt": excerpt}
+        remaining -= len(json.dumps(item, ensure_ascii=False).encode())
+        if remaining < 0:
+            break
+        rows.append(item)
+    if not rows:
+        return None
+    return {"paper_id": paper_id, "source_text_sha256": hashlib.sha256(original.encode()).hexdigest(),
+            "links": rows, "omitted": len(urls) - len(rows)}
+
+
+def link_index(papers: list[dict]) -> dict:
+    """Share a fixed prompt budget fairly across papers without scoring or probing links."""
+    if not papers:
+        return {}
+    result = {"papers": [], "boundary": "以下是入选全文中的 HTTPS 原文线索，未联网核验，不能证明可下载、"
+              "内容、许可或适用性。由模型判断是否使用，仍须通过工具检索与预审。omitted 为各篇省略的链接数。"}
+
+    def size(obj):
+        return len(json.dumps(obj, ensure_ascii=False).encode())
+
+    budget = (LINK_INDEX_BYTES - size(result)) // len(papers) - 2
+    for paper in sorted(papers, key=lambda p: p["paper_id"]):
+        row = {**paper, "links": [], "omitted": paper["omitted"] + len(paper["links"])}
+        remaining = budget - size(row)
+        for item in paper["links"]:
+            amount = size(item) + 2
+            if amount <= remaining:
+                row["links"].append(item)
+                remaining -= amount
+                row["omitted"] -= 1
+        if size(row) <= budget:
+            result["papers"].append(row)
+    return result if result["papers"] else {}
 
 
 def filename(params: dict) -> str:

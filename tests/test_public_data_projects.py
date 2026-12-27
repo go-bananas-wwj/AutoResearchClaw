@@ -389,3 +389,128 @@ def test_rejected_signed_links_are_not_persisted_or_repeated(tmp_path, network):
     review = (tmp_path / "stage-09/data_plan_review_0.json").read_text()
     assert "fixture-non-secret" not in review and "带凭据" in review
     assert len(network.calls) == 1
+
+
+def _archived_papers(run, bodies):
+    """The session archive and its stage-9 export have identical relative paths."""
+    root = run / "ideation_evidence"
+    (root / "fulltext").mkdir(parents=True)
+    papers = []
+    for n, body in enumerate(bodies, 1):
+        pid = f"p-{n}"
+        document = {"pages": [{"location": "Body", "text": body}]}
+        (root / "fulltext" / f"{pid}.json").write_text(json.dumps(document))
+        folder = root / "related work" / pid
+        folder.mkdir(parents=True)
+        (folder / "fulltext.txt").write_text("Body\n" + body)
+        papers.append({"paper_id": pid, "selected": True, "relevance": 100 - n,
+                       "overview": "fixture", "asset_document_hash": fingerprint(document)})
+    data = {"session_id": "fixture", "papers": papers}
+    (root / "manifest.json").write_text(json.dumps(data))
+    service = SimpleNamespace(store=SimpleNamespace(directory=lambda sid: root),
+                              _summary_material=lambda data, paper: {"source_type": "fulltext"})
+    return service, data
+
+
+def test_link_index_reaches_long_appendix_and_papers_outside_prompt_window(tmp_path, network):
+    first = "https://data.example.org/long.csv"
+    ninth = "https://data.example.org/ninth.jsonl"
+    service, data = _archived_papers(tmp_path, [
+        "x" * 42000 + "\nAppendix. Download the data table here: " + first + ".",
+        *(["No links."] * 7),
+        "All observations are archived here: " + ninth + "。\nDuplicate: " + ninth,
+    ])
+    index = availability.public_link_index(service, data)
+    context = planner.evidence(tmp_path)
+    assert network.calls == []
+    assert index == context["public_link_index"]
+    assert first not in context["papers"][0]["fulltext"] and "fulltext" not in context["papers"][8]
+    assert [paper["paper_id"] for paper in index["papers"]] == ["p-1", "p-9"]
+    for paper, url in zip(index["papers"], [first, ninth]):
+        source = planner.fulltext(tmp_path, paper["paper_id"])
+        assert paper["source_text_sha256"] == sha256(source.encode()).hexdigest()
+        link, = paper["links"]
+        assert paper["omitted"] == 0 and link["url"] == url
+        assert url in link["excerpt"] and link["excerpt"] in source
+
+    # The model still has to choose a source and pass the ordinary approval checks.
+    plan = {"targets": [{"id": "chosen", "reference": {"paper_id": "p-9",
+             "quote": "All observations are archived here", "claim": "fixture"}}],
+            "acquisitions": [{"tool": "http_file", "target": "chosen", "params": {"url": ninth}}]}
+    model = Model(json.dumps(plan))
+    approved = planner.draft(model, tmp_path, {"max_gb": 1})
+    assert json.loads(model.prompts[0])["evidence"]["public_link_index"] == index
+    assert [(method, path) for method, path, _ in network.calls] == [("HEAD", "/ninth.jsonl")]
+    assert approved["estimates"]["0"]["source_text_sha256"] == index["papers"][1]["source_text_sha256"]
+
+
+@pytest.mark.parametrize("fault", ["unselected", "changed_document", "changed_text", "missing_hash", "symlink"])
+def test_no_link_index_for_unverified_material(tmp_path, network, fault):
+    service, data = _archived_papers(tmp_path, ["Data: https://data.example.org/source.csv"])
+    root = service.store.directory("fixture")
+    paper = data["papers"][0]
+    if fault == "unselected":
+        paper["selected"] = False
+    elif fault == "changed_document":
+        (root / "fulltext/p-1.json").write_text("{}")
+    elif fault == "changed_text":
+        (root / "related work/p-1/fulltext.txt").write_text("Changed: https://data.example.org/other.csv")
+    elif fault == "missing_hash":
+        paper.pop("asset_document_hash")
+    else:
+        path = root / "fulltext/p-1.json"
+        path.rename(root / "renamed.json")
+        path.symlink_to(root / "renamed.json")
+    (root / "manifest.json").write_text(json.dumps(data))
+    assert availability.public_link_index(service, data) == {}
+    assert "public_link_index" not in planner.evidence(tmp_path)
+    assert not network.calls
+
+
+def test_link_index_scrubs_other_credentials_and_retains_verbatim_excerpt(tmp_path, network):
+    public = "https://data.example.org/open.csv"
+    private = "https://data.example.org/private?%74oken=fixture-private"
+    body = (private + " "
+            "https://account:fixture-private@data.example.org/hidden "
+            "Public file " + public + " https://data.example.org/signed?X-Amz-Signature=fixture-private "
+            "https://data.example.org/other#access_token=fixture-private "
+            "https://127.0.0.1/local https://localhost/file")
+    service, data = _archived_papers(tmp_path, [body])
+    data["papers"][0]["overview"] = {"data": private}
+    (tmp_path / "ideation_evidence/manifest.json").write_text(json.dumps(data))
+    (tmp_path / "research_brief.json").write_text(json.dumps({"datasets": [{"source": private}]}))
+    context = planner.evidence(tmp_path)
+    index = availability.public_link_index(service, data)
+    assert index == context["public_link_index"]
+    assert "fixture-private" not in json.dumps(context)
+    link, = index["papers"][0]["links"]
+    assert link["url"] == public and "Public file" in link["excerpt"] and link["excerpt"] in body
+    assert not network.calls
+
+
+def test_pre_index_approved_plan_is_revalidated_without_reselecting(tmp_path, network):
+    proposal = project(tmp_path)
+    plan = planner.draft(Model(json.dumps(proposal)), tmp_path, {"max_gb": 1})
+    cache, = (tmp_path / ".cache/data_plan").glob("*.json")
+    legacy = planner.evidence(tmp_path)
+    legacy.pop("public_link_index")
+    old_hash = contract.digest(legacy)
+    cache.unlink()
+    cache.with_name(old_hash + ".json").write_text(json.dumps({**plan, "evidence_hash": old_hash}))
+    assert planner.draft(Model(), tmp_path, {"max_gb": 1})["evidence_hash"] == old_hash
+    assert [method for method, *_ in network.calls] == ["HEAD", "HEAD"]
+
+
+def test_fulltext_link_index_shares_a_byte_budget_and_discloses_omissions(tmp_path, network):
+    bodies = ["\n".join("原文" * 70 + f" https://data.example.org/{pid}/{n}.csv " + "附录" * 60
+                        for n in range(80)) for pid in range(30)]
+    service, data = _archived_papers(tmp_path, bodies)
+    index = availability.public_link_index(service, data)
+    assert len(json.dumps(index, ensure_ascii=False).encode()) <= public_file.LINK_INDEX_BYTES
+    assert index == planner.evidence(tmp_path, fulltext_papers=0)["public_link_index"]
+    assert len(index["papers"]) == len(bodies)
+    for paper in index["papers"]:
+        assert len(paper["links"]) + paper["omitted"] == 80 and paper["omitted"] > 0
+        assert paper["links"][0]["url"].endswith("/0.csv")
+        assert any(link["url"].endswith("/79.csv") for link in paper["links"])
+    assert not network.calls
