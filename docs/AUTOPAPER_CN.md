@@ -92,6 +92,7 @@ docker compose exec -T worker python -m researchclaw.autopaper --resume "$CAMPAI
 | 调研 | `artifacts/ideation/<session_id>/session.json`、`related work/`、`model_outputs/` | 原文按版本绑定。技术中断按版本计次。候选被拒绝、无全文、近邻检索不完整均保留原状态。 |
 | 交接 | 项目下的 `ideation_origin.json`、`research_brief.json`、`ideation_evidence/` | 原始会话、版本和卡片决定唯一交接。已有编号可查，不可拿一个任意编号创建新项目。 |
 | 数据与设计 | `stage-09/data_plan*.json`、`protocol_reviews/`、`stage-09/experiment_spec.json` | 工具按能力校验。通过预审只允许获取数据与实测。研究方案确实不可执行时可从原文重新构思，最多三次转向。 |
+| 实施前数据检查 | `.control/readiness.json`、`stage-09/execution_coverage_*.json`、`research_loop/readiness/` | 新委托由独立复核者逐项区分可在实现前测量的输入条件和必须留待比较的条件。存在前置判据时先核查全部准备文件。 |
 | 准备与实现 | `prep/dataset_card.json`、`stage-10/`、`experiment_tree/` | 先做准备脚本、数据来源和实际读取检查。实现失败不补虚构程序。正式成绩来自通过验收的精确代码版本。 |
 | 试跑准入 | `.validation_trials/`、`validation_reviews/`、`stage-10/experiment/.rc-validation/` | 启动前登记沙箱位置。试跑触发准入条件时保存原始报告与复核输入。只有能逐字核对具体实现缺陷的独立意见才能授权修复。 |
 | 实测与评审 | `.formal_runs/`、`research_loop/`、`scientific_stop.json` | 正式结果按项目登记路径判断。只读诊断不重训。已记录停止时，无论退出码如何都不得继续选优。 |
@@ -101,6 +102,16 @@ docker compose exec -T worker python -m researchclaw.autopaper --resume "$CAMPAI
 技术失败和负结果分开。方案不可检验时允许重新设计。实测不显著、精度较低等情况不构成重训或另选样本的理由。独立评审使用新的模型上下文与绑定证据，本地部署仍是同一模型家族。数值核对、逐字引文和文件哈希不保证因果解释正确。
 
 `review_stopped` 表示审查决定结束，`scientific_stop` 表示正式实验触发登记条件，`awaiting_new_evidence` 表示已有材料不能支撑继续。若出现 `verification_failed`、`invalid_review` 或 `interrupted`，先核对原始记录，切勿修改检查点、手动补测量或新建副本掩盖失败。
+
+### 哪些任务可以重新设计
+
+新提交的全程委托在提交记录中冻结 `input_review_profile`。实施计划审核时，独立模型为每个已登记条件写明核对时点与理由。明确需要等到执行后才能检查的条件继续保留在正式验收中。其余条件在生成实验程序之前核对。
+
+科研模型根据原始判据编写只读审计程序。另一上下文先查源码，宿主再在断网沙箱中挂载本次全部准备文件，核对实际读取、去重成员、分母与比较规则。脚本只返回测量值，宿主按已冻结的比较方向和阈值计算通过状态。测量后有独立复核。测量已启动却无法恢复原始回执时暂停，不能反复测量直到通过。
+
+原有的设计阶段转向与新增的实施前转向共用三次上限。后者只适用于原委托仍在运行、没有任何方法比较或试跑、全域只读核对确实不合格的情形。还要有独立故障诊断引用具体失败条件的原文，证据含实际值、比较符和阈值。控制器复核委托、诊断原答复与测量版本后，按原方向和已批准文献创建新调研，保留前一个项目和拒绝原因。新方案要重新审查，可能产生新的模型和数据处理费用。
+
+代码返修耗尽、旧项目的重设计建议、试跑失败、正式实验被否决、假设未得到支持，都不能单独授权另立项目。旧委托不会因升级而获得新权限。
 
 ### 一次失败后系统如何继续
 
@@ -152,6 +163,6 @@ python -m pytest -q tests/test_campaign_lifecycle.py tests/test_campaign_supervi
   tests/test_cross_domain_contracts.py tests/test_evidence_followup.py
 python -m pytest -q tests/test_campaign_runtime.py tests/test_formal_receipts.py tests/test_linear_formal.py
 python -m pytest -q tests/test_worker_requeue.py tests/test_tower.py tests/test_prompt_inventory.py \
-  tests/test_validation_review.py tests/test_implementation_progress.py
+  tests/test_validation_review.py tests/test_implementation_progress.py tests/test_initial_readiness.py
 node --test frontend-legacy/tests/*.test.cjs
 ```

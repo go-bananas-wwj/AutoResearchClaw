@@ -136,7 +136,7 @@
       "item": "现有测试全部通过，新增功能有测试",
       "verify": "pytest 全量通过（记录通过数）",
       "passes": true,
-      "evidence": "2026-12-27，cf45ef8 的 git archive 在无网络、无凭据的临时控制面容器中执行 pytest -q -rs tests，4061 passed、57 skipped、0 failed。隔离容器跳过的 8 项 Docker 测试在 rc-worker 单独执行全部通过。其余跳过项需要历史产物或其他服务的密钥。7a05536 对应的前端 node --test frontend-legacy/tests/*.test.cjs 为 36 passed。 复核 7331eb8，隔离环境全仓 4175 passed、63 skipped、35 warnings、0 failed。在真实控制面运行 Docker 相关 15 项均通过，覆盖隔离环境中跳过的 14 项容器用例。Node 40 项全部通过。 复核 80e22c2，禁网隔离容器全仓 4347 passed、65 skipped、35 warnings、0 failed。独立控制面补跑 17 项全部通过，覆盖跳过的 16 项容器测试，其余 49 项中，30 项依赖缺失的干预脚本，15 项依赖旧产物，4 项需要其他供应商凭据。Node 41 项通过。"
+      "evidence": "2026-12-27，cf45ef8 的 git archive 在无网络、无凭据的临时控制面容器中执行 pytest -q -rs tests，4061 passed、57 skipped、0 failed。隔离容器跳过的 8 项 Docker 测试在 rc-worker 单独执行全部通过。其余跳过项需要历史产物或其他服务的密钥。7a05536 对应的前端 node --test frontend-legacy/tests/*.test.cjs 为 36 passed。 复核 7331eb8，隔离环境全仓 4175 passed、63 skipped、35 warnings、0 failed。在真实控制面运行 Docker 相关 15 项均通过，覆盖隔离环境中跳过的 14 项容器用例。Node 40 项全部通过。 复核 3a0892f，禁网隔离容器全仓 4402 passed、67 skipped、35 warnings、0 failed。独立控制面补跑 19 项全部通过，覆盖跳过的 18 项容器测试，其余 49 项中，30 项依赖缺失的干预脚本，15 项依赖旧产物，4 项需要其他供应商凭据。Node 41 项通过。"
     },
     {
       "id": "G2",
