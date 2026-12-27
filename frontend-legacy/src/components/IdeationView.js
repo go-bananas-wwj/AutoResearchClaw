@@ -4,7 +4,27 @@ const IdeationView = {
   _timer: null, _token: 0, _signature: '', _dialog: null, _returnFocus: null, _listener: null, _error: '',
   phaseLabel(p) { return ({retrieval:'检索与筛选',literature_review:'待确认研究方向',reading:'原文证据核对',synthesis:'问题定位',generate:'构思创新点',audit:'检查相近研究',idea_review:'待选择创新点',handed_off:'已交接自动科研'})[p] || p; },
   statusLabel(s) { return ({pending:'待执行',running:'进行中',handoff:'正在交接科研',waiting:'等待审核',blocked:'已暂停',interrupted:'已中断',stopped:'已停止',stopping:'停止中',completed:'已完成',needs_work:'待完善',idea_ready:'可选择',validated:'审查通过'})[s] || s; },
-  stateLabel(d) { return d.status==='blocked' && d.blocker ? ({technical:'调用待重试',evidence:'证据待补充',scientific:'方案待调整',budget:'预算待调整'})[d.blocker.category] || '已暂停' : this.statusLabel(d.status); },
+  campaignLabel(d) {
+    return ({queued:'自动委托排队中',running:'自动委托运行中',completed:'稿件已核验',scientific_stop:'实验触发停止条件',
+      verification_failed:'交付核验未通过',registration_stopped:'复验已停止',failed:'委托未完成',stopped:'委托已停止',
+      awaiting_balance:'等待账户恢复',account_resume_exhausted:'账户中断',interrupted:'委托已中断',blocked:'委托已暂停',
+      awaiting_new_evidence:'等待新证据',unavailable:'委托记录不可用'})[d.campaign?.state] || '后台委托';
+  },
+  campaignAction(d) {
+    const c=d.campaign || {};
+    if(c.state==='completed')return '可打开项目查看稿件和核验记录';
+    if(c.state==='awaiting_balance')return '账户恢复后可从原委托继续';
+    if(c.state==='scientific_stop')return '已保留实验记录，未进入写作';
+    if(c.reason && c.state!=='running')return c.reason;
+    if(c.state==='queued')return '等待后台调度';
+    if(c.state!=='running')return '请查看委托记录';
+    if(c.run_id)return Number.isInteger(c.last_completed_stage)?`已完成阶段 ${c.last_completed_stage}，可在项目中查看详情`:'已进入科研项目';
+    if(d.status==='handoff')return '正在交接已选方案';
+    if(d.status==='waiting')return d.phase==='idea_review'?'正在比较候选方案':'正在核对文献方向';
+    if(d.status==='blocked')return '正在检查中断原因';
+    return this._operationLabel(d) || '正在调研';
+  },
+  stateLabel(d) { if(d.campaign_id)return this.campaignLabel(d); return d.status==='blocked' && d.blocker ? ({technical:'调用待重试',evidence:'证据待补充',scientific:'方案待调整',budget:'预算待调整'})[d.blocker.category] || '已暂停' : this.statusLabel(d.status); },
   _esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); },
   _link(url, label) { return /^https?:\/\//i.test(url || '') ? `<a href="${this._esc(url)}" target="_blank" rel="noopener noreferrer">${this._esc(label || '原文链接')}</a>` : ''; },
   _short(s,n=110) { const a=Array.from(String(s || '').replace(/\s+/g,' ').trim()); return a.slice(0,n).join('')+(a.length>n?'…':''); },
@@ -31,7 +51,7 @@ const IdeationView = {
     try {
       const data=await API.ideationSession(this.sessionId);
       if(token!==this._token || !this.host) return;
-      const signature=JSON.stringify([data.revision,data.phase,data.status,data.blocker,data.refinement_round,data.download_task,data.presentation_task,data.progress,data.progress_message,data.plan,data.papers,data.cards,data.idea_pool,data.ideaspark_batch,data.missing,data.reviews,data.warnings,Object.keys(data.reading || {}),data.usage.length]);
+      const signature=JSON.stringify([data.campaign,data.revision,data.phase,data.status,data.blocker,data.refinement_round,data.download_task,data.presentation_task,data.progress,data.progress_message,data.plan,data.papers,data.cards,data.idea_pool,data.ideaspark_batch,data.missing,data.reviews,data.warnings,Object.keys(data.reading || {}),data.usage.length]);
       this.data=data;
       if(force || signature!==this._signature) { this._signature=signature; this._paint(); }
     } catch(e) { if(token===this._token) { this._error=e.message; this._paint(); } }
@@ -46,7 +66,7 @@ const IdeationView = {
     this.host.dataset.revision=String(d && d.revision);
     this.host.innerHTML=`<div class="ideation-workspace">
       <div class="ideation-heading"><div><span class="idea-step">研究准备</span><h2>文献调研与方向确认</h2></div><button class="idea-text-btn" data-action="prompt">生成方式与提示词</button></div>
-      <p class="proj-welcome-sub">智能体先调研相关文献，你确认方向后，它会比较论文、核对依据并寻找创新点。</p>
+      <p class="proj-welcome-sub">${d?.campaign_id?'本次已委托后台完成调研、选题和验证。可以随时离开页面，进度会保留。':'智能体先调研相关文献，你确认方向后，它会比较论文、核对依据并寻找创新点。'}</p>
       <div class="ideation-steps"><span class="${!d || ['retrieval','literature_review'].includes(d.phase)?'active':''}">1 · 确认文献方向</span><span class="${d && ['reading','synthesis','generate','audit','idea_review'].includes(d.phase)?'active':''}">${d?.phase==='idea_review'?'2 · 确认创新点':'2 · 构思与相近研究检查'}</span><span class="${d && d.run_id?'active':''}">3 · 自动科研与论文</span></div>
       ${d?this._statusStripHtml(d):''}
       ${this._pending?`<div class="card literature-live" role="status" aria-live="polite"><span class="literature-spinner" aria-hidden="true"></span>${this._esc(this._pending)}</div>`:''}
@@ -66,15 +86,17 @@ const IdeationView = {
     <button class="proj-btn primary" data-action="start" ${this.busy?'disabled':''}>${this.busy?'正在创建调研…':'开始调研'}</button>
     <p class="idea-evidence-note">系统检索并阅读全文。确认方向后，你可以从有文献依据的候选问题中选一个开展实验。</p></div>`; },
   _sessionHtml(d) {
-    const active=['running','pending','stopping'].includes(d.status), locked=active || this.busy || d.status==='handoff' || !!d.run_id;
+    const active=['running','pending','stopping'].includes(d.status), locked=!!d.campaign_id || active || this.busy || d.status==='handoff' || !!d.run_id;
     return `<div class="card ideation-route-card" id="ideation-workflow" data-material-stage="workflow">${this._progressHtml(d,active)}</div>
       <div class="card ideation-brief" id="ideation-status" data-material-stage="latest-status">
-      <div class="ideation-progress"><strong>最新进展</strong><span class="proj-badge">${this._esc(d.run_id?'已交接自动科研':this.stateLabel(d))}</span>
-      ${active?`<button class="proj-btn" data-action="stop" ${d.status==='stopping'?'disabled':''}>停止调研</button>`:''}
-      ${['blocked','stopped','interrupted'].includes(d.status) && d.blocker?.category!=='scientific' && (!['literature_review','idea_review'].includes(d.phase) || d.download_task)?`<button class="proj-btn" data-action="resume">${d.blocker?.category==='technical'?'重试未完成的审查':'继续调研'}</button>`:''}</div>
+      <div class="ideation-progress"><strong>最新进展</strong><span class="proj-badge">${this._esc(d.campaign_id?this.campaignLabel(d):d.run_id?'已交接自动科研':this.stateLabel(d))}</span>
+      ${(d.campaign_id?!d.run_id && ['running','queued','awaiting_balance','interrupted'].includes(d.campaign?.state):active)?`<button class="proj-btn" data-action="stop" ${d.status==='stopping'?'disabled':''}>${d.campaign_id?'停止委托':'停止调研'}</button>`:''}
+      ${!d.campaign_id && ['blocked','stopped','interrupted'].includes(d.status) && d.blocker?.category!=='scientific' && (!['literature_review','idea_review'].includes(d.phase) || d.download_task)?`<button class="proj-btn" data-action="resume">${d.blocker?.category==='technical'?'重试未完成的审查':'继续调研'}</button>`:''}</div>
       ${active?`<p class="ideation-latest-operation" data-no-i18n>${this._esc(this._operationLabel(d))}</p>`:''}
       ${!active && (d.missing || []).length?this._blockerHtml(d):''}
-      ${d.ideaspark_batch?.workflow==='ideas_then_neighbors_v1' && d.phase==='idea_review'?`<p>已整理 ${d.cards.length} 个可选创新点。查看相近研究的比较与待确认事项，选定后再生成具体实验方案。</p>`:''}
+      ${!d.campaign_id && d.ideaspark_batch?.workflow==='ideas_then_neighbors_v1' && d.phase==='idea_review'?`<p>已整理 ${d.cards.length} 个可选创新点。查看相近研究的比较与待确认事项，选定后再生成具体实验方案。</p>`:''}
+      ${d.campaign_id?`<p class="idea-evidence-note">委托编号 <code>${this._esc(d.campaign_id)}</code></p>`:''}
+      ${d.campaign?.run_id && d.campaign.run_id!==d.run_id?'<p><button class="idea-text-btn" data-action="campaign-project">打开当前委托项目</button></p>':''}
       ${d.run_id?`<p>科研任务已开始：<button class="idea-text-btn" data-action="project">打开科研项目</button></p>`:''}</div>
       ${d.ideaspark_batch?.workflow==='ideas_then_neighbors_v1'?this._ideaChoicesHtml(d):(d.cards.length?this._cardsHtml(d):'')+this._ideaPoolHtml(d)}
       ${!active && (d.rejected_cards || []).length?this._reviewResultsHtml(d):''}
@@ -111,8 +133,8 @@ const IdeationView = {
     if(d.synthesis)items.push(['ideation-analysis','领域分析']);
     if(d.synthesis?.method_comparison?.length)items.push(['ideation-comparison','方案对照']);
     items.push(['ideation-input','研究方向']);
-    if(!this.busy && !['running','pending','stopping','handoff'].includes(d.status) && !d.run_id)items.push(['ideation-scope-editor','调整方向']);
-    if(!this.busy && d.approved_revision===d.revision && !['running','pending','stopping','handoff'].includes(d.status) && !d.run_id && !['reading','synthesis'].includes(d.phase))items.push(['ideation-feedback','修改意见']);
+    if(!this.busy && !['running','pending','stopping','handoff'].includes(d.status) && !d.run_id && !d.campaign_id)items.push(['ideation-scope-editor','调整方向']);
+    if(!this.busy && d.approved_revision===d.revision && !['running','pending','stopping','handoff'].includes(d.status) && !d.campaign_id && !d.run_id && !['reading','synthesis'].includes(d.phase))items.push(['ideation-feedback','修改意见']);
     if(d.papers?.length)items.push(['ideation-literature','论文总结']);
     return `<nav class="ideation-bookmarks" aria-label="调研内容书签">${items.map(([id,label])=>`<button type="button" id="ideation-nav-${id}" class="idea-text-btn" data-action="jump" data-index="${id}"${this._bookmark===id?' aria-current="location"':''}>${label}</button>`).join('')}</nav>`;
   },
@@ -141,7 +163,7 @@ const IdeationView = {
     const jobs=batch?.jobs || [],finished=jobs.filter(j=>j.status!=='running').length;
     const simple=batch?.workflow==='ideas_then_neighbors_v1';
     const cards=pool.map((c,i)=>({c,i})).filter(x=>x.c.skill_status!=='validated' && !x.c.selection_ready).reverse();
-    return `<section class="card ideation-pool" id="ideation-candidates" data-material-stage="idea-pool"><div class="literature-gallery-head"><h3>候选卡片 · ${pool.length} 张</h3>${!['running','pending','stopping','handoff'].includes(d.status) && !d.run_id?'<button class="idea-text-btn" data-action="card-summaries">更新讲解与公式</button>':''}<span class="proj-badge">${finished} / ${jobs.length || batch?.target || 12} 个任务已结束 · ${(d.cards || []).length} 个可确认</span></div>
+    return `<section class="card ideation-pool" id="ideation-candidates" data-material-stage="idea-pool"><div class="literature-gallery-head"><h3>候选卡片 · ${pool.length} 张</h3>${!['running','pending','stopping','handoff'].includes(d.status) && !d.run_id && !d.campaign_id?'<button class="idea-text-btn" data-action="card-summaries">更新讲解与公式</button>':''}<span class="proj-badge">${finished} / ${jobs.length || batch?.target || 12} 个任务已结束 · ${(d.cards || []).length} 个可确认</span></div>
       <p class="idea-evidence-note">${jobs.length?`本批已分配 ${jobs.length} 个独立构思任务${jobs.length!==(batch?.target || 12)?`（目标 ${batch?.target || 12} 个）`:''}。`:`正在规划独立任务，目标 ${batch?.target || 12} 个。`}${simple?'只生成创新点并检查相近研究；选定后再落实具体技术和实验。':'候选逐张展示，审查通过后可确认启动科研。'}</p>
       <div class="idea-cards">${cards.map(({c,i})=>`<button class="proj-big-card idea-card" data-action="pool-card" data-index="${i}" aria-haspopup="dialog"><span class="idea-card-top">候选 ${i+1}<span>${this._esc(label(c))}</span></span><span class="proj-big-card-title idea-card-title" data-no-i18n>${this._esc(c.title)}</span><span class="idea-card-summary" data-no-i18n>${this._esc(this._short(c.one_liner))}</span><span class="idea-card-more">查看背景、方法与审查进度</span></button>`).join('') || (pool.length?'已通过的方案显示在上方。':'正在进行官方瓶颈诊断与独立构思，生成后逐张显示。')}</div>
       ${jobs.some(j=>j.reason || j.presentation_error)?`<details class="idea-prompt-block"><summary>任务处理记录</summary>${jobs.filter(j=>j.reason || j.presentation_error).map(j=>`<p data-no-i18n>${this._esc(j.focus)}：${this._esc(j.reason || j.presentation_error)}</p>`).join('')}</details>`:''}</section>`;
@@ -149,7 +171,7 @@ const IdeationView = {
   _ideaChoicesHtml(d) {
     const e=this._esc.bind(this),ready=d.cards || [],seen=new Set(ready.map(c=>c.card_id));
     const choices=ready.map((c,index)=>({c,index,action:'card'})).concat((d.idea_pool || []).map((c,index)=>({c,index,action:'pool-card'})).filter(({c})=>!seen.has(c.card_id)));
-    return `<section class="card ideation-choices" id="ideation-approved"><h3>创新点 · ${choices.length} 个</h3><p class="idea-evidence-note">点一张卡片查看详情，确定后在详情底部点击“启动科研项目”。</p><div class="idea-cards">${choices.map(({c,index,action},i)=>`<button class="proj-big-card idea-card" data-action="${action}" data-index="${index}" aria-haspopup="dialog"><span class="idea-card-top">候选 ${i+1}<span>${e(c.selection_ready?'查看详情':'整理中')}</span></span><span class="proj-big-card-title idea-card-title" data-no-i18n>${e(c.title)}</span><span class="idea-card-summary" data-no-i18n>${e(this._short(c.one_liner))}</span></button>`).join('') || '<p role="status">正在整理创新点，完成后会显示在这里。</p>'}</div></section>`;
+    return `<section class="card ideation-choices" id="ideation-approved"><h3>创新点 · ${choices.length} 个</h3><p class="idea-evidence-note">${d.campaign_id?'点击卡片查看候选方案和相近研究。方案由后台评估。':'点一张卡片查看详情，确定后在详情底部点击“启动科研项目”。'}</p><div class="idea-cards">${choices.map(({c,index,action},i)=>`<button class="proj-big-card idea-card" data-action="${action}" data-index="${index}" aria-haspopup="dialog"><span class="idea-card-top">候选 ${i+1}<span>${e(c.selection_ready?'查看详情':'整理中')}</span></span><span class="proj-big-card-title idea-card-title" data-no-i18n>${e(c.title)}</span><span class="idea-card-summary" data-no-i18n>${e(this._short(c.one_liner))}</span></button>`).join('') || '<p role="status">正在整理创新点，完成后会显示在这里。</p>'}</div></section>`;
   },
   _issueHtml(context) {
     const e=this._esc.bind(this),c=context || {};
@@ -205,9 +227,9 @@ const IdeationView = {
   },
   _statusStripHtml(d) {
     const running=d.status==='running',waiting=d.status==='waiting';
-    const label=running?'正在进行':waiting?'等待你确认':this.stateLabel(d);
+    const label=d.campaign_id?this.campaignLabel(d):running?'正在进行':waiting?'等待你确认':this.stateLabel(d);
     const tasks=Object.entries(d.ideaspark_batch?.parallel?.active || {}).map(([id,t])=>({...t,id})).sort((a,b)=>a.number-b.number);
-    const action=running?(d.presentation_task==='cards'?'正在更新卡片的入门背景与公式':tasks.length>1?(d.phase==='audit'?'创新点已生成，正在并行检查相近研究':'IdeaSpark 正在并行构思方案'):this._operationLabel(d)):waiting?(d.phase==='idea_review'?'请查看创新点，选择想推进的方案':'请确认文献是否符合研究方向'):d.run_id?'后续进度请在科研项目中查看':`停在「${this.phaseLabel(d.phase)}」`;
+    const action=d.campaign_id?this.campaignAction(d):running?(d.presentation_task==='cards'?'正在更新卡片的入门背景与公式':tasks.length>1?(d.phase==='audit'?'创新点已生成，正在并行检查相近研究':'IdeaSpark 正在并行构思方案'):this._operationLabel(d)):waiting?(d.phase==='idea_review'?'请查看创新点，选择想推进的方案':'请确认文献是否符合研究方向'):d.run_id?'后续进度请在科研项目中查看':`停在「${this.phaseLabel(d.phase)}」`;
     return `<div class="ideation-current-status" role="status" aria-live="polite"><span class="ideation-status-dot${running?' is-active':''}" aria-hidden="true"></span><div><strong>${this._esc(label)}：${this._esc(action)}</strong>${d.ideaspark_batch?`<p>${this._esc(this._batchSummary(d))}</p><button class="idea-text-btn" data-action="job-output">查看任务详情与实时输出 →</button>`:''}${running && tasks.length?`<ul class="ideation-parallel-tasks">${tasks.map(t=>`<li><button class="idea-text-btn" data-action="job-output" data-index="${this._esc(t.id)}" data-no-i18n>任务 ${this._esc(t.number)}：${this._esc(this._operationLabel({progress_message:t.message || 'IdeaSpark：'+t.stage}))} ↗</button></li>`).join('')}</ul>`:''}</div></div>`;
   },
   _progressDetails(d) {
@@ -246,7 +268,7 @@ const IdeationView = {
     let base=phaseIndex[d.phase]??0;
     if(d.phase==='retrieval')base=['download','summarize','read'].includes(op)?2:op==='plan' || !d.plan?0:1;
     if(d.status==='handoff' || d.run_id)base=9;
-    const current=(d.presentation_task==='summaries' || d.download_task) && !d.run_id?2:base;
+    const current=(d.presentation_task==='summaries' || d.download_task) && !d.run_id && !d.campaign_id?2:base;
     const papers=(d.papers || []).filter(p=>!p.user_excluded && p.in_shortlist!==false && ['core','adjacent'].includes(p.relevance) && p.summary_basis==='fulltext' && p.fulltext_verified!==false && ['downloaded','read'].includes(p.fulltext_status));
     const notes=Object.values(d.reading || {}),primary=notes.filter(n=>!n.supplemental).length;
     const round=(d.refinement_round || 0)+1,repeat=round>1 && approved;
@@ -264,6 +286,9 @@ const IdeationView = {
       {id:'research',title:'实验方案、技术验证与中文论文',next:'选定创新点后，落实具体技术、设计实验并验证'}
     ];
     return steps.map((step,i)=>{
+      if(step.human && d.campaign_id)step={...step,human:false,
+        done:i===3?'后台已确认调研范围':'已选定并交接研究方案',
+        next:i===3?'后台核对研究方向与文献范围':'后台比较候选问题与可用证据'};
       let state=i===current?'current':i<base?'done':'future';
       // A direction approval is server-owned; viewing this route never approves it.
       if(i===3 && !approved && base<9 && i!==current)state='future';
@@ -271,6 +296,7 @@ const IdeationView = {
       let status=state==='done'?(step.human?'已确认':'已完成'):again?'待再次执行':step.human?'待你确认':'待开始';
       if(state==='current')status=d.run_id?'已交接':d.status==='handoff'?'交接中':d.status==='stopping'?'停止中':step.human && d.status==='waiting'?'等待你确认':active?'正在进行':this.stateLabel(d);
       if(i===8 && state==='future' && d.status==='blocked' && !(d.cards || []).length)status='方案通过审查后解锁';
+      if(d.campaign_id && state==='current' && !d.run_id)status=this.campaignLabel(d);
       return {...step,state,status,again,index:i,round:i>=5 && i<=7?round:null,
         description:state==='done'?step.done:state==='current'?(d.run_id?'已创建科研项目并交接后续工作':step.next):again?'上一轮已完成，本轮将再次执行':''};
     });
@@ -352,7 +378,7 @@ const IdeationView = {
         <div class="literature-tile-overview" data-no-i18n><strong>提出的科学问题</strong><p>${this._esc(this._short(o.problem || p.summary_zh || '等待AI读取材料后总结',100))}</p><strong>方法</strong><p>${this._esc(this._short(o.method || '暂无总结',90))}</p></div>
         <span class="literature-tile-bottom"><span>${this._esc(state)}</span><span>查看详情 ↗</span></span></button>`;
     }).join('');
-    const updatable=!this.busy && !['running','pending','stopping','handoff'].includes(d.status) && !d.run_id;
+    const updatable=!d.campaign_id && !this.busy && !['running','pending','stopping','handoff'].includes(d.status) && !d.run_id;
     return `<section class="card literature-gallery" id="ideation-literature"><div class="literature-gallery-head"><h3>相关文献 · ${relevant.length} 篇（上限 ${this._paperLimit(d)} 篇）</h3>${updatable && d.phase!=='retrieval'?'<button class="idea-text-btn" data-action="fulltexts">整理全文文献</button>':''}${updatable && d.phase!=='retrieval' && relevant.some(x=>x.paper.summary_version!==6)?'<button class="idea-text-btn" data-action="summaries">更新论文概览</button>':''}</div>${this._retrievalInfoHtml(d,relevant)}<div class="literature-grid">${cards || (['running','pending','stopping'].includes(d.status)?'<p>正在阅读和筛选全文，完成后展示文献卡片。</p>':'<p>暂无通过全文筛选的论文，可整理全文文献、调整方向或补充 PDF。</p>')}</div><nav class="literature-pagination" aria-label="文献翻页"><button class="proj-btn" data-action="papers-prev" ${this._paperPage===0?'disabled':''}>← 上一页</button><span aria-live="polite">${this._paperPage+1} / ${pages}</span><button class="proj-btn" data-action="papers-next" ${this._paperPage===pages-1?'disabled':''}>下一页 →</button></nav></section>`;
   },
   _retrievalInfoHtml(d,relevant) {
@@ -370,7 +396,7 @@ const IdeationView = {
   _cardsHtml(d) { return `<div class="card" id="ideation-approved"><h3>${d.phase==='idea_review'?'第二轮：确认创新点':'可选择的创新点'}</h3><p class="idea-evidence-note">打开一张卡片查看详情，再点击弹窗底部“选择这个创新点，启动科研项目”。系统会保存文献与创新点、创建项目，自动开始实验设计。</p></div><div class="idea-cards">${d.cards.map((c,i)=>`<button class="proj-big-card idea-card" data-action="card" data-index="${i}" aria-haspopup="dialog"><span class="idea-card-top">候选 ${i+1}<span>查看详情</span></span><span class="proj-big-card-title idea-card-title" data-no-i18n>${this._esc(c.title)}</span><span class="idea-card-summary" data-no-i18n>${this._esc(this._short(c.one_liner))}</span><span class="idea-card-more">背景 · 方法 · 差异 · 验证</span></button>`).join('')}</div>`; },
 
   async _action(name,body) {
-    if(this.busy) return; this.busy=true; this._error='';
+    if(this.busy || (this.data?.campaign_id && name!=='stop')) return; this.busy=true; this._error='';
     this._pending=({'direction-confirm':'方向已提交，正在安排论文比较与原文证据核对…',resume:'正在恢复调研，从最近完成点继续…',stop:'正在请求停止，等待当前操作结束…',fulltexts:'正在筛选和解读可获取全文的论文…',summaries:'正在更新科学问题、方法、优势与局限…','card-summaries':'正在更新候选的入门背景与公式排版…'})[name] || '正在保存并更新调研…';
     this._paint();
     this.host.querySelector('[role="status"]')?.scrollIntoView?.({block:'nearest',behavior:'smooth'});
@@ -388,6 +414,7 @@ const IdeationView = {
     if(action==='paper')return this._openPaper(Number(index));
     if(action==='papers-prev' || action==='papers-next'){this._paperPage+=(action==='papers-next'?1:-1);this._paint();this.host.querySelector('.literature-gallery')?.scrollIntoView?.({block:'start',behavior:'smooth'});return;}
     if(action==='card-summaries' || action==='summaries' || action==='fulltexts')return this._action(action,{});
+    if(action==='campaign-project' && this.data.campaign?.run_id)return App.openProject(this.data.campaign.run_id);
     if(action==='project')return App.openProject(this.data.run_id);
     if(this.busy)return;
     if(action==='start'){
@@ -499,13 +526,13 @@ const IdeationView = {
     if(p.fulltext_error)body+=this._section('当前处理结果',p.fulltext_error);
     if((p.fetch_attempts || []).length)body+='<details class="idea-prompt-block"><summary>全文获取记录</summary>'+p.fetch_attempts.map(a=>`<p>${this._link(a.url,this._short(a.url,90))}：${this._esc(a.outcome)}</p>`).join('')+'</details>';
     if(p.abstract)body+=`<details class="idea-prompt-block"><summary>原始摘要</summary><p data-no-i18n>${this._esc(p.abstract)}</p></details>`;
-    const editable=!this.busy && !['running','pending','stopping','handoff'].includes(this.data.status) && !this.data.run_id;
-    const dialog=this._showDialog(p.title,body,`<button class="proj-btn" data-dialog-close>返回文献卡片</button>${!this.data.run_id?`<button class="proj-btn literature-remove" id="paper-remove" ${editable?'':'disabled title="停止调研后可删除"'}>从相关文献中删除</button>`:''}`);
+    const editable=!this.data.campaign_id && !this.busy && !['running','pending','stopping','handoff'].includes(this.data.status) && !this.data.run_id;
+    const dialog=this._showDialog(p.title,body,`<button class="proj-btn" data-dialog-close>返回文献卡片</button>${!this.data.run_id && !this.data.campaign_id?`<button class="proj-btn literature-remove" id="paper-remove" ${editable?'':'disabled title="停止调研后可删除"'}>从相关文献中删除</button>`:''}`);
     dialog.querySelector('#paper-remove')?.addEventListener('click',()=>{if(!editable)return;this._closeDialog(false);this._action('papers/'+encodeURIComponent(p.paper_id)+'/remove',{});});
   },
   _openCard(index,pool=false) {
     const card=(pool?this.data.idea_pool:this.data.cards)?.[index];if(!card)return;
-    const confirmable=!pool && !this.data.run_id && (card.audit?.verdict==='pass' || card.selection_ready) && this.data.phase==='idea_review' && ['waiting','blocked','interrupted'].includes(this.data.status);
+    const confirmable=!this.data.campaign_id && !pool && !this.data.run_id && (card.audit?.verdict==='pass' || card.selection_ready) && this.data.phase==='idea_review' && ['waiting','blocked','interrupted'].includes(this.data.status);
     const review=this._reviewState(card);
     let body=this._cardBodyHtml(card);
     if(card.similar_candidate_job_ids?.length)body+=this._section('本批内有相近想法','这张卡片的核心机制与本批其他卡片相同或相近，属于相关变体，不能据此算作多个独立创新方向。选定后需要明确真正差异。');
@@ -523,9 +550,9 @@ const IdeationView = {
     else if(card.skill_job_id && !card.selection_ready)body+='<p class="idea-evidence-note">当前内容为候选草稿。</p>';
     (card.audit?.comparisons || []).forEach(c=>{const p=(card.closest_papers || []).find(p=>p.paper_id===c.paper_id);body+=this._section('最近邻：'+(p?p.title:c.paper_id),`问题：${c.problem}\n机制：${c.mechanism}\n数据：${c.data}\n实验：${c.experiment}\n差异：${c.difference}`)+(p?this._link(p.url):'');});
 
-    const idle=['blocked','stopped','interrupted'].includes(this.data.status) && !this.data.run_id;
+    const idle=!this.data.campaign_id && ['blocked','stopped','interrupted'].includes(this.data.status) && !this.data.run_id;
     const retry=idle && review.technical;
-    const footer='<div id="idea-confirm-feedback" class="idea-confirm-feedback" role="status" aria-live="polite" hidden></div><button class="proj-btn" data-dialog-close>返回卡片</button>'+(this.data.run_id?'<button class="proj-btn primary" id="idea-open-project">打开已启动项目</button>':confirmable?'<button class="proj-btn primary" id="idea-confirm-card">启动科研项目</button>':
+    const footer='<div id="idea-confirm-feedback" class="idea-confirm-feedback" role="status" aria-live="polite" hidden></div><button class="proj-btn" data-dialog-close>返回卡片</button>'+(this.data.run_id?'<button class="proj-btn primary" id="idea-open-project">打开已启动项目</button>':this.data.campaign_id?'<span class="idea-confirm-help">后台委托 · 只读</span>':confirmable?'<button class="proj-btn primary" id="idea-confirm-card">启动科研项目</button>':
       `<span class="idea-confirm-help">${review.technical?'审查中断，尚不能启动实验':card.audit?.verdict==='pass'?'本批审查结束后可确认':'此方案仍需完成审查或修改'}</span>`+
       (retry?'<button class="proj-btn primary" id="idea-retry-review">重试未完成的审查</button>':idle?'<button class="proj-btn" id="idea-edit-card">填写修改意见</button>':''));
     const dialog=this._showDialog(card.title,body,footer);
@@ -536,6 +563,7 @@ const IdeationView = {
     dialog.querySelector('#idea-confirm-card')?.addEventListener('click',e=>this._confirmCard(card,e.currentTarget,dialog));
   },
   async _confirmCard(card,button,dialog) {
+    if(this.data?.campaign_id)return;
     const feedback=dialog.querySelector('#idea-confirm-feedback');
     const show=(text,error=false)=>{if(!feedback)return;feedback.hidden=false;feedback.setAttribute('role',error?'alert':'status');feedback.textContent=text;};
     if(this.busy){if(!button.disabled)show(this._pending || '正在完成上一项操作，请稍候再选择。');return;}

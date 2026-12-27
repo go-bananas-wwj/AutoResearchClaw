@@ -37,9 +37,30 @@ def invoke(fn, *args, **kwargs):
         raise HTTPException(exc.status, str(exc)) from exc
 
 
+def _campaign_fields(service, data):
+    """Expose background ownership; never send the controller request or configuration to the Web UI."""
+    cid = data.get("campaign_id")
+    if not cid:
+        return {}
+    from researchclaw.worker import campaign_supervisor as campaigns
+    from researchclaw.pipeline.activity import clean
+    try:
+        directory = campaigns.path_for(service.store.root.parent, cid)
+        view = campaigns.status(directory)
+        public_view = {k:view[k] for k in ("phase","state","run_id","last_completed_stage","project_state")
+                       if k in view}
+        reason = view.get("reason") or view.get("project_reason")
+        if reason:
+            public_view["reason"] = clean(reason, 360)
+    except (ValueError, OSError):
+        public_view = {"state":"unavailable"}
+    return {"campaign_id":cid, "campaign":public_view}
+
+
 def public(data):
     result = dict(data)
     service = get_service()
+    result.update(_campaign_fields(service, data))
     result["papers"] = [{**p, "fulltext_verified": service._summary_material(data, p) is not None}
                         for p in data.get("papers", [])]
     result["limits"] = {"paper_limit": IdeationService.paper_limit(data), "candidate_limit": min(60, IdeationService.paper_limit(data) * 3),
@@ -100,7 +121,9 @@ async def create_session(req: IdeationStartRequest):
 @router.get("/ideation/sessions")
 async def list_sessions():
     fields = ("session_id", "direction", "status", "phase", "revision", "updated_at", "run_id")
-    return {"sessions": [{k: s.get(k) for k in fields} for s in get_service().store.list()]}
+    service = get_service()
+    return {"sessions": [{**{k: s.get(k) for k in fields}, **_campaign_fields(service,s)}
+                        for s in service.store.list()]}
 
 
 @router.get("/ideation/sessions/{sid}")

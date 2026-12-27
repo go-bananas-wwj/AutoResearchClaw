@@ -291,3 +291,19 @@ def test_terminal_state_cannot_substitute_for_verified_deliverables(tmp_path,mon
     assert "凭据不可验证" in status["reason"]
     with pytest.raises(ValueError):
         verify(directory)
+
+
+def test_web_session_reports_delegation_without_exposing_controller_config(tmp_path,monkeypatch):
+    from researchclaw.server.routes import ideation
+    directory, record = _create(tmp_path)
+    config = SimpleNamespace(llm=SimpleNamespace())
+    service = IdeationService(tmp_path/"ideation",config,recover=False)
+    data = service.store.create("test direction",0,10,session_id=record["session_id"],campaign_id=directory.name)
+    jobs.update_job(directory,state="running",phase="reading")
+    monkeypatch.setattr(ideation,"get_service",lambda:service)
+    for view in [asyncio.run(ideation.list_sessions())["sessions"][0],asyncio.run(ideation.session_detail(data["session_id"]))]:
+        assert view["campaign_id"] == directory.name and view["campaign"] == {"state":"running","phase":"reading"}
+        assert "config_path" not in str(view) and "authorization_hash" not in str(view)
+    with pytest.raises(SessionError,match="后台委托"):
+        service._editable(data)
+    assert "campaign" not in ideation.public(service.store.create("web default",0,10))

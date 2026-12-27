@@ -77,7 +77,7 @@
       el.innerHTML = this.ideations.length ? '<div class="proj-side-label">调研中 / 调研记录</div>' + this.ideations.map(s =>
         `<button class="proj-card ideation-side-card${s.session_id === this.currentIdeation && this.view === 'ideation' ? ' active' : ''}" onclick="App.openIdeation('${s.session_id}')">
           <span class="proj-card-title" data-no-i18n>${this._esc(s.direction)}</span>
-          <span class="proj-card-row">${this._esc(IdeationView.phaseLabel(s.phase))} · ${this._esc(IdeationView.statusLabel(s.status))}</span>
+          <span class="proj-card-row">${s.campaign_id?this._esc(IdeationView.campaignLabel(s)):this._esc(IdeationView.phaseLabel(s.phase))+' · '+this._esc(IdeationView.statusLabel(s.status))}</span>
         </button>`).join('') : '';
     },
 

@@ -326,3 +326,40 @@ test('simplified ideation has one candidate list and one navigation bookmark',()
   assert.ok(!nav.includes('data-index="ideation-candidates"'));
   assert.ok(!html.includes('选择创新点并启动项目 ↓'));
 });
+
+test('delegated surveys show the controller, keep cards read-only and do not ask for approval',async()=>{
+  const card={title:'Fixture',one_liner:'Test',selection_ready:true,neighbor_check:{status:'checked',comparisons:[],papers:[]},audit:{verdict:'checked'}};
+  const d=state({status:'waiting',phase:'idea_review',approved_revision:1,ideaspark_batch:{workflow:'ideas_then_neighbors_v1',jobs:[]},
+    campaign_id:'cp-01234567891122223333',campaign:{state:'running'},cards:[card],idea_pool:[card]});
+  view.data=d;
+  const panel=view._sessionHtml(d)+view._statusStripHtml(d);
+  assert.match(panel,/自动委托运行中/);
+  assert.match(panel,/正在比较候选方案/);
+  assert.match(panel,/停止委托/);
+  assert.doesNotMatch(panel,/等待你确认|启动科研项目|调整方向或补充材料/);
+  assert.equal(current(d).human,false);
+  let footer='';
+  const original=view._showDialog;
+  view._showDialog=(title,b,f)=>{footer=f;return {querySelector:()=>null};};
+  try {
+    view._openCard(0);
+    assert.doesNotMatch(footer,/idea-confirm-card|启动科研项目/);
+    assert.match(footer,/只读/);
+    await view._confirmCard(card,null,null);
+  } finally {view._showDialog=original;view.data=null;}
+  const review={...d,phase:'literature_review',approved_revision:null};
+  assert.doesNotMatch(view._sessionHtml(review),/data-action="confirm-direction"/);
+  assert.match(view._sessionHtml({...review,campaign_id:null,campaign:null}),/data-action="confirm-direction"/);
+});
+
+test('campaign holds and scientific stops are not presented as human selections or manuscript completion',()=>{
+  const d=state({status:'blocked',phase:'synthesis',campaign_id:'cp-test',
+     campaign:{state:'awaiting_balance'},blocker:{category:'technical'}});
+  assert.match(view._statusStripHtml(d),/等待账户恢复/);
+  assert.doesNotMatch(view._sessionHtml(d),/data-action="resume"/);
+  const stopped=state({status:'completed',phase:'handed_off',run_id:'rc-demo',campaign_id:'cp-test',
+    campaign:{state:'scientific_stop',run_id:'rc-child'}});
+  assert.match(view._statusStripHtml(stopped),/实验触发停止条件/);
+  assert.doesNotMatch(view._statusStripHtml(stopped),/稿件已核验/);
+  assert.match(view._sessionHtml(stopped),/打开当前委托项目/);
+});
