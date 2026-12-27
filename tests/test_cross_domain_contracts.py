@@ -81,15 +81,23 @@ def test_audit_mode_never_executes_training_or_promotes_scores(tmp_path,monkeypa
 
 
 @pytest.mark.parametrize("exit_code", [0, 4])
+@pytest.mark.parametrize("approval", ["verified", "missing"])
 @pytest.mark.parametrize("declaration", [
     {"status":"stop","issues":{"ready":{"passed":True,"reason":"ok","observed":3}}},
     {"issues":{"ready":{"passed":False,"reason":"insufficient","observed":0}}},
 ])
-def test_scientific_stop_wins_even_when_process_exits_nonzero(tmp_path, exit_code, declaration):
+def test_scientific_stop_wins_even_when_process_exits_nonzero(tmp_path, exit_code, declaration, approval):
     from researchclaw.experiment.sandbox import SandboxResult
-    from researchclaw.pipeline.execution_contract import accept_formal_result
-    from researchclaw.worker import jobs
+    from researchclaw.pipeline.execution_contract import accept_formal_result, digest
+    from researchclaw.research_loop.common import write_json
+    from researchclaw.worker import jobs, outcome, review_state
     jobs.write_job(tmp_path, {"paper_campaign":True})
+    plan = _contract("issues/ready")
+    config = SimpleNamespace(experiment=SimpleNamespace(execution_check=SimpleNamespace(data_base="")))
+    if approval == "verified":
+        write_json(tmp_path / "execution_acceptance.json", {
+            "ok": True, "node": "n1", "plan_hash": digest(plan),
+            "data_manifest_hashes": {}, "trial_inputs": [], "trial_inputs_hash": digest([])})
     work = tmp_path / "current"
     work.mkdir()
     (work / "results.json").write_text(json.dumps(dict(declaration,score=0.9)))
@@ -98,11 +106,20 @@ def test_scientific_stop_wins_even_when_process_exits_nonzero(tmp_path, exit_cod
                            set_metric=lambda *a,**kw:pytest.fail("recorded a stopped score"),
                            promote=lambda *a:pytest.fail("promoted a stopped experiment"))
     result, failure, _ = accept_formal_result(
-        SandboxResult(exit_code,"score: 0.9","",1.0,{}),work,config=None,run_dir=tmp_path,
-        plan=_contract("issues/ready"),metric_key="score",tree=tree,node="n1",
+        SandboxResult(exit_code,"score: 0.9","",1.0,{}),work,config=config,run_dir=tmp_path,
+        plan=plan,metric_key="score",tree=tree,node="n1",
         accepted_dir=tmp_path,output_dir=tmp_path)
-    assert failure and gate.scientific_stop(tmp_path)
+    assert failure
     assert not result.metrics and gates[0][2] is False
+    if approval == "verified":
+        assert gate.scientific_stop(tmp_path)
+        assert outcome._stop_receipt(tmp_path)["node"] == "n1"
+    else:
+        assert not gate.scientific_stop(tmp_path)
+        assert review_state.disposition(tmp_path, 12) == "awaiting_new_evidence"
+        record = json.loads((tmp_path / "formal_recovery_hold.json").read_text())
+        raw = tmp_path / "formal_holds" / (record["report_sha256"] + ".json")
+        assert raw.read_bytes() == (work / "results.json").read_bytes()
 
 
 def test_aliases_cannot_count_one_observation_twice():
