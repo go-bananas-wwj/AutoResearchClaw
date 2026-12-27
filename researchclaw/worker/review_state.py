@@ -126,4 +126,9 @@ def disposition(root: Path, stage: int | None) -> str:
                 return "review_stopped"
         elif row.get("verdict") != "proceed":
             return "invalid_review"
+    if (root / "research_loop/readiness").exists():
+        from researchclaw.research_loop.readiness import disposition as eligibility
+        status = eligibility(root, stage)
+        if status:
+            return status
     return "diagnostic_repair" if repair else ""

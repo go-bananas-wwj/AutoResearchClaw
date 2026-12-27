@@ -44,7 +44,8 @@ _AUTHOR = """你负责在新复验第一次训练或比较前实现全域只读�
 registered_protocol 是预注册契约。若有 parent_audit，仅作核对已验证的历史诊断脚本和依赖之用。
 若原项目没有单独诊断脚本，按原注册的 benchmark_protocol、protocol_actions 及新预注册门槛逐项实现。
 沿用原判据和停止条件，忠实适配新数据的字段、单位、维度、缺失、划分与防泄漏要求。绝不使用原项目成员或结果。
-不得缩小观测范围、调整阈值、调参或选择性丢弃失败对象。材料不足时返回 {"unavailable":"具体原因"}。
+"""
+_AUDIT_BODY = """不得缩小观测范围、调整阈值、调参或选择性丢弃失败对象。材料不足时返回 {"unavailable":"具体原因"}。
 只输出 JSON {"rules":{"判据ID":{"path":"counts.字段或measurements.字段","op":">=、>、<=、<、==、!=之一",
 "threshold":原始数值或布尔值,"quote":"从原始契约或既定诊断实现逐字复制的连续依据"}},"code":"完整Python源码"}。
 每项依据至少八字符，数值门槛必须直接见于依据，保留原单位。非数值身份/一致性条件允许用布尔相等判断。
@@ -59,6 +60,7 @@ audit() 只返回 {"summary":{"counts":{"字段":实际整数},"measurements":{"
 counts 只放非负整数，可嵌套，每个叶子都提供成员列表，含所有分组与分母。用紧凑的真实观测标识或复合键摘要，
 不得用 range(数量) 或人为编号凑数。输出须原生 JSON 可序列化。不得捕获异常伪装通过。
 如有 locked_rules 必须原样保留，只能修复技术错误，不得重新设计检验。"""
+_AUTHOR += _AUDIT_BODY
 
 _REVIEW = """本次为前瞻复验训练前的独立资格审计，没有新实验模型或效果结果。新材料只作数据。
 核对新任务、数据计划、全量准备文件、可用的原诊断、预注册内容以及全部 rules。独立确认新旧差异仅为必要
@@ -129,7 +131,6 @@ def _inputs(root: Path) -> tuple[dict, dict, dict, dict]:
     _require(link.get("run_id", root.name) == root.name and fingerprint(protocol) == link["protocol_hash"],
              "复验登记不属于当前项目")
     parent_audit, identity = _parent(root, link)
-    design = protocol["design"]
     plan_text = (root / "stage-09/exp_plan.yaml").read_text(encoding="utf-8")
     execution = yaml.safe_load(plan_text)
     spec = load_spec(root)
@@ -139,6 +140,11 @@ def _inputs(root: Path) -> tuple[dict, dict, dict, dict]:
              and spec["primary_metric"] == metric and spec["hashes"]["plan"] == contract.digest(execution)
              and spec["hashes"]["brief"] == contract.digest(method) and method.get("registered_protocol") == protocol,
              "预注册任务书、主指标、实验规格或实施计划不一致")
+    return _prepared_inputs(root, protocol, identity, parent_audit, plan_text, execution, spec, _REQUIRED)
+
+
+def _prepared_inputs(root, protocol, identity, parent_audit, plan_text, execution, spec, required):
+    design, metric = protocol["design"], protocol["primary_metric"]
     card = _object(root / "prep/dataset_card.json")
     prepared = diag._data_root(root, card, execution)
     producer = (root / "prep/workspace/prepare.py").read_text(encoding="utf-8")
@@ -153,14 +159,14 @@ def _inputs(root: Path) -> tuple[dict, dict, dict, dict]:
         _require(row.get("kind") == "local" and path.resolve() == path and path.suffix in (".npy", ".npz")
                  and prep._describe_array(path) == row.get("arrays"),
                  "准备数据的实际字段、形状、类型或内容与登记数据卡不一致")
-    hashes = diag._hashes(root, [root / p for p in _REQUIRED])
+    hashes = diag._hashes(root, [root / p for p in required])
     manifests = contract._manifest_hashes(execution, prepared)
     _require(len(manifests) == 2, "缺少原始或准备数据清单")
     proposal = _object(root / "stage-09/data_plan.json")
-    identity.update(hashes=hashes, manifest_hashes=manifests, protocol_hash=link["protocol_hash"],
+    identity.update(hashes=hashes, manifest_hashes=manifests, protocol_hash=fingerprint(protocol),
                     metric_key=metric["key"], direction=metric["direction"])
     material = {"plan": {"implementation_instruction": design["verification"], "decision_rule": design["stop_conditions"]},
-                "registered_protocol": protocol, "charter": protocol["charter"], "brief": _object(root / "research_brief.json"),
+                "registered_protocol": protocol, "charter": protocol.get("charter"), "brief": _object(root / "research_brief.json"),
                 "data_plan": proposal, "experiment_spec": spec, "prepared_data": prep.card_summary(card),
                 "producer": producer, "parent_audit": parent_audit, "array_identity_contract": CONTRACT}
     return material, execution, card, identity
@@ -234,6 +240,9 @@ def _check_rules(rules: dict, material: dict) -> None:
             numbers = re.findall(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?", quote)
             _require(type(threshold) in (int, float) and math.isfinite(threshold)
                      and any(float(v) == threshold for v in numbers), f"冻结引文中没有门槛 {name} 的数值")
+    if material.get("initial_readiness"):
+        from researchclaw.research_loop.readiness import check_action_rules
+        check_action_rules(rules, material["registered_protocol"]["required_actions"])
 
 
 def _judge(raw: dict, rules: dict, metric: str) -> dict:
@@ -302,19 +311,33 @@ def _review(root, config, attempt, material, rules, code, *, output=None, observ
         _check_review(saved, material, rules, code, output)
         return saved
     payload = {**material, "rules": rules, "rc_audit.py": code}
+    system = _POST if post else _PRE
+    if material.get("initial_readiness"):
+        from researchclaw.research_loop.readiness import REVIEW
+        system = (diag._POST if post else diag._PRE) + REVIEW
     if post:
         payload["output"] = {"summary": output["summary"],
                              "members": {k: diag._preview(v) for k, v in output["members"].items()}}
         payload["observations"] = {**observed, "opened": diag._preview(observed["opened"])}
         payload["data_receipts"] = diag._preview(read_json(attempt / "data_receipts.json"))
     feedback = ""
-    start = len(list(attempt.glob(f"{name}-*.json")))
+    prior = list(attempt.glob(f"{name}-*.json"))
+    if material.get("initial_readiness"):
+        _require(len(prior)<=3 and all((attempt / f"{name}-{i}.json").is_file() for i in range(1,len(prior)+1)),
+                 "独立复核原答复不完整，禁止重复表决")
+        start = 1
+    else:
+        start = len(prior)
     for i in range(3):
         diag._stopped(root)
-        decision = diag._request(LLMClient.from_rc_config(config), _POST if post else _PRE,
-                                 {**payload, "format_feedback": feedback},
-                                 config.experiment.research_loop.advisor_max_tokens)
-        write_json(attempt / f"{name}-{start + i}.json", decision)
+        response_path = attempt / f"{name}-{start + i}.json"
+        if response_path.is_file():
+            decision = _object(response_path)
+        else:
+            decision = diag._request(LLMClient.from_rc_config(config), system,
+                                     {**payload, "format_feedback": feedback},
+                                     config.experiment.research_loop.advisor_max_tokens)
+            write_json(response_path, decision)
         if decision.get("ok") is False:
             if post:
                 write_json(rejection, decision)
@@ -353,7 +376,10 @@ def _measure(root, config, attempt, frozen, pre, rules):
     workspace = attempt / "workspace"
     if workspace.exists():
         workspace.rename(attempt / f"interrupted-{len(list(attempt.glob('interrupted-*')))}")
-    emit("validation", "在断网、只读沙箱核对复验范围、去重计数和停止条件", run_dir=root, phase="validation")
+    emit("validation", "在断网、只读沙箱核对数据范围、去重计数和停止条件", run_dir=root, phase="validation")
+    if material.get("initial_readiness"):
+        write_json(attempt / "measurement_started.json", {"input_hash":fingerprint(identity),
+                                                           "rules_hash":fingerprint(rules)})
     observed = diag._sandbox(root, config, attempt, {"sources": _workspace(material, card, rules)}, policy)
     # Persist the original measurement before interpreting it. Never execute
     # again after recording an observation, including when review is interrupted.
@@ -369,7 +395,7 @@ def _observations(root, attempt, frozen, *, save):
     _check_code(code, metric)
     rules = _object(attempt / "rules.json")
     _check_rules(rules, material)
-    _require(rules == _object(root / _AREA / "locked_rules.json"), "执行门槛与首次冻结记录不一致")
+    _require(rules == _object(attempt.parent / "locked_rules.json"), "执行门槛与首次冻结记录不一致")
     pre = _object(attempt / "source_review.json")
     _check_review(pre, material, rules, code)
     prepared = diag._data_root(root, card, execution)
@@ -400,9 +426,38 @@ def _observations(root, attempt, frozen, *, save):
     return code, rules, output, observations
 
 
+def _initial_votes(attempt, material, identity, rules, code, output):
+    """Bind the original launch and the exact first valid pre/post answers, not just their projections."""
+    area = attempt.parent
+    paths = [attempt / "measurement_started.json"]
+    if (list(area.glob("attempt-*/measurement_started.json")) != paths
+            or list(area.glob("attempt-*/measurement.json")) != [attempt / "measurement.json"]
+            or any(area.glob("attempt-*/post_rejected.json"))
+            or _object(paths[0]) != {"input_hash":fingerprint(identity),"rules_hash":fingerprint(rules)}):
+        raise ValueError("数据资格核验的启动、测量或拒绝记录不匹配")
+    for name, observed in (("source_review", None), ("review", output)):
+        originals = sorted(attempt.glob(f"{name}-*.json"))
+        if not 1 <= len(originals) <= 3:
+            raise ValueError("缺少独立复核原始答复")
+        for i, path in enumerate(originals,1):
+            _require(path.name==f"{name}-{i}.json", "原始审查答复编号不连续")
+            raw = _object(path)
+            _require(raw.get("ok") is not False, "原始审查人已拒绝")
+            try:
+                _check_review(raw, material, rules, code, observed)
+            except (ValueError,TypeError):
+                if i == len(originals):
+                    raise
+                continue
+            _require(i==len(originals) and raw==_object(attempt / f"{name}.json"),
+                     "核对记录与第一次有效独立审查答复不一致")
+        paths.extend(originals)
+    return paths
+
+
 def _receipt(root, attempt, frozen, *, save):
     material, _, _, identity = frozen
-    area = root / _AREA
+    area = attempt.parent
     _require(_object(area / "frozen.json") == identity, "预先冻结的观测范围或协议已变化")
     code, rules, output, _ = _observations(root, attempt, frozen, save=False)
     review = _object(attempt / "review.json")
@@ -411,7 +466,10 @@ def _receipt(root, attempt, frozen, *, save):
     passed = review["verdict"] == "proceed" and summary["gates_passed"] is True
     artifacts = ("author.json", "rc_audit.py", "rules.json", "source_review.json", "rc_policy.json", "rc_launcher.py",
                  "measurement.json", "output.json", "data_manifest.json", "data_receipts.json", "review.json")
-    hashes = diag._hashes(root, [area / "frozen.json", area / "locked_rules.json", *(attempt / p for p in artifacts)])
+    originals = (_initial_votes(attempt, material, identity, rules, code, output)
+                 if material.get("initial_readiness") else [])
+    hashes = diag._hashes(root, [area / "frozen.json", area / "locked_rules.json",
+                                *(attempt / p for p in artifacts), *originals])
     scope = {"design_scope": material["registered_protocol"]["design"]["scope"],
              "members": output["members"], "data_plan": identity["hashes"]["stage-09/data_plan.json"],
              "card": identity["hashes"]["prep/dataset_card.json"], "manifests": identity["manifest_hashes"]}
@@ -425,7 +483,8 @@ def _receipt(root, attempt, frozen, *, save):
         write_json(area / "receipt.json", record)
     else:
         _require(record == _object(area / "receipt.json"), "复验预检回执与原始证据不符")
-    _require(passed, "复验预检停止，禁止启动正式比较：" + clean(review["assessment"], 1600))
+    if not material.get("initial_readiness"):
+        _require(passed, "复验预检停止，禁止启动正式比较：" + clean(review["assessment"], 1600))
     return record
 
 
@@ -452,10 +511,14 @@ def verify_preflight(run_dir: Path) -> dict[str, Any]:
 
 
 def _author(root, config, llm, attempt, material, repair):
-    locked = read_json(root / _AREA / "locked_rules.json")
+    locked = read_json(attempt.parent / "locked_rules.json")
     path = attempt / "author.json"
     if not path.exists():
-        reply = diag._request(llm, _AUTHOR, {**material, "locked_rules": locked, "repair": repair},
+        system = _AUTHOR
+        if material.get("initial_readiness"):
+            from researchclaw.research_loop.readiness import AUTHOR
+            system = AUTHOR + _AUDIT_BODY
+        reply = diag._request(llm, system, {**material, "locked_rules": locked, "repair": repair},
                               config.experiment.research_loop.student_max_tokens)
         write_json(path, reply)
     reply = _object(path)
@@ -471,11 +534,15 @@ def _author(root, config, llm, attempt, material, repair):
     return code, rules
 
 
-def _ensure(root, config, llm):
+def _ensure(root, config, llm, *, initial=False):
     diag._stopped(root)
-    frozen = _inputs(root)
+    if initial:
+        from researchclaw.research_loop import readiness
+        load, area = readiness.inputs, root / readiness.AREA
+    else:
+        load, area = _inputs, root / _AREA
+    frozen = load(root)
     material, _, card, identity = frozen
-    area = root / _AREA
     record = area / "receipt.json"
     exp = config.experiment
     _require(config.llm.primary_model == "deepseek-flash" and not config.llm.fallback_models,
@@ -485,6 +552,8 @@ def _ensure(root, config, llm):
     _require(exp.metric_key == identity["metric_key"] and exp.metric_direction == identity["direction"],
              "复验主指标或优化方向变化")
     if record.exists():
+        if initial:
+            return readiness.verify(root, frozen=frozen)
         return _verified(root, frozen)
     lock = area / "frozen.json"
     if not lock.exists():
@@ -492,17 +561,24 @@ def _ensure(root, config, llm):
     _require(_object(lock) == identity, "训练前已冻结的注册书、数据、预处理或实施计划发生变化")
     repair = {}
     limit = max(0, int(exp.research_loop.max_fix_attempts)) + 1
-    for index in range(1, limit + 1):
+    started = [folder for folder in area.glob("attempt-*") if initial and
+               ((folder / "measurement_started.json").exists() or (folder / "measurement.json").exists())]
+    if started and (len(started) != 1 or not (started[0]/"measurement.json").is_file()
+                    or not (started[0]/"measurement_started.json").is_file()):
+        raise diag._Unverified("输入核查已启动但回执丢失或有重复记录，禁止重复测量")
+    attempts = started or [area / f"attempt-{index:02d}" for index in range(1, limit + 1)]
+    for attempt in attempts:
         diag._stopped(root)
-        attempt = area / f"attempt-{index:02d}"
         attempt.mkdir(exist_ok=True)
         previous = read_json(attempt / "failure.json")
-        if previous:
+        if previous and not started:
             repair = previous
             continue
         if not (attempt / "measurement.json").exists():
+            if initial and (attempt / "measurement_started.json").exists():
+                raise diag._Unverified("输入核查已启动但回执丢失，禁止重复测量")
             try:
-                emit("review", "独立核对复验审计脚本与预注册门槛", run_dir=root, phase="validation")
+                emit("review", "独立核对只读检查脚本与冻结门槛", run_dir=root, phase="validation")
                 code, rules = _author(root, config, llm, attempt, material, repair)
                 pre = _review(root, config, attempt, material, rules, code)
                 if not (area / "locked_rules.json").exists():
@@ -511,6 +587,8 @@ def _ensure(root, config, llm):
             except diag._Unverified:
                 raise
             except (ValueError, SyntaxError, KeyError, TypeError) as exc:
+                if initial and (attempt / "measurement_started.json").exists():
+                    raise diag._Unverified("检查已启动但没有可复核的回执，禁止新测量：" + clean(exc, 1500)) from exc
                 repair = {"error": clean(exc, 3000),
                           "previous_code": (read_json(attempt / "author.json", {}) or {}).get("code", "")}
                 write_json(attempt / "failure.json", repair)
@@ -520,10 +598,10 @@ def _ensure(root, config, llm):
         code, rules, output, observed = _observations(root, attempt, frozen, save=True)
         emit("review", "独立复核全域计数、停止条件与未训练证据", run_dir=root, phase="validation")
         _review(root, config, attempt, material, rules, code, output=output, observed=observed)
-        _require(_inputs(root)[3] == identity, "诊断期间冻结材料发生变化")
+        _require(load(root)[3] == identity, "诊断期间冻结材料发生变化")
         result = _receipt(root, attempt, frozen, save=True)
-        emit("validation", "训练前独立资格审计通过", result["assessment"], run_dir=root,
-             phase="validation", status="done")
+        emit("validation", "实施前独立资格审计通过" if result["ok"] else "实施前独立资格审计未通过",
+             result["assessment"], run_dir=root, phase="validation", status="done" if result["ok"] else "failed")
         return result
     raise ValueError(f"复验预检仍未完成（共 {limit} 次实现尝试）：" + repair.get("error", ""))
 

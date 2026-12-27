@@ -397,6 +397,7 @@ def _execute_code_generation(
 
     exp_plan = _read_prior_artifact(run_dir, "exp_plan.yaml") or ""
     metric = config.experiment.metric_key
+    screened_spec = None
     _execution_plan = None
     if config.experiment.execution_check.enabled:
         from researchclaw.pipeline.execution_contract import ground_plan, ExecutionContractError
@@ -422,6 +423,30 @@ def _execute_code_generation(
             _execution_plan = existing if valid else ground_plan(existing, config, run_dir, llm)
             exp_plan = yaml.safe_dump(_execution_plan, allow_unicode=True)
         except (ExecutionContractError, ValueError, OSError) as exc:
+            return StageResult(stage=Stage.CODE_GENERATION, status=StageStatus.FAILED,
+                               artifacts=(), evidence_refs=(), error=str(exc))
+        # Before any implementation backend is allowed to generate candidate code.
+        from researchclaw.pipeline.experiment_prep import PrepError, card_summary, ensure_prepared
+        from researchclaw.pipeline.execution_contract import with_limits
+        from researchclaw.pipeline.experiment_spec import load_spec
+        from researchclaw.research_loop import readiness
+        try:
+            schedule = readiness.schedule(run_dir, _execution_plan)
+            if schedule and schedule["before"]:
+                base_spec = load_spec(run_dir)
+                if not base_spec or llm is None:
+                    raise ValueError("数据前置审计缺少已冻结的实验规格或审核模型")
+                screened_spec = with_limits(base_spec, config.experiment)
+                card = ensure_prepared(config, run_dir, llm, screened_spec, exp_plan)
+                if not card:
+                    raise ValueError("缺少前置核对所需的真实准备文件")
+                screened_spec["prepared_data"] = card_summary(card)
+                precheck = readiness.ensure(run_dir, config, llm, _execution_plan)
+                if not precheck or not precheck["ok"]:
+                    return StageResult(stage=Stage.CODE_GENERATION, status=StageStatus.FAILED,
+                                       artifacts=(), evidence_refs=(readiness.AREA + "/receipt.json",),
+                                       error="实施前全域数据核对未通过，尚未执行方法比较，已保留原始证据")
+        except (PrepError, ValueError, OSError) as exc:
             return StageResult(stage=Stage.CODE_GENERATION, status=StageStatus.FAILED,
                                artifacts=(), evidence_refs=(), error=str(exc))
     max_repair = 5  # BUG-14: Increased from 3 to give more chances for critical bugs
@@ -828,21 +853,23 @@ def _execute_code_generation(
         from researchclaw.pipeline.experiment_spec import load_spec
         from researchclaw.pipeline.patch_agent import PatchCodeAgent, PatchError
 
-        _spec = load_spec(run_dir)
+        _spec = screened_spec
         if _spec is None:
-            return StageResult(stage=Stage.CODE_GENERATION, status=StageStatus.FAILED, artifacts=(),
-                               evidence_refs=(), error="缺少 stage-09/experiment_spec.json，请从 EXPERIMENT_DESIGN 恢复")
-        from researchclaw.pipeline.execution_contract import with_limits
-        _spec = with_limits(_spec, config.experiment)
-        # 实验准备：先把原始数据变成实验可直接读取、宿主已验收的数组（docs/TOWER_DESIGN_CN.md §4）
-        from researchclaw.pipeline.experiment_prep import PrepError, card_summary, ensure_prepared
-        try:
-            _card = ensure_prepared(config, run_dir, llm, _spec, exp_plan)
-        except PrepError as exc:
-            return StageResult(stage=Stage.CODE_GENERATION, status=StageStatus.FAILED, artifacts=(),
-                               evidence_refs=(), error=str(exc))
-        if _card:
-            _spec["prepared_data"] = card_summary(_card)  # 与 experiment_prep.attach_card 相同
+            _spec = load_spec(run_dir)
+            if _spec is None:
+                return StageResult(stage=Stage.CODE_GENERATION, status=StageStatus.FAILED, artifacts=(),
+                                   evidence_refs=(), error="缺少 stage-09/experiment_spec.json，请从 EXPERIMENT_DESIGN 恢复")
+            from researchclaw.pipeline.execution_contract import with_limits
+            _spec = with_limits(_spec, config.experiment)
+            # 实验准备：先把原始数据变成实验可直接读取、宿主已验收的数组（docs/TOWER_DESIGN_CN.md §4）
+            from researchclaw.pipeline.experiment_prep import PrepError, card_summary, ensure_prepared
+            try:
+                _card = ensure_prepared(config, run_dir, llm, _spec, exp_plan)
+            except PrepError as exc:
+                return StageResult(stage=Stage.CODE_GENERATION, status=StageStatus.FAILED, artifacts=(),
+                                   evidence_refs=(), error=str(exc))
+            if _card:
+                _spec["prepared_data"] = card_summary(_card)  # 与 experiment_prep.attach_card 相同
         _patch = PatchCodeAgent(
             llm, run_dir=run_dir, stage_dir=stage_dir, spec=_spec, plan_text=exp_plan,
             step_max_tokens=config.experiment.code_agent.step_max_tokens,

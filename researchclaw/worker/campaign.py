@@ -21,6 +21,10 @@ SYSTEM = """你是独立的研究流程故障诊断员。你只看到本次未�
 repair 仅用于存在可操作技术修复的情况，复跑同一阶段，不能换题、改主指标或削弱验收。
 redesign 仅用于方案本身无法用真实数据回答或多轮独立预审后仍有结构性缺陷，应从已确认文献重新构思。
 凡修正需要变更标题、科学问题、可检验终点、参考定义或主指标，均不能 repair。阶段9遇到这类结构性矛盾要 redesign。
+仅当出现 input_refusal 时，宿主已核实实施前全数据只读检查不合格且没有任何训练或效果比较。
+禁止 repair 该次拒绝。只有确认结构性不具备检验条件且有可行的新数据路径才可 redesign，否则 halt。
+input_refusal 下的 redesign 必须在 evidence 逐字复制 failed_rules 某一项的完整 quote，解释实际值、比较符和阈值。
+凡已出现试跑或正式效果记录，不能用 redesign 改指标。不能只凭报错、文件数量或截断推断结构性问题。
 禁止因结果不好而换题或重复抽样。用户停止、账户或预算不足、无依据的猜测、纯负结果应 halt。
 仅输出 JSON {"action":"repair|redesign|halt","evidence":"材料中连续逐字摘录至少六个字符",
 "cause":"根因","correction":"下次具体应如何修正，不能给 shell 命令","verification":"如何验证修复真实有效"}。"""
@@ -65,7 +69,14 @@ def failure_material(run_dir, job):
     for pattern in ("data_plan_review_*.json", "execution_plan_review_*.json", "*error*.json"):
         paths += sorted(folder.glob(pattern), key=lambda p: p.stat().st_mtime)[-2:]
     checkpoint = {}
+    refusal = None
     if stage == 10:
+        if review_state.disposition(run_dir,stage) == "input_ineligible":
+            from researchclaw.research_loop.readiness import refusal as verify_refusal
+            refusal = verify_refusal(run_dir, job)
+            if not refusal:
+                raise ValueError("不能确认本轮仅有实施前拒绝，保留现场")
+            items["input_refusal"] = json.dumps(refusal, ensure_ascii=False)
         paths.extend([run_dir / "prep/record.json", folder / "method_acceptance.json",
                       folder / "experiment/.rc-validation/data_receipts.json"])
         if implementation_recovery.checkpoints(run_dir) == ["preparation"]:
@@ -113,6 +124,7 @@ def failure_material(run_dir, job):
                     items[f"event_{n}"] = clean(str(row.get("title")) + " " + str(row.get("detail")), 3000)
     brief = read_json(run_dir / "research_brief.json", {})
     return {"stage": stage, "evidence": items, **({"tower_checkpoint": checkpoint} if checkpoint else {}),
+            **({"input_refusal": refusal} if refusal else {}),
             "frozen_scope": {k: brief.get(k) for k in ("topic", "scientific_question", "metrics")},
             "previous_repairs": [d["correction"] for d in job.get("campaign_repairs", [])
                                  if d["stage"] == stage]}
@@ -123,6 +135,8 @@ def diagnose(*, run_dir, job, client_factory):
     payload = failure_material(run_dir, job)
     key = fingerprint([SYSTEM, payload, job.get("finished_at")])
     root = run_dir / "failure_reviews" / key
+    if payload.get("input_refusal") and not (root/"input.json").exists():
+        write_json(root/"input.json",payload)
     saved = read_json(root / "decision.json")
     if saved:
         return saved
@@ -135,13 +149,18 @@ def diagnose(*, run_dir, job, client_factory):
         quote = reply.get("evidence")
         if (reply.get("action") in ("repair", "redesign", "halt")
                 and isinstance(quote, str) and len(quote.strip()) >= 6
-                and any(quote in item for item in payload["evidence"].values())
+                and (any(quote == rule["quote"] for rule in payload["input_refusal"]["failed_rules"].values())
+                     if payload.get("input_refusal") and reply.get("action")=="redesign" else
+                     any(quote in item for item in payload["evidence"].values()))
                 and all(isinstance(reply.get(k), str) and reply[k].strip()
                         for k in ("cause", "correction", "verification"))):
             record = {k: reply[k] for k in ("action", "cause", "correction", "verification", "evidence")}
             record.update(stage=payload["stage"], input_hash=key, at=jobs.now())
             if "tower_checkpoint" in payload:
                 record["tower_checkpoint"] = payload["tower_checkpoint"]
+            if "input_refusal" in payload:
+                record["input_refusal"] = payload["input_refusal"]
+                record.update(raw_attempt=attempt, raw_hash=fingerprint(reply), job_hash=fingerprint(job))
             write_json(root / "decision.json", record)
             emit("review", "独立故障分析：" + reply["action"], reply["cause"],
                  run_dir=run_dir, phase="recovery")
@@ -294,6 +313,13 @@ def _follow(root, job, hop, campaign_dir, path, state):
 
     if hop["job_hash"] != fingerprint(job) or job["state"] != "failed" or job.get("replication_hash"):
         raise ValueError("原任务已变化，不能继续转向")
+    from researchclaw.research_loop.readiness import allow_origin
+    if not allow_origin(root,hop["decision"]):
+        raise ValueError("已有实施、比较或准入记录，不能恢复旧转向")
+    if hop["decision"].get("stage") == 10:
+        from researchclaw.research_loop.readiness import approved_redirect
+        if not approved_redirect(root,job,hop["decision"]):
+            raise ValueError("实施前转向证据已变化，不能继续")
     options = {"campaign_dir": campaign_dir} if campaign_dir else {}
     link = read_json(root / "protocol_redirect.json")
     if link is None:
@@ -441,7 +467,13 @@ def _watch(run_dir, poll, max_redesigns, campaign_dir, path, state, own):
             continue
         if recover(run_dir, job, decision):
             continue
-        if (decision["action"] != "redesign" or decision["stage"] != 9 or len(hops) >= max_redesigns
+        allowed = decision["stage"] == 9
+        if gate == "input_ineligible":
+            from researchclaw.research_loop.readiness import approved_redirect
+            allowed = bool(campaign_dir and approved_redirect(run_dir,job,decision))
+            if not allowed or len(hops) >= max_redesigns:
+                return run_dir,"awaiting_new_evidence"
+        if (decision["action"] != "redesign" or not allowed or len(hops) >= max_redesigns
                 or job.get("replication_hash") or job["state"] != "failed"):
             return run_dir, job["state"]
         hops.append({"run_id": run_dir.name, "job_hash": fingerprint(job), "decision": decision})

@@ -79,6 +79,11 @@ class Model:
         return LLMResponse(answer if isinstance(answer, str) else json.dumps(answer), "fixture", finish_reason="stop")
 
     def reply(self, system, data):
+        if system.startswith(ec._COVERAGE_SYSTEM) and data.get("classify_prerequisites"):
+            # This fixture tests a formal-result veto. The before-training branch is
+            # exercised independently in test_initial_readiness with a real Docker audit.
+            return {"ok": True, "issues": [], "prerequisites": {
+                "stop_rule": {"when": "later", "reason": "check the full invocation's observed inputs"}}}
         if system == PROMPTS["plan"]:
             return {"interpretation": data["direction"], "domain": data["direction"],
                     "queries": [{"query": f"{data['direction']} study {i}", "period": "all"} for i in range(4)]}
@@ -218,6 +223,16 @@ def _design(stage, run, config, adapters, *, success_direction, **kwargs):
             "benchmark_protocol": proposal["benchmark_protocol"], "result_contract": result_checks.VERSION,
             "protocol_actions": {"stop_rule": {"result_key": "checks/independent"}}}
     (stage / "exp_plan.yaml").write_text(yaml.safe_dump(plan))
+    from researchclaw.research_loop import readiness
+    source = ec.confirmed_method(run, plan)
+    assert readiness.requested(run, source)
+    path = stage / "execution_coverage_0.json"
+    assert not ec._review_coverage(Model(), config.llm.primary_model,
+                                   {"plan": plan, "classify_prerequisites": True}, path, {})
+    timing = readiness.schedule_receipt(path, plan)
+    readiness.freeze(run, timing, plan)
+    write_json(stage / "execution_contract.json", {"source_hash": ec.digest(source),
+               "plan_hash": ec.digest(plan), "readiness": timing})
     staged = run / "prep/staged"
     staged.mkdir(parents=True)
     np.save(staged / "values.npy", np.loadtxt(samples))

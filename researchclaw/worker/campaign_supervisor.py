@@ -77,8 +77,10 @@ def submit(artifacts: Path, config_path: str, direction: str, feedback: str = ""
     cid = "cp-" + identity[:20]
     directory = path_for(artifacts, cid)
     from researchclaw.research_loop.venues import venue_profile
+    from researchclaw.research_loop.readiness import PROFILE
     scope = {"direction": direction.strip(), "feedback": feedback, "paper_limit":paper_limit,
              "venue":venue_profile(venue)["id"],
+             "input_review_profile": PROFILE,
              "config_path": str(Path(config_path).resolve()), "scope":"direction_through_paper"}
     record = {"campaign_id":cid, "session_id":"is-"+uuid.uuid4().hex[:20], "request":scope,
               "authorization_hash":fingerprint(scope), "state":"queued", "phase":"survey",
@@ -87,7 +89,9 @@ def submit(artifacts: Path, config_path: str, direction: str, feedback: str = ""
         existing = (directory / jobs.JOB_FILE).exists()
         if existing:
             prior = _verified(directory)
-            if prior.get("request") != scope:
+            compare = scope if "input_review_profile" in prior["request"] else {
+                key: value for key, value in scope.items() if key != "input_review_profile"}
+            if prior.get("request") != compare:
                 raise ValueError("同一请求编号已有不同委托，拒绝覆盖")
             record = prior
         else:

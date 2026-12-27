@@ -369,7 +369,11 @@ unknown/not_measured/deferred 都表示数据未具备，不因同义措辞阻�
 
 def _review_coverage(llm, model, payload, path, cached):
     """Retry transport/format failures only. Identical plans retain an authenticated verdict."""
-    key = digest([_COVERAGE_SYSTEM, model, payload])
+    instruction = _COVERAGE_SYSTEM
+    if payload.get("classify_prerequisites"):
+        from researchclaw.research_loop.readiness import CLASSIFY
+        instruction += CLASSIFY
+    key = digest([instruction, model, payload])
     cache = path.parents[1] / ".cache" / "coverage" / f"{key}.json"
     if cache.is_file():
         cached = json.loads(cache.read_text(encoding="utf-8"))
@@ -394,7 +398,7 @@ def _review_coverage(llm, model, payload, path, cached):
             if reused:
                 raw = cached["raw_response"]
             else:
-                review = _plan_chat(llm, _COVERAGE_SYSTEM, json.dumps(payload, ensure_ascii=False), 16384)
+                review = _plan_chat(llm, instruction, json.dumps(payload, ensure_ascii=False), 16384)
                 raw = review.content
                 if getattr(review, "truncated", False):
                     raise ValueError("截断")
@@ -407,6 +411,9 @@ def _review_coverage(llm, model, payload, path, cached):
             ):
                 raise ValueError("缺少明确的核对结论或结论与未解决项相矛盾")
             errors = [str(issue) for issue in audit["issues"]]
+            if audit["ok"] and payload.get("classify_prerequisites"):
+                from researchclaw.research_loop.readiness import validate_schedule
+                validate_schedule(audit.get("prerequisites"), payload["plan"])
         except (ValueError, TypeError, AttributeError) as exc:
             invalid = True
             errors = ["方法覆盖审查没有取得完整、有效的答复：" + clean(exc, 500)]
@@ -417,6 +424,7 @@ def _review_coverage(llm, model, payload, path, cached):
             "reply_hash": digest(raw),
             "format_error": invalid,
             "reused": reused,
+            **({"plan_hash": digest(payload["plan"])} if payload.get("classify_prerequisites") else {}),
         }
         if invalid:
             write_json(path.with_name(path.stem + f"_invalid_{retry}.json"), report)
@@ -432,10 +440,12 @@ def _review_coverage(llm, model, payload, path, cached):
 
 def ground_plan(plan: dict, config: Any, run_dir: Path, llm: Any) -> dict:
     from researchclaw.pipeline.plan_revision import implementation_evidence
+    from researchclaw.research_loop import readiness
 
     ensure_real_data(config, run_dir, llm)
     resources = measure_resources(config, run_dir)
     source = confirmed_method(run_dir, plan)
+    classify = readiness.requested(run_dir, source)
     try:
         acquisition = implementation_evidence(run_dir,source)
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
@@ -575,14 +585,19 @@ implementation 意见现在冻结解决，empirical 意见规定实测程序、�
             # Independent coverage review: shape checks alone cannot prove that
             # every confirmed scientific mechanism survived scope reduction.
             payload = {"confirmed_method": source, "plan": plan, "measured_resources": resources, **acquisition}
+            if classify:
+                payload["classify_prerequisites"] = True
             path = run_dir / "stage-09" / f"execution_coverage_{next_index+attempt}.json"
             errors = _review_coverage(llm, config.llm.primary_model, payload, path, resume[1] if resume else {})
             findings.extend(issue for issue in errors if issue not in findings)
         if not errors:
             from researchclaw.pipeline.experiment_spec import write_spec
+            control = {"source_hash": digest(source), "plan_hash": digest(plan), "resources": resources}
+            if classify:
+                control["readiness"] = readiness.schedule_receipt(path, plan)
+                readiness.freeze(run_dir, control["readiness"], plan)
             write_spec(run_dir, spec)
-            write_json(run_dir / "stage-09" / "execution_contract.json",
-                       {"source_hash": digest(source), "plan_hash": digest(plan), "resources": resources})
+            write_json(run_dir / "stage-09" / "execution_contract.json", control)
             (run_dir / "stage-09" / "exp_plan.yaml").write_text(yaml.safe_dump(plan, allow_unicode=True))
             emit("plan", "实验计划通过资源与方法检查", run_dir=run_dir, phase="planning", status="completed")
             return plan
@@ -1443,6 +1458,8 @@ def accept_final_code(files: dict[str, str], plan: dict, config: Any, run_dir: P
     from researchclaw.pipeline import validation_review
     from researchclaw.pipeline.experiment_tree import is_paper_campaign
     from researchclaw.pipeline.experiment_prep import prepared_root
+    from researchclaw.research_loop import readiness
+    readiness_hash = readiness.binding(run_dir, plan)
     if llm is None:
         raise ExecutionContractError("缺少独立方法实现审查模型")
     manifest_hashes = _manifest_hashes(plan, prepared_root(config, run_dir))
@@ -1515,6 +1532,8 @@ def accept_final_code(files: dict[str, str], plan: dict, config: Any, run_dir: P
              run_dir=run_dir, phase="validation", status="failed")
         raise ExecutionContractError("方法实现未通过验收：" + "; ".join(map(str, audit["issues"])))
     validation = {}
+    if readiness_hash:
+        validation["readiness_hash"] = readiness_hash
     host_inputs = _trial_inputs(json.loads((out / "data_receipts.json").read_text())
                                 if (out / "data_receipts.json").is_file() else [])
     validation.update(trial_inputs=host_inputs, trial_inputs_hash=digest(host_inputs))
@@ -1610,6 +1629,9 @@ def verify_accepted_code(exp_dir: Path, run_dir: Path, *, accepted_dir: Path | N
             or digest(confirmed_method(run_dir, plan)) != receipt.get("source_hash")):
         raise ExecutionContractError("代码、任务书或计划在验收后发生变化，请重新验收")
     from researchclaw.pipeline import validation_review
+    from researchclaw.research_loop import readiness
+    if receipt.get("readiness_hash") != readiness.binding(run_dir,plan):
+        raise ExecutionContractError("实施前准入证据与验收版本不一致")
     if validation_review.disposition(run_dir):
         raise ExecutionContractError("独立试跑复核未放行，禁止启动正式运行")
     if plan.get("result_contract"):

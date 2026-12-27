@@ -38,6 +38,9 @@ def redirect(run_dir, *, diagnosis=None, campaign_dir=None):
         raise SessionError("仅处理显式委托的任务")
     if jobs.cancel_requested(run_dir) or campaign_dir and jobs.cancel_requested(campaign_dir):
         raise SessionError("项目已请求停止，不再转向")
+    from researchclaw.research_loop import readiness
+    if not readiness.allow_origin(run_dir,diagnosis):
+        raise SessionError("已有实施或准入记录，不能用旧方案审查授权转向")
     record = run_dir / "protocol_redirect.json"
     if record.is_file():
         return read_json(record)
@@ -48,7 +51,12 @@ def redirect(run_dir, *, diagnosis=None, campaign_dir=None):
         if result["verdict"] != "stop":
             return {"verdict": result["verdict"]}
     else:
-        if (job["state"] != "failed" or diagnosis["action"] != "redesign" or diagnosis["stage"] != 9
+        authorized = diagnosis.get("stage") == 9
+        if diagnosis.get("stage") == 10:
+            from researchclaw.research_loop.readiness import approved_redirect
+            authorized = bool(campaign_dir and campaign_dir.name == job.get("campaign_id")
+                              and approved_redirect(run_dir, job, diagnosis))
+        if (job["state"] != "failed" or diagnosis["action"] != "redesign" or not authorized
                 or not any(read_json(path) == diagnosis for path in run_dir.glob("failure_reviews/*/decision.json"))):
             raise SessionError("找不到本轮转向所需的独立评审记录")
         result = {**diagnosis, "assessment": diagnosis["cause"]}
