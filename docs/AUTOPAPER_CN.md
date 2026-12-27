@@ -2,6 +2,16 @@
 
 本入口用于把一条研究方向委托给后台。输入方向后，由配置里的科研模型检索、阅读全文、提出候选问题、核对近邻、选题、规划和获取数据、实现方法、跑对照和实验、评审并按证据写作。宿主负责调度、隔离执行、检查产物和记录失败。科学停止和证据不足都是合法的终点。通过内部核验的稿件仍需作者审阅，不代表已投稿、已录用或达到某一期刊分区。
 
+## 从 Codex 调用
+
+仓库内的 [researchclaw-campaign](../.agents/skills/researchclaw-campaign/SKILL.md) 采用 [Codex 仓库技能目录](https://developers.openai.com/codex/skills/)。可以在本仓库里的 Codex 会话中使用以下请求。
+
+- `$researchclaw-campaign 查看正在执行的科研委托和各自的真实阶段。`
+- `$researchclaw-campaign 把以下研究方向交给后台完成选题、实测、评审与写作。` 在后面写入自己的方向。
+- `$researchclaw-campaign 核验这个委托的终态文件，列出未解决的审查项。` 随后给出委托编号。
+
+Codex 只操作同一条后台队列并读取凭据。检查状态不会新建立项。框架的模型、工具和计量记录仍由各项目自己的配置管理。
+
 ## 从项目中心启动
 
 在[本机项目中心](http://localhost:8088)点击“新建研究”，输入方向。默认“开始调研”保留人工审核。勾选“全程委托”后，按钮会变成“启动全程委托”，同时提示可能发生的模型和数据处理费用。后台接收任务后页面显示委托编号，此时可以关闭浏览器。
@@ -37,6 +47,7 @@ docker compose exec -T worker python -m researchclaw.autopaper \
 把下面变量的值换成命令返回的委托号。
 
 ```bash
+docker compose exec -T worker python -m researchclaw.autopaper --list
 CAMPAIGN_ID='cp-这里填实际编号'
 docker compose exec -T worker python -m researchclaw.autopaper --status "$CAMPAIGN_ID"
 docker compose exec -T worker python -m researchclaw.autopaper --status "$CAMPAIGN_ID" --follow
@@ -90,11 +101,17 @@ docker compose exec -T worker python -m researchclaw.autopaper --resume "$CAMPAI
 
 ## 复核这条流程
 
+`tests/test_campaign_runtime.py` 使用真实的控制器与 worker 子进程，并在无网络的 Docker 中执行确定性 CPU 算例。它实际检查方法断言、数据读回、正式运行、双语编译和导出 PDF 可读性。文献、实验设计、代码与模型意见来自测试夹具。仅在有本地实验及 LaTeX 镜像时运行，临时工作区结束即清理。
+
+`tests/test_formal_receipts.py` 在容器已创建、刚启动、结果已读取、完成记录已落盘四个位置模拟中断。由 Docker 实际执行，每次只允许一次启动。程序以输入版本、容器身份、实际退出码与输出哈希为准，无法复核时保留工作区和 `formal_recovery_hold.json`。
+
+
 `tests/test_campaign_lifecycle.py` 用表格预测与音频检索两个离线夹具互换角色。覆盖立项、唯一交接、交接中断、执行中断、按原主指标续跑、有图和无图交付、停止以及交付后文件被替换。模型、文献连接、实验实现和运行、研究循环决定、排版与外部引用查询由夹具替代，两个监管器在测试进程内调度。其他测试分别覆盖真实 Docker 隔离、数据回执和外部请求丢失场景。离线通过不能代替真实课题的实验及同行评议。
 
 ```bash
 python -m pytest -q tests/test_campaign_lifecycle.py tests/test_campaign_supervisor.py \
   tests/test_worker_durability.py tests/test_submission_recovery.py \
   tests/test_cross_domain_contracts.py tests/test_evidence_followup.py
+python -m pytest -q tests/test_campaign_runtime.py tests/test_formal_receipts.py
 node --test frontend-legacy/tests/*.test.cjs
 ```

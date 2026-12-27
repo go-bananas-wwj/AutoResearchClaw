@@ -15,6 +15,29 @@ from researchclaw.research_loop.venues import VENUES
 DEFAULT_CONFIG = "config.campaign.example.yaml"
 
 
+def list_campaigns(base: Path) -> list[dict]:
+    """Resolve short identifiers without printing configuration, prompts or private session contents."""
+    from researchclaw.pipeline.activity import clean
+    rows = []
+    for path in (base / "campaigns").glob("cp-*/job.json"):
+        if not campaigns.ID.fullmatch(path.parent.name):
+            continue
+        try:
+            owner = campaigns.path_for(base,path.parent.name)
+            if path.is_symlink():
+                raise ValueError("无效任务路径")
+            job = campaigns._verified(owner)
+            current = campaigns.status(owner)
+            row = {key: current[key] for key in ("campaign_id","session_id","run_id","state","phase",
+                "current_stage","last_completed_stage","survey_phase","updated_at") if key in current}
+            row["direction"] = clean(job["request"]["direction"],160)
+            row.setdefault("updated_at",job.get("queued_at",""))
+        except (ValueError,TypeError,OSError,AttributeError,KeyError):
+            row = {"campaign_id":path.parent.name,"state":"unavailable"}
+        rows.append(row)
+    return sorted(rows, key=lambda row:(row["state"]!="unavailable",str(row.get("updated_at",""))), reverse=True)
+
+
 def local_checks(config, venue: str) -> dict:
     """Only inspect local assets. No model, survey or image downloads."""
     from researchclaw.research_loop.latex import IMAGE
@@ -66,6 +89,7 @@ def main(argv=None):
     parser.add_argument("--config")
     parser.add_argument("--venue", choices=sorted(VENUES))
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--list", action="store_true", help="show existing campaigns and project identifiers")
     mode.add_argument("--check", action="store_true", help="inspect local dependencies without contacting the model")
     mode.add_argument("--delegate-through-paper", action="store_true",
                       help="authorize model selection, data acquisition, experiments and writing")
@@ -81,6 +105,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     base = Path("artifacts")
     try:
+        if args.list:
+            if args.direction or args.request_id or args.feedback or args.config or args.venue or args.follow:
+                parser.error("列出委托时不能提交新任务或跟随任务")
+            print(json.dumps(list_campaigns(base),ensure_ascii=False))
+            return 0
         if args.delegate_through_paper or args.check:
             config_path = args.config or DEFAULT_CONFIG
             config = RCConfig.load(config_path, check_paths=False)

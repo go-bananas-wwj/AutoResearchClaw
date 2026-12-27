@@ -1,0 +1,4 @@
+interface:
+  display_name: "自动科研委托"
+  short_description: "在本仓库提交研究方向、追踪后台实验并核验稿件与停止记录"
+  default_prompt: "用 $researchclaw-campaign 查看现有科研委托与当前进度。"

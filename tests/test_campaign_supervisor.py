@@ -307,3 +307,21 @@ def test_web_session_reports_delegation_without_exposing_controller_config(tmp_p
     with pytest.raises(SessionError,match="后台委托"):
         service._editable(data)
     assert "campaign" not in ideation.public(service.store.create("web default",0,10))
+
+
+def test_list_delegations_is_read_only_and_does_not_reveal_private_configuration(tmp_path,monkeypatch,capsys):
+    from researchclaw import autopaper
+    monkeypatch.chdir(tmp_path)
+    base = tmp_path/"artifacts"
+    directory,record = _create(base)
+    malformed = base/"campaigns"/("cp-"+"f"*20)
+    jobs.write_job(malformed,{"state":"failed","request":{"config_path":"/private/cfg.yaml"}})
+    before = (directory/"job.json").read_bytes()
+    assert autopaper.main(["--list"])==0
+    output = capsys.readouterr().out
+    rows = json.loads(output)
+    assert len(rows)==2 and rows[0]["campaign_id"]==record["campaign_id"]
+    assert rows[1]["state"]=="unavailable"
+    assert "cfg.yaml" not in output and "authorization_hash" not in output
+    assert (directory/"job.json").read_bytes()==before
+    assert not (base/"ideation").exists()
