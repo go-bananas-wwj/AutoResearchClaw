@@ -31,6 +31,7 @@ from researchclaw.pipeline._helpers import (
     _safe_json_loads,
     _utcnow_iso,
 )
+from researchclaw.pipeline.prompt_inventory import workspace_view
 from researchclaw.pipeline.stages import Stage, StageStatus
 from researchclaw.prompts import PromptManager
 
@@ -336,7 +337,7 @@ def _ensure_executable_entry(
     if llm is None:
         return False
     all_files_ctx = "\n\n".join(
-        f"```filename:{f}\n{c}\n```" for f, c in files.items()
+        f"```filename:{f}\n{c}\n```" for f, c in workspace_view(files).items()
     )
     cp = (prompts or PromptManager()).sub_prompt(
         "code_repair",
@@ -1060,7 +1061,7 @@ def _execute_code_generation(
                 validation.summary(),
             )
             all_files_ctx = "\n\n".join(
-                f"```filename:{f}\n{c}\n```" for f, c in files.items()
+                f"```filename:{f}\n{c}\n```" for f, c in workspace_view(files).items()
             )
             rp = _pm.sub_prompt(
                 "code_repair",
@@ -1249,7 +1250,7 @@ def _execute_code_generation(
         )
         repair_issues = "\n".join(f"- {w}" for w in critical_deep)
         all_code_ctx = "\n\n".join(
-            f"```filename:{f}\n{c}\n```" for f, c in files.items()
+            f"```filename:{f}\n{c}\n```" for f, c in workspace_view(files).items()
         )
         repair_prompt = (
             f"CRITICAL CODE QUALITY ISSUES FOUND:\n{repair_issues}\n\n"
@@ -1414,7 +1415,7 @@ def _execute_code_generation(
                         f"using ```filename:xxx.py format.\n\n"
                         f"Current code:\n"
                         + "\n\n".join(
-                            f"```filename:{f}\n{c}\n```" for f, c in files.items()
+                            f"```filename:{f}\n{c}\n```" for f, c in workspace_view(files).items()
                         )
                     )
                     try:
@@ -1675,7 +1676,7 @@ def _execute_code_generation(
                 )
                 # --- Attempt ablation repair ---
                 all_code_ctx = "\n\n".join(
-                    f"```filename:{f}\n{c}\n```" for f, c in files.items()
+                    f"```filename:{f}\n{c}\n```" for f, c in workspace_view(files).items()
                 )
                 dup_details = abl_data.get("details", "unknown")
                 abl_repair_prompt = (

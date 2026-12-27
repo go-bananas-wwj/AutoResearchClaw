@@ -292,10 +292,34 @@ def _request(client, system, payload, max_tokens):
     from researchclaw.pipeline.prompt_inventory import card_view, workspace_view
     if isinstance(payload.get("sources"),dict):
         payload={**payload,"sources":workspace_view(payload["sources"])}
-    if isinstance(payload.get("prepared_data"),dict):
-        payload={**payload,"prepared_data":card_view(payload["prepared_data"])}
-    text = json.dumps(payload, ensure_ascii=False, indent=1)
-    _require(len((system + text).encode("utf-8")) <= _INPUT_BYTES,
+    if isinstance(payload.get("prepared_data"), dict):
+        card = card_view(payload["prepared_data"])
+        if card.get("prompt_only") and "registered_protocol" in payload:
+            card = {**card, "runtime_contract": (
+                "这里只列分组结构和示例。复验首检时从 frozen_inputs 的 audit_inputs()['prepared_data']['files'] "
+                "遍历完整清单，逐项读取路径、字段和形状。groups 与 examples 只供提示。")}
+        payload = {**payload, "prepared_data": card}
+    def fits(view):
+        return len((system + json.dumps(view, ensure_ascii=False, indent=1)).encode("utf-8")) <= _INPUT_BYTES
+    output = payload.get("output")
+    if isinstance(output, dict) and isinstance(output.get("members"), dict) and not fits(payload):
+        # The sum of many short groups can exceed the transport limit even
+        # though each passed _preview. Keep exact measurements and group IDs.
+        groups = output["members"]
+        for examples in (2, 0):
+            compact = {}
+            for name, group in groups.items():
+                if isinstance(group, list):
+                    count, digest, rows = len(group), contract.digest(group), group
+                else:
+                    count, digest, rows = group["count"], group["sha256"], group.get("examples", [])
+                sample = (rows[:1] + rows[-1:] if len(rows) > 1 else rows) if examples else []
+                compact[name] = {"count": count, "sha256": digest, "examples": sample, "omitted": count - len(sample)}
+            payload = {**payload, "output": {**output, "members": compact},
+                       "members_scope": "只压缩成员标识，完整成员由宿主逐组核验。仅从未压缩的测量、计数和条件引用原文，不从样例推断。"}
+            if fits(payload):
+                break
+    _require(fits(payload),
              "纯诊断材料过长，保留完整证据但不能在截断的上下文中审查")
     return ask_json(client, system, payload, max_tokens=max_tokens)
 

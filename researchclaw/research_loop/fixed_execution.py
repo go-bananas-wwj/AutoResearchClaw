@@ -59,7 +59,10 @@ def _review(root, config, original, candidate, link, preflight):
     reply = read_json(path)
     if not reply:
         emit("review", "独立审查新旧代码差异、对照和留出隔离", run_dir=root, phase="implementation")
-        reply = ask_json(LLMClient.from_rc_config(config), REVIEW, inputs, max_tokens=16384)
+        from researchclaw.pipeline.prompt_inventory import workspace_view
+        spec = workspace_view(candidate)["experiment_spec.json"]
+        reply = ask_json(LLMClient.from_rc_config(config), REVIEW,
+                         {**inputs, "new_spec": json.loads(spec)}, max_tokens=16384)
         write_json(path, reply)
     if not _approved(reply):
         raise ValueError("新旧实现差异审查未通过：" + clean(reply, 6500))

@@ -35,6 +35,7 @@ from researchclaw.pipeline._helpers import (
     _utcnow_iso,
     _write_stage_meta,
 )
+from researchclaw.pipeline.prompt_inventory import workspace_view
 from researchclaw.pipeline.stages import Stage, StageStatus
 from researchclaw.prompts import PromptManager
 
@@ -54,9 +55,9 @@ def load_project_files(root: Path) -> dict[str, str]:
     files: dict[str, str] = {}
     for src_file in sorted(root.rglob("*")):
         rel = src_file.relative_to(root)
-        if src_file.is_file() and is_code_path(rel.parts) and src_file.suffix in (
+        if not src_file.is_symlink() and src_file.is_file() and is_code_path(rel.parts) and src_file.suffix in (
             ".py", ".txt", ".yaml", ".yml", ".json", ".cfg", ".ini", ".sh",
-        ) and src_file.stat().st_size <= 1_000_000:
+        ) and (rel.as_posix() == "experiment_spec.json" or src_file.stat().st_size <= 1_000_000):
             try:
                 files[rel.as_posix()] = src_file.read_text(encoding="utf-8")
             except UnicodeDecodeError:
@@ -1153,7 +1154,7 @@ def _execute_iterative_refine(
     # --- Helper: format all files for LLM context ---
     def _files_to_context(project_files: dict[str, str]) -> str:
         parts = []
-        for fname, code in sorted(project_files.items()):
+        for fname, code in sorted(workspace_view(project_files).items()):
             parts.append(f"```filename:{fname}\n{code}\n```")
         return "\n\n".join(parts)
 
@@ -1310,13 +1311,14 @@ def _execute_iterative_refine(
                 )
                 logger.warning("Stage 13: metric saturation detected, injecting difficulty upgrade hint")
 
-        files_context = _files_to_context(best_files)
+        _patch_mode = getattr(config.experiment.code_agent, "backend", "blueprint") in ("patch", "tower")
+        files_context = "See the workspace below." if _patch_mode else _files_to_context(best_files)
         # BUG-10 fix: anchor refinement to original experiment plan
         _exp_plan_anchor = ""
         if _exp_plan_text.strip():
             _exp_plan_anchor = (
                 "Original experiment plan (exp_plan.yaml):\n"
-                "```yaml\n" + _exp_plan_text[:4000] + "\n```\n"
+                "```yaml\n" + _exp_plan_text + "\n```\n"
                 "You MUST preserve ALL condition names from this plan.\n\n"
             )
         ip = _pm.sub_prompt(
@@ -1327,7 +1329,7 @@ def _execute_iterative_refine(
             run_summaries=chr(10).join(run_summaries[:20]),
             condition_coverage_hint=_condition_coverage_hint,
             topic=config.research.topic,
-            exp_plan_anchor=_exp_plan_anchor,
+            exp_plan_anchor="Preserve the full plan below." if _patch_mode else _exp_plan_anchor,
         )
 
         # --- Timeout-aware prompt injection ---
@@ -1350,14 +1352,13 @@ def _execute_iterative_refine(
                 timeout_refine_attempts,
             )
 
-        _patch_mode = getattr(config.experiment.code_agent, "backend", "blueprint") in ("patch", "tower")
         if _patch_mode:
             # 本地适配：改进同样以补丁步骤生成（小步编辑、单步截断只重试该步、可复用）
             from researchclaw.pipeline.experiment_spec import load_spec
             from researchclaw.pipeline.patch_agent import PatchCodeAgent, PatchError
             _spec13 = load_spec(run_dir) or {}
             _pa = PatchCodeAgent(llm, run_dir=run_dir, stage_dir=stage_dir, spec=_spec13,
-                                 plan_text=_exp_plan_anchor or "",
+                                 plan_text=_exp_plan_text,
                                  step_max_tokens=config.experiment.code_agent.step_max_tokens)
             try:
                 candidate_files = _pa.step(f"improve:{iteration}", user_prompt, dict(best_files))
@@ -1395,6 +1396,7 @@ def _execute_iterative_refine(
             # (e.g., graphs.py, game.py) that the LLM didn't rewrite
             candidate_files = dict(best_files)
             if extracted_files:
+                extracted_files.pop("experiment_spec.json", None)
                 candidate_files.update(extracted_files)
         # If LLM returned nothing at all, candidate_files == best_files (unchanged)
 
@@ -1593,6 +1595,7 @@ def _execute_iterative_refine(
                     # BUG-106 fix: merge instead of replace to preserve
                     # supporting modules (trainers.py, utils.py, etc.)
                     merged = dict(candidate_files)
+                    repaired_files.pop("experiment_spec.json", None)
                     merged.update(repaired_files)
                     candidate_files = merged
                     _write_project(version_dir, candidate_files)

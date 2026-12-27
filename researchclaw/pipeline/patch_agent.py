@@ -105,8 +105,11 @@ def apply_edits(files: dict[str, str], edits: list[dict[str, str]]) -> dict[str,
     out = dict(files)
     for edit in edits:
         path = edit["path"]
-        if path.startswith("/") or ".." in Path(path).parts:
+        if (path.startswith("/") or ".." in Path(path).parts or ".git" in Path(path).parts
+                or path != Path(path).as_posix() or "\\" in path):
             raise PatchError(f"非法路径：{path}")
+        if path == "experiment_spec.json":
+            raise PatchError("experiment_spec.json 由宿主生成，不得改写")
         if edit["op"] == "file":
             out[path] = edit["body"].rstrip("\n") + "\n"
             continue
@@ -253,8 +256,11 @@ class PatchCodeAgent:
     # ------------------------------------------------------------ plan of steps
     def generate(self, initial: dict[str, str] | None = None) -> dict[str, str]:
         files = dict(initial or {})
+        if self.spec.get("prepared_data"):
+            from researchclaw.pipeline.tower import scaffold
+            files["experiment_spec.json"] = scaffold([], self.spec)["experiment_spec.json"]
         files = self.step("layout", "建立工作区骨架：config.py（全部超参数与路径，含 RC_VALIDATION=1 时缩小规模的设置）、"
-                          + ("data.py（只通过 ExperimentSpec.prepared_data 中列出的绝对路径用 numpy.load 读取实验准备阶段产出的数组；"
+                          + ("data.py（从宿主只读的 experiment_spec.json 逐项读取 prepared_data.files 中的绝对路径，用 numpy.load 读取准备好的数组；"
                              "不再直接解析原始数据清单）、" if self.spec.get("prepared_data") else
                              "data.py（按 ExperimentSpec 数据清单与 data_manifest.json 读取数据的函数签名与最小实现）、") +
                           "method_checks.py（导入各模块、最后打印 RC_METHOD_CHECKS_OK 的骨架）、main.py（入口骨架），"

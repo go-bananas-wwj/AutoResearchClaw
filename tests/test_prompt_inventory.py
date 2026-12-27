@@ -162,3 +162,161 @@ def test_http_client_reports_sanitized_size_and_does_not_repeat_same_rejected_re
     assert len(calls) == 1 and "模型输入".encode() in calls[0]
     assert "unknown-private-content" not in str(exc.value)
     assert "上下文超限" in str(exc.value) and str(len(calls[0])) in str(exc.value)
+
+
+def test_prepared_patch_and_large_refinement_load_same_unmodified_spec(tmp_path):
+    from researchclaw.pipeline.stage_impls._execution import load_project_files
+    from researchclaw.pipeline.patch_agent import apply_edits, PatchError
+    from tests.test_patch_agent import LAYOUT, REQ, WIRE, SPEC, Scripted
+
+    spec = dict(SPEC, prepared_data=_large())
+    agent = PatchCodeAgent(
+        Scripted([LAYOUT, REQ, WIRE]), run_dir=tmp_path, stage_dir=tmp_path, spec=spec, plan_text="plan"
+    )
+    files = agent.generate()
+    body = files["experiment_spec.json"]
+    assert len(body.encode()) > 1_000_000 and json.loads(body)["prepared_data"] == spec["prepared_data"]
+    folder = tmp_path / "experiment"
+    folder.mkdir()
+    for name, data in files.items():
+        (folder / name).write_text(data)
+    (folder / "large_log.json").write_text(body)
+    assert load_project_files(folder) == files
+    for name in ("experiment_spec.json", "./experiment_spec.json", ".git/config"):
+        with pytest.raises(PatchError):
+            apply_edits(files, [{"op": "file", "path": name, "body": "{}"}])
+
+
+def test_entry_repair_preserves_raw_files_and_forwards_only_the_view(tmp_path):
+    from researchclaw.pipeline.stage_impls._code_generation import _ensure_executable_entry
+
+    captured = []
+
+    def render(name, **kw):
+        captured.append(kw["all_files_ctx"])
+        return SimpleNamespace(system="repair", user="entry")
+
+    source = json.dumps({"prepared_data": _large()})
+    files = {"main.py": "def main():\n    pass\n", "experiment_spec.json": source}
+    client = SimpleNamespace(
+        chat=lambda *a, **k: SimpleNamespace(
+            content='def main():\n    pass\nif __name__ == "__main__":\n    main()\n'
+        )
+    )
+    assert _ensure_executable_entry(
+        files, client, exp_dir=tmp_path, prompts=SimpleNamespace(sub_prompt=render)
+    )
+    assert len(captured[0].encode()) < 100000 and "inventory_sha256" in captured[0]
+    assert files["experiment_spec.json"] == source
+
+
+def test_replication_review_binds_full_spec_but_sends_compact_view(tmp_path, monkeypatch):
+    from researchclaw.research_loop import fixed_execution as fx
+    from researchclaw.ideation.store import fingerprint
+
+    inputs = []
+
+    def judge(client, system, material, **kw):
+        inputs.append(material)
+        return dict(
+            ok=True,
+            method_locked=True,
+            no_holdout_in_validation=True,
+            controls_complete=True,
+            assessment="checked",
+            issues=[],
+        )
+
+    monkeypatch.setattr(LLMClient, "from_rc_config", lambda config: object())
+    monkeypatch.setattr(fx, "ask_json", judge)
+    original = {"a.py": "pass"}
+    card = _large()
+
+    def review():
+        full = {"prepared_data": card}
+        candidate = {**original, "experiment_spec.json": json.dumps(full)}
+        approval = fx._review(
+            tmp_path, object(), original, candidate, {"registered_protocol": {}}, {"summary": {"ok": True}}
+        )
+        expected = {
+            "registration": {},
+            "new_preflight": {"ok": True},
+            "parent_files": original,
+            "new_spec": full,
+            "changes": {},
+        }
+        assert approval["input_hash"] == fingerprint([fx.REVIEW, expected])
+        return approval
+
+    first = review()
+    assert review() == first and len(inputs) == 1
+    assert (
+        len(json.dumps(inputs[0])) < 100000 and inputs[0]["new_spec"]["prepared_data"]["file_count"] == 1200
+    )
+    card["files"][37]["description"] = "distinct"
+    assert review() != first and len(inputs) == 2
+
+
+def test_many_small_groups_fit_together_without_losing_failing_measurements(monkeypatch):
+    captured = []
+    monkeypatch.setattr(diagnostic, "ask_json", lambda *a, **kw: captured.append(a[2]))
+    counts = {f"g{i}": 40 for i in range(320)}
+    members = {f"counts.{key}": [f"{i * 40 + j:064x}" for j in range(40)] for i, key in enumerate(counts)}
+    summary = {
+        "audit_only": True,
+        "model_trained": False,
+        "primary_metric_computed": False,
+        "gates": {"pass": True, "hard_limit": False},
+        "gates_passed": False,
+        "counts": counts,
+    }
+    output = dict(summary=summary, members=members)
+    diagnostic._check_output(output, "primary")
+    assert len(json.dumps(output, indent=1).encode()) > diagnostic._INPUT_BYTES
+    request = {"registered_protocol": {"immutable": True}, "prepared_data": _large(), "output": output}
+    before = deepcopy(request)
+    diagnostic._request(object(), "preflight", request, 8192)
+    data = captured[0]
+    assert "audit_inputs()" in data["prepared_data"]["runtime_contract"]
+    assert "experiment_spec.json" not in data["prepared_data"]["runtime_contract"]
+    assert len(json.dumps(data, ensure_ascii=False, indent=1).encode()) < diagnostic._INPUT_BYTES
+    assert data["output"]["summary"] == summary and request == before
+    assert data["output"]["members"].keys() == members.keys()
+    for name, group in data["output"]["members"].items():
+        assert group["count"] == 40 and group["sha256"] == execution_contract.digest(members[name])
+        assert len(group["examples"]) + group["omitted"] == 40
+
+
+def test_linear_patch_refine_sends_one_copy_of_full_plan_and_workspace(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from tests.test_rc_executor import rc_config, TestIterativeRefine
+    from researchclaw.adapters import AdapterBundle
+    from researchclaw.pipeline.stage_impls import _execution
+
+    config = rc_config.__wrapped__(tmp_path)
+    exp = config.experiment
+    config = replace(config, experiment=replace(exp, code_agent=replace(exp.code_agent, backend="patch")))
+    TestIterativeRefine()._prepare_refine_inputs(tmp_path)
+    folder = tmp_path / "stage-10/experiment"
+    folder.mkdir(parents=True)
+    (folder / "main.py").write_text("print('unique_marker_47')\n")
+    (folder / "experiment_spec.json").write_text(json.dumps({"prepared_data": _large()}))
+    plan = tmp_path / "stage-09/exp_plan.yaml"
+    plan.parent.mkdir(exist_ok=True)
+    plan.write_text("plan: " + "a" * 6000 + "\nfinal_required_field: 4711\n")
+    stage = tmp_path / "stage-13"
+    stage.mkdir(exist_ok=True)
+    captured = []
+
+    class Intercept(BaseException):
+        pass
+
+    def inspect(agent, prompt, *args):
+        captured.append(prompt)
+        raise Intercept()
+
+    monkeypatch.setattr(PatchCodeAgent, "_ask", inspect)
+    with pytest.raises(Intercept):
+        _execution._execute_iterative_refine(stage, tmp_path, config, AdapterBundle(), llm=object())
+    assert captured[0].count("final_required_field: 4711") == captured[0].count("unique_marker_47") == 1
+    assert "inventory_sha256" in captured[0] and len(captured[0].encode()) < 100000
