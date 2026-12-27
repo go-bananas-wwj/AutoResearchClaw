@@ -2,6 +2,8 @@
   <img src="../image/logo.png" width="700" alt="AutoResearchClaw Logo">
 </p>
 
+> 本地 fork 的单次委托、状态查询、恢复与离线核验见[自动科研操作说明](AUTOPAPER_CN.md)。普通网页入口继续使用协作模式。
+
 <h2 align="center"><b>聊一个想法。出一篇论文。全自动、协作 & 自演化。</b></h2>
 
 

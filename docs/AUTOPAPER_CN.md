@@ -1,55 +1,93 @@
-# 从一个研究方向启动独立审稿流程
+# 用一个研究方向启动自动科研
 
-普通网页仍按协作模式运行。本地命令行提供单次委托入口，适用于已经同意由模型选择论文、决定方案、获取真实数据、执行实验及撰稿的用户。委托只对该研究方向生效。不会投稿，不会给编辑部发信，也不会开通额外服务。
+本入口用于把一条研究方向委托给后台。输入方向后，由配置里的科研模型检索、阅读全文、提出候选问题、核对近邻、选题、规划和获取数据、实现方法、跑对照和实验、评审并按证据写作。宿主负责调度、隔离执行、检查产物和记录失败。科学停止和证据不足都是合法的终点。通过内部核验的稿件仍需作者审阅，不代表已投稿、已录用或达到某一期刊分区。
 
-## 启动
+## 快速使用
 
-先保证 worker 服务已运行，控制面、GPU 实验和 LaTeX 镜像可用，并按部署模板在宿主配置好外部模型与数据服务凭据。不要把凭据作为命令行参数传入。
+在仓库根目录执行。新入口使用 [通用部署模板](../config.campaign.example.yaml)。本机已安装的实验镜像提供 Python 和 GPU 环境，科研问题与方法不由镜像名称决定。模板不指定领域、研究对象、具体数据、基线或指标。普通网页新建调研仍走协作流程。
 
 ```bash
+docker compose exec -T worker python -m researchclaw.autopaper --check
+
 docker compose exec -T worker python -m researchclaw.autopaper \
-  --config config.rc-remote-sensing.yaml \
-  --delegate-through-paper \
-  --paper-limit 10 \
-  --feedback '优先具体、可证伪、具有独立验证与强基线的小问题' \
-  '填写研究方向'
+  --delegate-through-paper --request-id study-001 \
+  '替换为你要研究的方向'
 ```
 
-用量随任务变化。遥感预设的美元预算为 0，表示不设美元上限。模型成本日志按保守价格估算，不能当作账单。远程数据处理可能消耗额度。请求一旦提交，停止本地任务不会撤回已提交的远程计算。数据额度按每个运行目录的方案检查，同一委托可能产生多个项目。
+`--check` 只读取本地配置、密钥是否存在、数据目录和两个镜像的可用性。不会调用模型、检查账户余额、下载数据或提交任务。检查通过不能保证数据提供方可用、显卡可用或课题可行。
 
-启动命令在前台持续运行。断开终端或重启 worker 可能中断调研或委托监管。正式实验由 worker 子进程执行，只有该子进程的意外中断由 supervisor 根据检查点恢复。调研未确认方向、资料不足、模型拒绝全部方案、账户不可用等情况可留下未完成的会话。不要重复用同一方向启动新任务来掩盖已有失败。
+启动命令输出一行 JSON 后返回。保存其中的 `campaign_id`。退出终端不会中断执行。可给后续命令和启动命令加 `--follow`，在有状态变化时打印新记录。按 Ctrl+C 仅结束跟随。启动、状态查询与取消均在挂载同一仓库和数据目录的 worker 内执行。
 
-## 从哪里看进展
+| 选项 | 使用约定 |
+|---|---|
+| `--request-id` | 建议每个新研究方向分配不同的唯一编号。相同编号和参数重复提交会找回原委托。换方向、模板或意见再用同一编号会被拒绝。省略编号时每次新建。 |
+| `--paper-limit` | 可选 10、20、30，默认 10。材料不足会如实记录。 |
+| `--feedback` | 对本次选题的偏好。无需写坐标、时间窗或算子实现。 |
+| `--venue` | 默认 `general`，生成通用英文 article 和中文对照稿。可选 `grsl`。通用模板的页数、图数和词数是内部排版目标。 |
+| `--config` | 指定另一份部署文件。新委托的稿件档案按 `--venue` 冻结。协作模式和旧项目继续使用各自已保存的设置。 |
 
-- 输出 `survey is-…` 后，打开 `http://localhost:8088/#ideation/<session_id>`。核对全文、原文证据、模型用量及近邻检索状态。模型负责方案取舍，在会话的 `reviews` 中记录 `delegated_choice`。
-- 输出 `project rc-…` 后，打开 `http://localhost:8088/#project/<run_id>/overview`。查看真实活动、实现状态及实验进度。委托项目不在阶段 14 暂停。
-- `artifacts/<run_id>/stage-09/data_plan_review_*.json` 记录每次方案和错误。`protocol_reviews/<hash>/` 保留使用独立消息上下文的审稿。预审通过只允许申请数据和实测。
-- `job.json` 是 worker 的当前状态。`failure_reviews/` 记录独立诊断。`repair_context.json` 和 `recovery_history/` 记录有依据的同阶段恢复。一次失败的原始产物不会作为新结果复用。
-- `protocol_redirect.json` 指向被否决后重新构思的后续会话。沿该文件的 session_id 查看新项目。原失败记录不会改写为成功。
-- 核对正式结果时同时检查 `experiment_tree/best.json`、对应的正式运行结果、数据回执、`research_loop/results.tsv` 和 `evidence_ledger.json`。编译出的 PDF 可能只是草稿。仅在最终 job 为 completed，且阶段 23 引用及主张检查通过时，才把交付目录当作待作者复核的稿件。
+## 观察、核验与停止
 
-## 恢复和限制
-
-保留原始研究问题、主指标和成功标准。故障诊断要求逐字匹配错误证据。技术修复仅回到失败阶段，每个相同失败环节最多 3 次、实验阶段和写作阶段各最多 8 次。阶段 9 按设计、数据规划、获取、资源检测和实施计划分别识别进展。阶段 16 区分诊断、补证、独立复核和撰稿。可信的科学停止不会因为尚有技术修复额度被重试。阶段 9 结构性不可验证时，可由模型建议重新构思，监管程序单次运行最多跟随 3 次转向。拒绝以结果不显著为由重复试验。已停止、未授权、已被另一执行者改变状态的任务不会进入技术恢复。
-
-若前台监管进程退出，但正式项目已存在，可对最后一个明确委托的项目重新连接监管。命令会等待已有 worker 的真实终态。请保留原项目，不要手动改动实验产物。
+把下面变量的值换成命令返回的委托号。
 
 ```bash
-docker compose exec -T worker python -m researchclaw.worker.campaign artifacts/<run_id>
+CAMPAIGN_ID='cp-这里填实际编号'
+docker compose exec -T worker python -m researchclaw.autopaper --status "$CAMPAIGN_ID"
+docker compose exec -T worker python -m researchclaw.autopaper --status "$CAMPAIGN_ID" --follow
+docker compose exec -T worker python -m researchclaw.autopaper --verify "$CAMPAIGN_ID"
 ```
 
-模型评审的独立性来自新消息上下文与独立证据输入。当前部署仍由同一模型家族执行，不代表外部同行评议。正式发表前需要作者检查数据授权、研究诚信、结果可复现性、作者署名与目标期刊要求。系统不宣称任何稿件已达到某一分区或必然录用。
+网页入口在 [本机项目中心](http://localhost:8088)。左侧“调研中 / 调研记录”会区分后台委托与普通协作。调研时可直接访问 `/#ideation/<session_id>`，交接后可访问 `/#project/<run_id>/overview`。点击调研卡片只查看依据，不会重复启动。若发生转向，保留原项目，调研页可以进入当前项目。
 
-## 账户中断与本地实验快照
+- `survey_counts` 依次统计检索记录、有已核实全文的入选概览、精读记录与候选。论文数量不等于支持假设的证据数量。
+- `current_stage` 来自当前项目心跳，`last_completed_stage` 来自受校验的检查点。正在运行的阶段尚未完成。
+- `data` 显示本项目最近保存的数据清单计数。远端已接单、本地登记和预处理三个数量分开统计。远程工具可能复用已有产品。已登记的文件数不代表独立样本数。数据校验时会重新计算文件哈希。
+- `--verify` 只读核验终态凭据，找到替换、缺失或不匹配就报错，不调用模型或重新训练。成功返回表示该次记录一致。还要看返回的 `state`，停止项目也可能有完整的核验凭据。
+- 项目交付以 `state=completed` 且 `--verify` 通过为准。检查 `artifacts/<run_id>/deliverables/` 中的 `paper.tex`、`paper_zh.tex`、两份 PDF、参考文献、图表、`paper_manifest.json`、`verification_report.json` 及 `claim_check.json`。如内部评审仍有次要意见，查看 `project.delivery.open_minor_comments` 与阶段 16 的报告。
 
-DeepSeek 返回 HTTP 402 时，监管命令先用官方余额接口只检查账户是否可用，不把余额问题交给付费模型诊断，不自动充值、不切换模型。账户不可用时返回 `awaiting_balance`。账户恢复后，在已有 worker 中重新连接原项目监管即可按原阶段续跑。每次监管连接至多处理一次余额恢复。已通过核验的原始实验、只读诊断和补证均按输入哈希复用。
+### 管理已有委托
 
-对已存在正式结果的委托项目，可在不调用模型的情况下导出自包含的只读快照。命令会重验文件、数据清单、实测和诊断回执。将下方的 RUN_ID 替换为项目编号。
+只在确实要停止时执行取消命令。停止本地任务不能撤回已送出的外部计算。恢复命令仅处理可恢复的监管中断和原账户恢复，不能重启科学停止、覆盖取消或跳过损坏的记录。
 
 ```bash
-docker compose exec -T worker python -m researchclaw.worker.snapshot artifacts/RUN_ID artifacts/reports/RUN_ID --bundle
+docker compose exec -T worker python -m researchclaw.autopaper --cancel "$CAMPAIGN_ID"
+docker compose exec -T worker python -m researchclaw.autopaper --resume "$CAMPAIGN_ID"
 ```
 
-打开 `artifacts/reports/RUN_ID/index.html`，完整数值见相邻的 `snapshot.json`。补做对照仅来自已核实附录，不更改主结果。若旧诊断误用数组摘要格式，只有在全部文件和原始非身份判据、计数成员逐项未变，且独立复核通过的情况下，才会采用并列保存的数组身份复核回执。原停止结论仍保存在对应轮次的历史文件中。
+上面两条命令分别用于不同状态，不应先取消再恢复。余额不足时监管进入 `awaiting_balance`，恢复前检查原账户可用性。调研恢复凭据限于同一会话、版本与失败请求。正式项目只对同一项目执行一次余额恢复。接口响应尚未持久化时发生断连，客户端可能无法判断供应商是否已计费。
 
-加上 `--bundle` 可生成 `evidence.zip`。它包含正式节点源码、结果、计划与选定回执、数据清单和 SHA256SUMS。解压后可在目录内执行 `sha256sum -c SHA256SUMS` 检查一致性。包内保留本机文件路径，不含原始影像和预处理数组，只用于本地追溯。对外分享前仍应另行检查数据许可和隐私。
+## 产物与故障边界
+
+| 步骤 | 可复核记录 | 处理方式 |
+|---|---|---|
+| 委托 | `artifacts/campaigns/<campaign_id>/{job,watch,outcome}.json` | 先持久化范围与预留会话。单独的监管进程等待正式项目，不占用实验并发名额。 |
+| 调研 | `artifacts/ideation/<session_id>/session.json`、`related work/`、`model_outputs/` | 原文按版本绑定。技术中断按版本计次。候选被拒绝、无全文、近邻检索不完整均保留原状态。 |
+| 交接 | 项目下的 `ideation_origin.json`、`research_brief.json`、`ideation_evidence/` | 原始会话、版本和卡片决定唯一交接。已有编号可查，不可拿一个任意编号创建新项目。 |
+| 数据与设计 | `stage-09/data_plan*.json`、`protocol_reviews/`、`stage-09/experiment_spec.json` | 工具按能力校验。通过预审只允许获取数据与实测。研究方案确实不可执行时可从原文重新构思，最多三次转向。 |
+| 准备与实现 | `prep/dataset_card.json`、`stage-10/`、`experiment_tree/` | 先做准备脚本、数据来源和实际读取检查。实现失败不补虚构程序。正式成绩来自通过验收的精确代码版本。 |
+| 实测与评审 | `.formal_runs/`、`research_loop/`、`scientific_stop.json` | 正式结果按项目登记路径判断。只读诊断不重训。已记录停止时，无论退出码如何都不得继续选优。 |
+| 故障与补证 | `failure_reviews/`、`recovery_history/`、`research_loop/response/` | 先区分技术故障、未决材料和科学停止。技术修复受次数限制。只读补证需有对应的独立审查意见，记录已冻结的测量和变更的证据。 |
+| 写作与交付 | `stage-16/paper_status.json`、`stage-22/paper_manifest.json`、`stage-23/` | 导师批准写作后按证据账本成稿。两种语言、图件、引用、主张和文件版本核验通过后交付。 |
+
+技术失败和负结果分开。方案不可检验时允许重新设计。实测不显著、精度较低等情况不构成重训或另选样本的理由。独立评审使用新的模型上下文与绑定证据，本地部署仍是同一模型家族。数值核对、逐字引文和文件哈希不保证因果解释正确。
+
+`review_stopped` 表示审查决定结束，`scientific_stop` 表示正式实验触发登记条件，`awaiting_new_evidence` 表示已有材料不能支撑继续。若出现 `verification_failed`、`invalid_review` 或 `interrupted`，先核对原始记录，切勿修改检查点、手动补测量或新建副本掩盖失败。
+
+## 支持边界和成本
+
+- 当前实现覆盖能够在 Docker 中完成数据准备、程序化实验和评测的项目。实验要求、方法、对照、指标及数据来源由科研模型写入本次运行目录。数据接入仍需配套工具。仅凭任意网页地址、需要登录的门户或实验室采样无法自动取得数据。
+- 公开文件工具 `http_file` 要求完整 HTTPS 直链逐字出现在入选论文正文，端口 443、无凭据、无跳转、大小可核实。长文和后续论文均会进入带出处的链接索引。普通文件不要求地理坐标。空间数据工具保留自身的坐标、目录、影像对与授权检查。
+- 模板使用 DeepSeek Flash，关闭兜底模型与自动外发。密钥只放在宿主环境或未跟踪的 `.env`。数据目录在控制面与沙箱同路径挂载，沙箱只读。换机器时同步调整 `data_base`、`docker.data_mounts`、Compose 挂载与 `RC_HOST_REPO`。
+- 当前本地配置美元上限为 0，表示不限额。日志用量含保守预留，实际费用以供应商为准。数据处理额度和容量按单个项目计划核验，转向可能产生额外用量。异步付费工具在发请求前写入本机共享记录，超时或回执丢失时先对账。不能仅凭远端列表暂时为空重复付费。
+- 可用 `python -m researchclaw.worker.snapshot artifacts/RUN_ID artifacts/reports/RUN_ID --bundle` 在 worker 内导出内部核验包。包内可能含本机路径，不含原始数据与预处理数组。解压后执行 `sha256sum -c SHA256SUMS` 可核对一致性。停止记录单独保存，不写入论文交付目录。
+
+## 复核这条流程
+
+`tests/test_campaign_lifecycle.py` 用表格预测与音频检索两个离线夹具互换角色。覆盖立项、唯一交接、交接中断、执行中断、按原主指标续跑、有图和无图交付、停止以及交付后文件被替换。模型、文献连接、实验实现和运行、研究循环决定、排版与外部引用查询由夹具替代，两个监管器在测试进程内调度。其他测试分别覆盖真实 Docker 隔离、数据回执和外部请求丢失场景。离线通过不能代替真实课题的实验及同行评议。
+
+```bash
+python -m pytest -q tests/test_campaign_lifecycle.py tests/test_campaign_supervisor.py \
+  tests/test_worker_durability.py tests/test_submission_recovery.py \
+  tests/test_cross_domain_contracts.py tests/test_evidence_followup.py
+node --test frontend-legacy/tests/*.test.cjs
+```
