@@ -10,6 +10,7 @@ No fixture measurement, source or PDF represents a real research result.
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import re
 import threading
@@ -476,6 +477,24 @@ def test_two_delegations_recover_without_reselection_or_resampling(
     from researchclaw.worker.outcome import verify
     assert verify(owner)["project"]["delivery"]["files"]["paper.tex"] == files["paper.tex"]
     assert verify(other)["project"]["stop"]["results_sha256"] == marker["results_sha256"]
+    from researchclaw.worker import bundle, snapshot
+    from zipfile import ZipFile
+    for project in (run,stopped):
+        destination = artifacts / "reports" / project.name
+        destination.mkdir(parents=True)
+        bound = {}
+        data = snapshot.snapshot(project,verified=bound)
+        (destination/"index.html").write_text(snapshot.render(data))
+        write_json(destination/"snapshot.json",data)
+        bundle.export_bundle(project,destination,**bound)
+        with ZipFile(destination/"evidence.zip") as arc:
+            assert "snapshot.json" in arc.namelist()
+            assert ("experiment/results.json" in arc.namelist()) == (project == run)
+            assert ("diagnostic/results.json" in arc.namelist()) == (project == stopped)
+            assert not any(name.endswith((".npy",".csv",".env")) for name in arc.namelist())
+            for line in arc.read("SHA256SUMS").decode().splitlines():
+                digest, name = line.split("  ",1)
+                assert hashlib.sha256(arc.read(name)).hexdigest() == digest
     (delivered / "paper_zh.tex").write_text("changed after publication")
     with pytest.raises(ValueError, match="交付文件"):
         verify(owner)
