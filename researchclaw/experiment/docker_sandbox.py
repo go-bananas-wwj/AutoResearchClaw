@@ -19,7 +19,8 @@ import re
 import shutil
 import subprocess
 import sys
-import threading
+import tempfile
+import uuid
 import time
 from pathlib import Path
 
@@ -33,15 +34,8 @@ from researchclaw.experiment.sandbox import (
 
 logger = logging.getLogger(__name__)
 
-_CONTAINER_COUNTER = 0
-_counter_lock = threading.Lock()
-
-
 def _next_container_name() -> str:
-    global _CONTAINER_COUNTER  # noqa: PLW0603
-    with _counter_lock:
-        _CONTAINER_COUNTER += 1
-        return f"rc-exp-{_CONTAINER_COUNTER}-{os.getpid()}"
+    return "rc-exp-" + uuid.uuid4().hex
 
 
 # Packages already in the Docker image — skip during auto-detect.
@@ -305,11 +299,25 @@ class DockerSandbox:
             entry_args=entry_args,
             env_overrides=env_overrides,
         )
+        # The daemon is shared by all projects and control containers. A
+        # failed launch (including a name collision) does not confer ownership.
+        identity = tempfile.TemporaryDirectory(prefix="rc-container-")
+        cidfile = Path(identity.name)/"cid"
+        cmd[2:2] = ["--cidfile",str(cidfile)]
+        if cfg.keep_containers and "--rm" in cmd:
+            cmd.remove("--rm")
+
+        def owned_id():
+            try:
+                value = cidfile.read_text(encoding="ascii").strip()
+            except (OSError,UnicodeError):
+                return None
+            return value if re.fullmatch(r"[0-9a-f]{64}",value) else None
 
         start = time.monotonic()
         timed_out = False
         try:
-            logger.debug("Docker run command: %s", cmd)
+            logger.debug("Docker sandbox starting %s", container_name)
             from researchclaw.pipeline.activity import run_from_path, run_with_output
             activity_root = run_from_path(staging_dir)
             if activity_root is not None:
@@ -333,7 +341,8 @@ class DockerSandbox:
                 stderr = stderr.decode("utf-8", errors="replace")
             returncode = -1
             # Force-kill the container on timeout
-            self._kill_container(container_name)
+            if cid := owned_id():
+                self._kill_container(cid)
             elapsed = time.monotonic() - start
         except Exception as exc:  # noqa: BLE001
             elapsed = time.monotonic() - start
@@ -345,11 +354,11 @@ class DockerSandbox:
                 metrics={},
             )
         finally:
-            # Always clean up the container regardless of how we exit.
-            # docker rm -f is idempotent: safe even if container was
-            # already removed by --rm, already dead, or never created.
-            if not cfg.keep_containers:
-                self._remove_container(container_name)
+            try:
+                if not cfg.keep_containers and (cid := owned_id()):
+                    self._remove_container(cid)
+            finally:
+                identity.cleanup()
 
         # Parse metrics from stdout
         metrics = parse_metrics(stdout)

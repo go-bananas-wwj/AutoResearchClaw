@@ -75,7 +75,10 @@ print("RC_METHOD_CHECKS_OK")
 
 
 def _advisor(run, stage, config, llm, **kwargs):
-    # Supply only the fixture's review decision, without modifying job state.
+    # Supply only a fixture plan, source changes and the review decision. Exit
+    # the first *test* worker after the real round result and before outcome save.
+    from researchclaw.research_loop.round import Round
+
     brief = read_json(run / "research_brief.json")
     write_json(
         run / "research_loop/charter.json",
@@ -88,6 +91,57 @@ def _advisor(run, stage, config, llm, **kwargs):
             },
         },
     )
+    plan = {
+        "execution_mode": "formal",
+        "variable_changed": "fixture",
+        "hypothesis": "fixture",
+        "implementation_instruction": "verify the same fixture inputs",
+    }
+    execution = (run / "stage-09/exp_plan.yaml").read_text()
+    tree = fixture.ec._tree(run, config)
+    current = Round(
+        1,
+        run_dir=run,
+        config=config,
+        llm=llm,
+        tree=tree,
+        spec={},
+        charter=read_json(run / "research_loop/charter.json"),
+        exec_plan=yaml.safe_load(execution),
+        plan_text=execution,
+        final_round=True,
+    )
+    base = current.base(None)
+    ready = current.dir / "verified_first_result.json"
+    if not ready.is_file():
+        write_json(current.dir / "plan.json", plan)
+        current._save(best_before=tree.best()["metric"])
+    else:
+        assert current.meta["pending_formal"]["node"] == read_json(ready)["node"]
+        assert jobs.read_job(run)["auto_resumes"] == 1
+
+    class Edits:
+        def step(self, name, instruction, files):
+            assert not ready.exists(), "re-issued a model request instead of reconnecting"
+            return {**files, "fixture_change.py": "# independent smoke fixture\n"}
+
+    current._agent = Edits
+    invoke = current._formal
+
+    def perform(node):
+        result = invoke(node)
+        assert not result[1], result[1]
+        receipt = run / ".formal_runs" / f"{run.name[-6:]}-{node}.finished.json"
+        if not ready.exists():
+            write_json(ready, {"node": node, "receipt": read_json(receipt)})
+            raise SystemExit(73)
+        assert read_json(ready) == {"node": node, "receipt": read_json(receipt)}
+        return result
+
+    current._formal = perform
+    measured = current.implement_and_run(plan, base)
+    assert measured["metrics"]["metrics/" + config.experiment.metric_key] == 0.5
+    current._save(done=True)
     write_json(stage / "refinement_log.json", {"decision": "write"})
     (stage / "experiment_final").mkdir()
     shutil.copy2(run / "stage-10/experiment/main.py", stage / "experiment_final/main.py")
@@ -215,7 +269,7 @@ def test_real_process_docker_and_bilingual_delivery(monkeypatch):
             monitor = cs.CampaignSupervisor(
                 artifacts, spawn=partial(_spawn, "controller"), max_auto_resumes=0
             )
-            worker = supervisor.Supervisor(artifacts, max_auto_resumes=0)
+            worker = supervisor.Supervisor(artifacts, max_auto_resumes=1, backoff_base_sec=0)
             deadline = time.monotonic() + 180
             while time.monotonic() < deadline:
                 monitor.scan_once()
@@ -236,10 +290,12 @@ def test_real_process_docker_and_bilingual_delivery(monkeypatch):
                 pytest.fail(str((result, tails)))
             run = artifacts / result["run_id"]
             assert outcome.verify(owner)["project"]["last_completed_stage"] == 23
-            (proof,) = (run / ".formal_runs").glob("*.finished.json")
-            assert json.loads(proof.read_text())["record"]["returncode"] == 0
+            proofs = list((run / ".formal_runs").glob("*.finished.json"))
+            assert len(proofs) == 2
+            assert all(json.loads(p.read_text())["record"]["returncode"] == 0 for p in proofs)
+            assert len([r for r in fixture._events(run) if r == "auto_resume"]) == 1
             assert read_json(run / "experiment_tree/best.json")["metric"] == 0.5
-            assert jobs.read_job(run)["attempts"] == 1
+            assert jobs.read_job(run)["attempts"] == 2
             for name in ("paper.pdf", "paper_zh.pdf"):
                 with pymupdf.open(run / "deliverables" / name) as doc:
                     assert doc.page_count >= 1

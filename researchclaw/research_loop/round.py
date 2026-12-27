@@ -274,7 +274,13 @@ class Round:
         if scientific_stop(self.run_dir):
             raise ValueError("项目已触发停止条件，禁止再次运行")
         from researchclaw.experiment.factory import create_sandbox
-        from researchclaw.pipeline.execution_contract import accept_formal_result
+        from researchclaw.pipeline.execution_contract import accept_formal_result, verify_accepted_code, _manifest_hashes
+        from researchclaw.pipeline.experiment_prep import prepared_root
+        receipt = read_json(self.dir/"execution_acceptance.json",{})
+        plan = verify_accepted_code(self.dir/"experiment",self.run_dir)
+        if (receipt.get("node")!=node or plan!=self.exec_plan
+                or receipt.get("data_manifest_hashes")!=_manifest_hashes(plan,prepared_root(self.config,self.run_dir))):
+            raise ValueError("正式运行前的代码、节点、计划或数据凭据已变更")
         key = f"{self.run_dir.name[-6:]}-{node}"
         state_root = self.run_dir / ".formal_runs"
         sandbox = create_sandbox(self.config.experiment, self.dir / "sandbox")
@@ -292,42 +298,84 @@ class Round:
             encoding="utf-8")
         return dict(result.metrics or {}), failure, project, result
 
+    def _candidate(self, files, attempt, signature):
+        from researchclaw.pipeline.execution_contract import digest
+        write_json(self.dir / f"candidate-{attempt:02d}.json",files)
+        self._save(pending_formal=None,pending_candidate={"signature":signature,"attempt":attempt,
+                                                        "code_hash":digest(files)})
+
     def implement_and_run(self, plan: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
         """改码、过关卡、正式运行；失败把真实错误回给代码代理修复，次数用尽则如实记录本轮失败。"""
         from researchclaw.pipeline.execution_contract import ExecutionContractError
         from researchclaw.pipeline.patch_agent import PatchError
         if self.meta.get("outcome"):
             return self.meta["outcome"]
-        agent = self._agent()
-        files = dict(self.tree.files_at(base["commit"]))
-        files["rcstyle.mplstyle"] = RCSTYLE
-        self._emit("实现本轮改动", plan.get("change_summary") or plan["hypothesis"])
-        retry = self.meta.get("technical_retry")
-        instruction = "只做本轮改动：" + plan["implementation_instruction"]
-        if retry:
-            from researchclaw.worker.jobs import repair_advice
-            instruction = ("这是上次未通过验收的草稿，尚无有效结果。保留正确部分，只修复技术错误，禁止更换问题、"
-                           "修改预注册条件、抹除真实停止或伪造指标。\n" + retry["failure"] + "\n" +
-                           repair_advice(self.run_dir, 13) + "\n冻结的原任务：" + plan["implementation_instruction"])
-        try:
-            files = agent.step(f"round-{self.n}", instruction
-                               + "\n本轮假设：" + plan["hypothesis"] + "\n唯一改动的变量：" + plan["variable_changed"]
-                               + "\n不得改变已确认方法的其余部分，不得削弱已有断言；新增的诊断量写进 results.json。", files)
-        except PatchError as exc:
-            # 实现失败也是本轮的如实结果：交给汇报与导师，而不是让整个循环崩溃
-            outcome = {"node": None, "metrics": {}, "failure": f"代码改动未完成：{exc}", "stage": "implement"}
-            self._save(outcome=outcome, node=None)
-            return outcome
-        try:
-            files = agent.step(f"round-{self.n}-figures",
-                               FIGURES_TASK + "\n本轮需要的图：" + str(plan.get("figures_instruction") or ""), files)
-        except PatchError as exc:
-            self._emit("出图脚本未完成，本轮继续", str(exc), "failed")
-        files["rcstyle.mplstyle"] = RCSTYLE
-        outcome: dict[str, Any] = {"node": None, "metrics": {}, "failure": "", "stage": "gate"}
-        for attempt in range(self.cfg.max_fix_attempts + 1):
+        from researchclaw.pipeline.execution_contract import digest
+        signature = digest([self.run_dir.name,self.n,base["id"],base["commit"],self.charter,plan,
+                            self.exec_plan,self.spec,self.meta.get("best_before")])
+        pending=self.meta.get("pending_formal")
+        candidate=self.meta.get("pending_candidate")
+        start=0
+        if pending:
+            from researchclaw.research_loop.supplement import _accepted_files
+            current=self.tree.node(pending["node"])
+            start=pending["attempt"]
+            if (pending.get("signature")!=signature or not current or current["parent"]!=base["id"]
+                    or current["action"]!=f"round-{self.n}" or current["stage"]!=13
+                    or current["commit"]!=pending.get("commit")
+                    or pending.get("acceptance")!=digest(read_json(self.dir/"execution_acceptance.json"))
+                    or type(start) is not int or not 0<=start<=self.cfg.max_fix_attempts):
+                raise ValueError("待恢复正式节点与冻结材料不符，禁止另建节点重跑")
+            files=_accepted_files(self.tree,current["commit"],pending["code_hash"])
+            self._emit("接回本轮已验收的正式节点",current["id"])
+        elif candidate:
+            start=candidate["attempt"]
+            if (candidate.get("signature")!=signature or type(start) is not int
+                    or not 0<=start<=self.cfg.max_fix_attempts):
+                raise ValueError("待验收草稿与冻结计划不符")
+            files=read_json(self.dir/f"candidate-{start:02d}.json")
+            if not isinstance(files,dict) or digest(files)!=candidate.get("code_hash"):
+                raise ValueError("待恢复草稿内容发生变化")
+        else:
+            agent = self._agent()
+            files = dict(self.tree.files_at(base["commit"]))
+            files["rcstyle.mplstyle"] = RCSTYLE
+            self._emit("实现本轮改动", plan.get("change_summary") or plan["hypothesis"])
+            retry = self.meta.get("technical_retry")
+            instruction = "只做本轮改动：" + plan["implementation_instruction"]
+            if retry:
+                from researchclaw.worker.jobs import repair_advice
+                instruction = ("这是上次未通过验收的草稿，尚无有效结果。保留正确部分，只修复技术错误，禁止更换问题、"
+                               "修改预注册条件、抹除真实停止或伪造指标。\n" + retry["failure"] + "\n" +
+                               repair_advice(self.run_dir, 13) + "\n冻结的原任务：" + plan["implementation_instruction"])
             try:
-                node = self._gate(files, base["id"])
+                files = agent.step(f"round-{self.n}", instruction
+                                   + "\n本轮假设：" + plan["hypothesis"] + "\n唯一改动的变量：" + plan["variable_changed"]
+                                   + "\n不得改变已确认方法的其余部分，不得削弱已有断言；新增的诊断量写进 results.json。", files)
+            except PatchError as exc:
+                # 实现失败也是本轮的如实结果：交给汇报与导师，而不是让整个循环崩溃
+                outcome = {"node": None, "metrics": {}, "failure": f"代码改动未完成：{exc}", "stage": "implement"}
+                self._save(outcome=outcome, node=None)
+                return outcome
+            try:
+                files = agent.step(f"round-{self.n}-figures",
+                                   FIGURES_TASK + "\n本轮需要的图：" + str(plan.get("figures_instruction") or ""), files)
+            except PatchError as exc:
+                self._emit("出图脚本未完成，本轮继续", str(exc), "failed")
+            files["rcstyle.mplstyle"] = RCSTYLE
+            self._candidate(files,0,signature)
+        outcome: dict[str, Any] = {"node": None, "metrics": {}, "failure": "", "stage": "gate"}
+        for attempt in range(start,self.cfg.max_fix_attempts + 1):
+            try:
+                if pending:
+                    node=pending["node"]
+                    pending=None
+                else:
+                    node = self._gate(files, base["id"])
+                    current=self.tree.node(node)
+                    self._save(pending_candidate=None, pending_formal={
+                        "node":node, "commit":current["commit"], "attempt":attempt, "signature":signature,
+                        "code_hash":digest(files),"acceptance":digest(read_json(self.dir/"execution_acceptance.json"))})
             except ExecutionContractError as exc:
                 feedback = "宿主关卡未通过：" + str(exc) + "\n" + self._validation_feedback(self.dir / "experiment")
                 outcome = {"node": None, "metrics": {}, "failure": str(exc), "stage": "gate"}
@@ -347,13 +395,14 @@ class Round:
             if attempt == self.cfg.max_fix_attempts:
                 break
             try:
-                files = agent.step(f"round-{self.n}-fix-{attempt + 1}",
+                files = self._agent().step(f"round-{self.n}-fix-{attempt + 1}",
                                    "修复以下失败，不改变本轮假设与已确认方法：\n" + feedback, files)
             except PatchError as exc:
                 outcome["failure"] += f"；修复步骤未完成：{exc}"
                 break
             files["rcstyle.mplstyle"] = RCSTYLE
-        self._save(outcome=outcome, node=outcome["node"])
+            self._candidate(files,attempt+1,signature)
+        self._save(outcome=outcome,node=outcome["node"],pending_candidate=None,pending_formal=None)
         return outcome
 
     # ---------------------------------------------------------------- figures
@@ -473,10 +522,17 @@ class Round:
             raise ValueError("项目已触发停止条件，禁止开始新一轮")
         base = self.base(previous_review)
         best = self.tree.best()
-        best_before = best.get("metric") if best else None
+        if "best_before" not in self.meta:
+            self._save(best_before=best.get("metric") if best else None)
+        best_before = self.meta["best_before"]
+        if (self.meta.get("pending_formal") or self.meta.get("pending_candidate")) and not isinstance(
+                read_json(self.dir/"plan.json"),dict):
+            raise ValueError("已有本轮运行记录但缺少冻结计划，禁止重新构思")
         plan = self.plan(previous_review, self.tree.files_at(base["commit"]))
         mode = execution_mode(plan, required=bool(self.exec_plan.get("result_contract")))
         if mode == "audit_only":
+            if self.meta.get("pending_formal") or self.meta.get("pending_candidate"):
+                raise ValueError("本轮已有正式实现，不得更改为只读诊断")
             from researchclaw.research_loop.diagnostic import run_diagnostic
             if not (self.dir / "experiment").exists():
                 self._write_workspace(self.tree.files_at(base["commit"]))

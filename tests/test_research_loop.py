@@ -198,7 +198,8 @@ def test_user_rejecting_charter_stops_before_rounds(tmp_path, monkeypatch):
     assert '太宽松' in (round_dir(run, 1) / 'advisor_note_charter.md').read_text()
 
 
-def test_round_end_to_end_with_fakes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cut",["","before_formal","after_promotion","changed_plan","lost_draft","during_fix"])
+def test_round_end_to_end_with_fakes(tmp_path, monkeypatch,cut):
     from researchclaw.research_loop import round as rnd
     run, tree = _run(tmp_path)
     c = {**GOOD, 'topic': 't', 'primary_metric': {'key': KEY, 'direction': 'minimize'},
@@ -217,20 +218,37 @@ def test_round_end_to_end_with_fakes(tmp_path, monkeypatch):
               'base': 'this_round', 'cites': [{'source': 'artifact:research_loop/rounds/round-01/metrics.json', 'quote': '"value": 238.0'}]}
     llm = FakeLLM([plan, report, review])
 
+    gated,started,actions=[],[],[]
+
     class Agent:
         def step(self, name, instruction, files):
+            actions.append(name)
             return {**files, 'figures.py': 'ax.set_xlabel("a")\nax.set_ylabel("b")\n'}
     monkeypatch.setattr(rnd.Round, '_agent', lambda self: Agent())
 
     def fake_gate(self, files, parent):
+        if cut=="lost_draft" and not gated:
+            gated.append("crashed")
+            raise InterruptedError()
         node = self.tree.add(files, action='round-1', parent=parent, stage=13)['id']
+        gated.append(node)
         for g in GATES:
             self.tree.gate(node, g, True)
         return node
 
     def fake_formal(self, node):
+        started.append(node)
+        if cut in ("before_formal","changed_plan") and len(started)==1:
+            raise InterruptedError()
+        if cut=="during_fix":
+            if len(started)==1:
+                return {}, "technical", self.dir, SimpleNamespace(stdout="",stderr="",elapsed_sec=1)
+            if len(started)==2:
+                raise InterruptedError()
         self.tree.set_metric(node, 238.0)
         self.tree.promote(node)
+        if cut=="after_promotion" and len(started)==1:
+            raise InterruptedError()
         (self.dir / 'run_log.txt').write_text('ok')
         return {KEY: 238.0}, '', run / '.formal_runs' / 'x', SimpleNamespace(elapsed_sec=1.0)
     monkeypatch.setattr(rnd.Round, '_gate', fake_gate)
@@ -238,7 +256,23 @@ def test_round_end_to_end_with_fakes(tmp_path, monkeypatch):
     monkeypatch.setattr(rnd.Round, 'figures', lambda self, outcome: self._save(figures=[], figure_problems=[]) or [])
     r = rnd.Round(1, run_dir=run, config=_config(), llm=llm, charter=c, spec={}, exec_plan={}, plan_text='',
                   tree=tree, final_round=False)
+    if cut:
+        with pytest.raises(InterruptedError):
+            r.run(None)
+        restored = rnd.Round(1, run_dir=run, config=_config(), llm=llm, charter=c, spec={}, exec_plan={},
+                             plan_text='',tree=tree, final_round=False)
+        if cut=="changed_plan":
+            (r.dir/"plan.json").write_text(json.dumps({**plan,"hypothesis":"new"}))
+            with pytest.raises(ValueError,match="冻结材料"):
+                restored.run(None)
+            assert len(started)==len(gated)==1
+            return
+        r=restored
     out = r.run(None)
+    assert len(gated)==(2 if cut in ("lost_draft","during_fix") else 1)
+    assert started[-1]==gated[-1] and len(set(started))==(2 if cut=="during_fix" else 1)
+    assert actions.count("round-1")==1
+    assert not r.meta.get("pending_formal") and not r.meta.get("pending_candidate")
     assert out['decision'] == 'continue' and llm.calls == 3
     d = round_dir(run, 1)
     assert {'plan.md', 'report.md', 'review.md', 'metrics.json', 'round.json'} <= {p.name for p in d.iterdir()}
@@ -275,7 +309,6 @@ def test_journal_figures_and_user_notes(tmp_path):
 
 
 def test_new_note_after_write_reopens_loop(tmp_path, monkeypatch):
-    from researchclaw.research_loop.common import save_state
     run, _ = _run(tmp_path)
     ran = _patch_rounds(monkeypatch, ['write', 'write'])
     stage = run / 'stage-13'

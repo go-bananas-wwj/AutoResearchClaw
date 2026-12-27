@@ -322,12 +322,14 @@ def test_campaign_foreground_result_is_archived_for_later_verification(tmp_path,
 @pytest.mark.parametrize("conflict", [False, True])
 def test_campaign_round_rejects_conflicting_stdout(tmp_path, monkeypatch, conflict):
     from researchclaw.research_loop.round import Round
+    import shutil
     run, sample, cfg, plan, node = _fixture(tmp_path, monkeypatch, campaign=True)
     tree = ec._tree(run, cfg)
     round_ = Round(1, run_dir=run, config=cfg, llm=None, charter={"primary_metric": {"key": "score"}},
                    spec={}, exec_plan=plan, plan_text="", tree=tree, final_round=False)
     accepted = json.loads((run / "stage-10/execution_acceptance.json").read_text())
     _write(round_.dir / "execution_acceptance.json", accepted)
+    shutil.copytree(run / "stage-10/experiment",round_.dir / "experiment")
     _detached_json(monkeypatch, sample, b'{"metrics": {"score": 2}}', "score: 1" if conflict else "")
     metrics, failure, project, result = round_._formal(node)
     assert bool(failure) == conflict

@@ -438,6 +438,38 @@ def test_run_project_rejects_absolute_path(mock_run: MagicMock, tmp_path: Path):
 # ── Container cleanup behavior ────────────────────────────────────────
 
 
+def _owned_call(response):
+    def run(command, **kwargs):
+        assert command[:2] == ["docker","run"]
+        Path(command[command.index("--cidfile")+1]).write_text("b"*64)
+        if isinstance(response,BaseException):
+            raise response
+        return response
+    return run
+
+
+@pytest.mark.parametrize("failure",["collision","timeout","not_created","malformed"])
+def test_never_remove_container_without_ownership(tmp_path,monkeypatch,failure):
+    from unittest.mock import Mock
+    sandbox = DockerSandbox(DockerSandboxConfig(network_policy="none"),tmp_path/"work")
+    kill,remove=Mock(),Mock()
+    monkeypatch.setattr(sandbox,"_kill_container",kill)
+    monkeypatch.setattr(sandbox,"_remove_container",remove)
+    def fail(command,**kwargs):
+        if failure=="timeout":
+            raise subprocess.TimeoutExpired(command,timeout=1)
+        if failure=="not_created":
+            raise OSError("unavailable")
+        if failure=="malformed":
+            Path(command[command.index("--cidfile")+1]).write_text("rc-foreign")
+        return subprocess.CompletedProcess(command,125,"","name already exists")
+    monkeypatch.setattr(subprocess,"run",fail)
+    result=sandbox.run("print('fixture')",timeout_sec=1)
+    assert result.returncode!=0
+    kill.assert_not_called()
+    remove.assert_not_called()
+
+
 @patch.object(DockerSandbox, "_remove_container")
 @patch("subprocess.run")
 def test_cleanup_on_normal_exit(mock_run: MagicMock, mock_remove: MagicMock, tmp_path: Path):
@@ -445,12 +477,13 @@ def test_cleanup_on_normal_exit(mock_run: MagicMock, mock_remove: MagicMock, tmp
     mock_run.return_value = subprocess.CompletedProcess(
         args=["docker", "run"], returncode=0, stdout="metric: 1.0\n", stderr="",
     )
+    mock_run.side_effect = _owned_call(mock_run.side_effect or mock_run.return_value)
     cfg = DockerSandboxConfig(network_policy="none")
     sandbox = DockerSandbox(cfg, tmp_path / "work")
     result = sandbox.run("print('ok')", timeout_sec=60)
 
     assert result.returncode == 0
-    mock_remove.assert_called_once()
+    mock_remove.assert_called_once_with("b"*64)
 
 
 @patch.object(DockerSandbox, "_remove_container")
@@ -461,13 +494,14 @@ def test_cleanup_on_timeout(
 ):
     """Both _kill_container and _remove_container are called on timeout."""
     mock_run.side_effect = subprocess.TimeoutExpired(cmd="docker run", timeout=10)
+    mock_run.side_effect = _owned_call(mock_run.side_effect or mock_run.return_value)
     cfg = DockerSandboxConfig(network_policy="none")
     sandbox = DockerSandbox(cfg, tmp_path / "work")
     result = sandbox.run("import time; time.sleep(999)", timeout_sec=10)
 
     assert result.timed_out is True
-    mock_kill.assert_called_once()
-    mock_remove.assert_called_once()
+    mock_kill.assert_called_once_with("b"*64)
+    mock_remove.assert_called_once_with("b"*64)
 
 
 @patch.object(DockerSandbox, "_remove_container")
@@ -475,13 +509,14 @@ def test_cleanup_on_timeout(
 def test_cleanup_on_exception(mock_run: MagicMock, mock_remove: MagicMock, tmp_path: Path):
     """_remove_container is called even when subprocess.run raises an unexpected exception."""
     mock_run.side_effect = OSError("Docker daemon not responding")
+    mock_run.side_effect = _owned_call(mock_run.side_effect or mock_run.return_value)
     cfg = DockerSandboxConfig(network_policy="none")
     sandbox = DockerSandbox(cfg, tmp_path / "work")
     result = sandbox.run("print('hi')", timeout_sec=60)
 
     assert result.returncode == -1
     assert "Docker execution error" in result.stderr
-    mock_remove.assert_called_once()
+    mock_remove.assert_called_once_with("b"*64)
 
 
 @patch.object(DockerSandbox, "_remove_container")
