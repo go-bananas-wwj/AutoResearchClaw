@@ -578,3 +578,78 @@ def test_technical_diagnosis_denies_stale_or_reused_repair(tmp_path, monkeypatch
     with pytest.raises(tw.TowerError):
         _tower(tmp_path, llm).run()
     assert not llm.calls
+
+
+@pytest.mark.parametrize("ids", [("layout",), ("WIRE",), ("repair-1",), ("M1", "m1"),
+                                  ("task-1", "task.1"), ("a", "a_part"), ("../elsewhere",),
+                                  ("M/other",), ("/outside",), ("M..1",), ("M.lock",), ("M", "M")])
+def test_invalid_mission_identifiers_reach_planner_before_any_files(tmp_path, ids):
+    from researchclaw.pipeline.execution_contract import validate_plan
+    from tests.test_execution_contract import plan_fixture
+    plan, resources, source = plan_fixture()
+    req = plan["method_requirements"][0]
+    plan["method_requirements"] = [dict(req, id=name) for name in ids]
+    assert any("方法编号" in issue for issue in validate_plan(plan, resources, source))
+    with pytest.raises(tw.TowerError, match="方法编号"):
+        tw.Tower(FakeDeepSeek(), run_dir=tmp_path, spec=plan, plan_text="plan")
+    assert not (tmp_path / ".tower").exists()
+
+
+@pytest.mark.parametrize("where", ["worktrees", "missions", "repo"])
+def test_foreign_locations_cannot_be_cleaned_as_mission_workspaces(tmp_path, where):
+    outside = tmp_path / "untouched"
+    outside.mkdir()
+    (outside / "important").write_text("must survive")
+    root = tmp_path / "project"
+    folder = root / ".tower" / where
+    target = folder if where == "repo" else folder / "layout"
+    target.parent.mkdir(parents=True)
+    target.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(tw.TowerError):
+        _tower(root, FakeDeepSeek(), max_attempts=1, max_total=1).run()
+    assert [p.name for p in outside.iterdir()] == ["important"]
+    assert (outside / "important").read_text() == "must survive"
+
+
+def test_unregistered_worktree_with_user_files_is_left_intact(tmp_path):
+    place = tmp_path / ".tower/worktrees/layout"
+    place.mkdir(parents=True)
+    (place / "notes").write_text("keep")
+    with pytest.raises(tw.TowerError, match="未登记内容"):
+        _tower(tmp_path, FakeDeepSeek(), max_attempts=1, max_total=1).run()
+    assert (place / "notes").read_text() == "keep"
+
+
+@pytest.mark.parametrize("when", ["before", "after", "drift"])
+def test_interrupted_fast_forward_commits_same_review_once(tmp_path, monkeypatch, when):
+    class LostOwner(BaseException):
+        pass
+    original = FakeDeepSeek()
+    tower = _tower(tmp_path, original, max_parallel=1)
+    git = tower._git
+
+    def interrupted(cwd, *args, **kwargs):
+        if args[0] == "merge":
+            if when == "after":
+                git(cwd, *args, **kwargs)
+            raise LostOwner()
+        return git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(tower, "_git", interrupted)
+    with pytest.raises(LostOwner):
+        tower.run()
+    assert original.calls.count("review:layout") == 1
+    path = tmp_path / ".tower/missions.json"
+    pending = json.loads(path.read_text())
+    assert pending["merging"]["id"] == "layout"
+    model = FakeDeepSeek()
+    if when == "drift":
+        git(tower.repo, "commit", "-q", "--allow-empty", "-m", "other")
+        with pytest.raises(tw.TowerError, match="合并检查点"):
+            _tower(tmp_path, model)
+        assert not model.calls and json.loads(path.read_text()) == pending
+        return
+    assert "main.py" in _tower(tmp_path, model).run()
+    assert not any("layout" in call for call in model.calls)
+    assert "merging" not in json.loads(path.read_text())
+    assert git(tower.repo, "rev-list", "--count", "base", "--grep=layout: attempt").stdout.strip() == "1"

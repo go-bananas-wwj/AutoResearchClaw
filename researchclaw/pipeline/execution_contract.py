@@ -189,6 +189,8 @@ def validate_plan(plan: dict, resources: dict, source: dict) -> list[str]:
     if not isinstance(requirements, list) or not requirements:
         errors.append("缺少从确认任务书提取的方法要求")
     else:
+        from researchclaw.pipeline.tower import requirement_id_errors
+        errors.extend(requirement_id_errors(requirements))
         ids = set()
         for index, item in enumerate(requirements):
             if not isinstance(item, dict):

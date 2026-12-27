@@ -197,6 +197,24 @@ def _slug(rid: str) -> str:
     return re.sub(r"[^0-9a-z]+", "_", rid.lower()).strip("_") or "req"
 
 
+def requirement_id_errors(reqs: list) -> list[str]:
+    """One public requirement must own exactly one unambiguous module and worktree."""
+    errors, seen = [], {}
+    for req in reqs:
+        rid = req.get("id") if isinstance(req, dict) else None
+        if (not isinstance(rid, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}", rid)
+                or ".." in rid or rid.endswith(".") or rid.lower().endswith(".lock")
+                or rid.lower() in ("layout", "wire") or re.fullmatch("repair-[0-9]+", rid, re.I)):
+            errors.append(f"方法编号 {rid!r} 无效或保留，请用 M1、M2 等独立编号，描述仍放在 description")
+            continue
+        slug = _slug(rid)
+        for other, owner in seen.items():
+            if slug == other or slug.startswith(other + "_") or other.startswith(slug + "_"):
+                errors.append(f"方法编号 {rid!r} 与 {owner!r} 会写入相同模块范围，请使用互不重叠的独立编号")
+        seen[slug] = rid
+    return errors
+
+
 def in_scope(name: str, patterns: list[str]) -> bool:
     """按路径段匹配：``*`` 不跨目录，``**`` 匹配任意路径。"""
     parts = name.split("/")
@@ -240,6 +258,15 @@ class Tower:
         self.worktrees = self.root / "worktrees"
         self.state_path = self.root / "missions.json"
         self.comms = self.root / "comms.jsonl"
+        if any(p.is_symlink() for p in (self.root, self.repo, self.repo / ".git", self.state_path,
+                                        self.comms, self.worktrees, self.root / "missions")):
+            raise TowerError("实施目录包含符号链接")
+        reqs = spec.get("method_requirements") or []
+        errors = requirement_id_errors(reqs)
+        if errors:
+            raise TowerError("；".join(errors))
+        self._requirements = {req["id"] for req in reqs}
+        self._pending_merge: dict | None = None
         self.key = digest([STATE_VERSION, spec.get("hashes"), spec.get("method_requirements"),
                            _card_structure(spec.get("prepared_data")), plan_text])
         self.missions: dict[str, Mission] = {}
@@ -255,6 +282,8 @@ class Tower:
 
     def _init_repo(self) -> None:
         if (self.repo / ".git").exists():
+            if not (self.repo / ".git").is_dir():
+                raise TowerError("实施仓库不属于当前项目")
             return
         self.repo.mkdir(parents=True, exist_ok=True)
         self._git(self.repo, "init", "-q", "-b", BASE)
@@ -268,15 +297,32 @@ class Tower:
         self._init_repo()
         return self._tree_files(BASE)
 
+    def _owned_path(self, folder: Path, mission: Mission) -> Path:
+        name = mission.id
+        if not ((mission.kind == "req" and name in self._requirements)
+                or (name in ("layout", "wire") and mission.kind == name)
+                or (mission.kind == "repair" and re.fullmatch(r"repair-[1-9][0-9]*", name))):
+            raise TowerError("实施任务编号与规格不符")
+        path = folder / name
+        if path.is_symlink() or path.resolve() != path or path.parent != folder:
+            raise TowerError("实施任务目标目录无效")
+        return path
+
     def _fresh_worktree(self, mission: Mission) -> tuple[Path, str]:
         """Worktree for the mission branch; returns (path, base commit it is based on).
 
         重试时在本 mission 分支上次的提交上继续改（rebase 到最新 base），不推倒重来；
         只有上次与已合并改动冲突或 rebase 失败时，才从 base 重新开始。
         """
-        path = self.worktrees / mission.id
+        path = self._owned_path(self.worktrees, mission)
         branch = f"mission/{mission.id}"
         with self._git_lock:
+            if (path / ".git").is_symlink():
+                raise TowerError("工作树元数据无效")
+            if (path / ".git").exists():
+                common = self._git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                if Path(common.stdout.strip()).resolve() != self.repo / ".git":
+                    raise TowerError("工作树与实施仓库不匹配")
             # 先固定 base 提交：rebase 与之后的改动比较用同一个提交，并行合并推进 base 也不会把别人的文件算成本 mission 的删除
             base = self._git(self.repo, "rev-parse", BASE).stdout.strip()
             conflicted = bool(mission.feedback) and mission.feedback[-1].startswith("与已合并")
@@ -292,9 +338,13 @@ class Tower:
             return path, base
 
     def _reset_worktree(self, path: Path, branch: str, base: str = BASE) -> Path:
+        if path.parent != self.worktrees or path.is_symlink() or path.resolve() != path:
+            raise TowerError("工作树目录不属于当前项目")
         if not (path / ".git").exists():
             if path.exists():
-                shutil.rmtree(path)
+                if not path.is_dir() or any(path.iterdir()):
+                    raise TowerError("目标目录含未登记内容，拒绝清理")
+                path.rmdir()
             self._git(self.repo, "worktree", "prune")
             self._git(self.repo, "worktree", "add", "-q", "-B", branch, str(path), base)
         else:
@@ -307,25 +357,48 @@ class Tower:
     def _load(self) -> None:
         try:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return
+        except (OSError, ValueError) as exc:
+            raise TowerError("实施记录不可读，保留原工作区") from exc
+        if not isinstance(data, dict) or not data.get("key") or not isinstance(data.get("missions"), list):
+            raise TowerError("实施记录不完整")
         if data.get("key") != self.key:
             # 规格或计划变了：旧 mission 与分支不再对应当前任务，整体归档后重建
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
             shutil.move(str(self.root), str(self.run_dir / f"{TOWER_DIR}_superseded_{stamp}"))
             return
+        loaded = []
+        for row in data["missions"]:
+            try:
+                mission = Mission(**row)
+                self._owned_path(self.worktrees, mission)
+                self._owned_path(self.root / "missions", mission)
+            except (TypeError, KeyError) as exc:
+                raise TowerError("实施记录包含无效任务") from exc
+            loaded.append(mission)
+        names = {m.id for m in loaded}
+        if len(loaded) != len(names) or not names.issuperset(self._requirements | {"layout", "wire"}):
+            raise TowerError("实施记录重复或缺失任务")
+        pending = data.get("merging")
+        if "merging" in data:
+            self._complete_merge(pending, loaded)
         recovery = ""
+        version_reopen = True
         if any(row.get("status") == "failed" for row in data.get("missions", [])):
             from researchclaw.worker.implementation_recovery import authorized_repair
+            from researchclaw.worker.jobs import read_job
             recovery = authorized_repair(self.run_dir, data)
-        for row in data.get("missions", []):
-            mission = Mission(**row)
+            receipts = (read_job(self.run_dir) or {}).get("campaign_repairs") or []
+            version_reopen = bool(recovery or not receipts or not receipts[-1].get("tower_checkpoint"))
+        for mission in loaded:
+            changed = version_reopen and mission.framework != framework_version()
             if mission.status == "running":  # 上次进程在该 mission 进行中被中断：重新派工
                 mission.status = "planned"
-            elif mission.status == "failed" and mission.framework != framework_version() and mission.kind == "repair":
+            elif mission.status == "failed" and changed and mission.kind == "repair":
                 # 集成修复是针对某次失败现象派出的；框架更新后由集成关卡重新验收、按新失败重新分派
                 mission.status = "abandoned"
-            elif mission.status == "failed" and (mission.framework != framework_version() or recovery):
+            elif mission.status == "failed" and (changed or recovery):
                 # 同版本只有绑定本次失败快照的独立技术诊断可重新派工，保留上次分支和反馈。
                 mission.status, mission.attempts, mission.stuck, mission.last_sig = "planned", 0, 0, ""
                 mission.feedback.append(
@@ -338,7 +411,10 @@ class Tower:
     def _save(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
         tmp = self.state_path.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({"key": self.key, "missions": [asdict(m) for m in self.missions.values()]},
+        state = {"key": self.key, "missions": [asdict(m) for m in self.missions.values()]}
+        if self._pending_merge:
+            state["merging"] = self._pending_merge
+        tmp.write_text(json.dumps(state,
                                   ensure_ascii=False, indent=1), encoding="utf-8")
         tmp.replace(self.state_path)
 
@@ -571,7 +647,7 @@ class Tower:
         return {"ok": True, "summary": f"改动 {len(changed)} 个文件：{', '.join(changed)}", "model_calls": calls}
 
     def _mission_dir(self, mission: Mission) -> Path:
-        path = self.root / "missions" / mission.id
+        path = self._owned_path(self.root / "missions", mission)
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -639,15 +715,41 @@ class Tower:
         return {"approve": approve, "issues": issues, "model_calls": calls}
 
     # ------------------------------------------------------------ merge (coordinator thread)
+    def _complete_merge(self, pending, missions) -> None:
+        """Finish the already reviewed fast-forward or recognize it after an interrupted save."""
+        if (not isinstance(pending, dict) or not (self.repo / ".git").is_dir()
+                or not all(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", str(pending.get(k)))
+                           for k in ("candidate", "base"))):
+            raise TowerError("合并检查点无效")
+        mission = next((m for m in missions if m.id == pending.get("id")), None)
+        if mission is None or mission.status != "running":
+            raise TowerError("合并检查点没有对应的执行中任务")
+        target = pending["candidate"]
+        head = self._git(self.repo, "rev-parse", BASE).stdout.strip()
+        if (self._git(self.repo, "symbolic-ref", "--short", "HEAD").stdout.strip() != BASE
+                or head not in (pending["base"], target)
+                or self._git(self.repo, "rev-parse", f"mission/{mission.id}").stdout.strip() != target
+                or self._git(self.repo, "merge-base", "--is-ancestor", pending["base"], target,
+                             check=False).returncode):
+            raise TowerError("已审查分支与合并检查点不一致")
+        if head != target:
+            self._git(self.repo, "merge", "-q", "--ff-only", target)
+        mission.status, mission.feedback = "merged", []
+
     def _merge(self, mission: Mission) -> str:
         """Rebase the mission branch on base and fast-forward; returns a conflict note or ''."""
-        path = self.worktrees / mission.id
+        path = self._owned_path(self.worktrees, mission)
         with self._git_lock:
             rebase = self._git(path, "rebase", "-q", BASE, check=False)
             if rebase.returncode != 0:
                 self._git(path, "rebase", "--abort", check=False)
                 return "与已合并的其他 mission 冲突，需基于最新 base 重做"
-            merge = self._git(self.repo, "merge", "-q", "--ff-only", f"mission/{mission.id}", check=False)
+            target = self._git(path, "rev-parse", "HEAD").stdout.strip()
+            self._pending_merge = {"id": mission.id, "base": self._git(self.repo, "rev-parse", BASE).stdout.strip(),
+                                   "candidate": target}
+            self._save()
+            merge = self._git(self.repo, "merge", "-q", "--ff-only", target, check=False)
+            self._pending_merge = None
             if merge.returncode != 0:
                 return "无法快进合并到 base：" + (merge.stderr or merge.stdout).strip()[:300]
         return ""
