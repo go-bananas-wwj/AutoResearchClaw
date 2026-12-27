@@ -37,24 +37,43 @@ def invoke(fn, *args, **kwargs):
         raise HTTPException(exc.status, str(exc)) from exc
 
 
-def _campaign_fields(service, data):
-    """Expose background ownership; never send the controller request or configuration to the Web UI."""
-    cid = data.get("campaign_id")
-    if not cid:
-        return {}
-    from researchclaw.worker import campaign_supervisor as campaigns
+def _campaign_view(artifacts: Path, cid: str) -> dict:
+    """Use the same controller state for surveys and projects without exposing its configuration."""
+    from researchclaw.ideation.store import fingerprint
     from researchclaw.pipeline.activity import clean
+    from researchclaw.research_loop.common import read_json
+    from researchclaw.worker import campaign_supervisor as campaigns, jobs
+
     try:
-        directory = campaigns.path_for(service.store.root.parent, cid)
+        directory = campaigns.path_for(artifacts, cid)
         view = campaigns.status(directory)
+        if view["state"] in campaigns.ACTIVE and jobs.cancel_requested(directory):
+            view["state"] = "stopping"
+        if view["state"] == "completed":
+            # Poll only the small, committed receipt. Full file validation is performed by --verify.
+            saved = read_json(directory / "outcome.json")
+            project = saved.get("project") if isinstance(saved, dict) else None
+            if (not isinstance(project, dict) or saved.get("campaign_id") != cid
+                    or saved.get("session_id") != view["session_id"] or saved.get("state") != "completed"
+                    or project.get("run_id") != view.get("run_id") or project.get("state") != "completed"
+                    or not project.get("delivery") or view.get("project_state") != "completed"
+                    or view.get("last_completed_stage") != 23 or fingerprint(saved) != view.get("outcome_hash")):
+                view.update(state="verification_failed", reason="委托交付凭据缺失或与当前项目不符")
         public_view = {k:view[k] for k in ("phase","state","run_id","last_completed_stage","project_state","current_stage")
                        if k in view}
         reason = view.get("reason") or view.get("project_reason")
         if reason:
             public_view["reason"] = clean(reason, 360)
-    except (ValueError, OSError):
-        public_view = {"state":"unavailable"}
-    return {"campaign_id":cid, "campaign":public_view}
+        return public_view
+    except (ValueError, OSError, KeyError, TypeError):
+        return {"state":"unavailable"}
+
+
+def _campaign_fields(service, data):
+    cid = data.get("campaign_id")
+    if not cid:
+        return {}
+    return {"campaign_id":cid, "campaign":_campaign_view(service.store.root.parent, cid)}
 
 
 def public(data):
@@ -543,10 +562,21 @@ async def ideation_report(run_id: str | None = None, session_id: str | None = No
 
 @router.post("/ideation/stop")
 async def stop_ideation(session_id: str | None = None):
-    state = await ideation_status(session_id)
-    if not state.get("session_id"):
-        raise HTTPException(404, "没有调研会话")
-    return await stop_session(state["session_id"])
+    if session_id is None:
+        store = get_service().store
+        targets = {}
+        for data in store.list():
+            if data.get("campaign_id"):
+                if store.active_campaign(data):
+                    targets[data["campaign_id"]] = data["session_id"]
+            elif data.get("status") in ("running", "pending", "stopping"):
+                targets[data["session_id"]] = data["session_id"]
+        if not targets:
+            raise HTTPException(404, "没有运行中的调研或委托")
+        if len(targets) != 1:
+            raise HTTPException(409, "有多个调研或委托，请指定要停止的会话编号")
+        session_id = next(iter(targets.values()))
+    return await stop_session(session_id)
 
 
 class LegacyCardsRequest(BaseModel):

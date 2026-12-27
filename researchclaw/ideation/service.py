@@ -377,6 +377,7 @@ class IdeationService:
         with self.store.lock:
             self._ensure_capacity()
             data = self.snapshot(sid)
+            self._require_campaign_owner(data)
             if data.get("run_id") or (data["phase"] in ("literature_review", "idea_review", "handed_off") and not data.get("download_task") and data.get('presentation_task')!='cards'):
                 raise SessionError("当前阶段需要审核，不能跳过。")
             data.update(status="running", missing=[], blocker=None, unavailable_fulltexts={})
@@ -435,10 +436,20 @@ class IdeationService:
         with self.store.lock:
             data = self.snapshot(sid)
             job = self.jobs.get(sid)
-            owner = self.store.active_campaign(data)
-            if owner and not data.get("run_id"):
-                from researchclaw.worker.campaign_supervisor import cancel
-                cancel(owner)
+            if data.get("campaign_id"):
+                # The controller owns the entire delegation, including post-handoff
+                # diagnosis, account holds and any later project in the same chain.
+                from researchclaw.worker import campaign_supervisor as campaigns, jobs
+                owner = self.store.active_campaign(data)
+                if owner is None:
+                    raise SessionError("委托已结束或不可用，未修改调研记录。")
+                try:
+                    campaigns.cancel(owner)
+                except (ValueError, OSError) as exc:
+                    raise SessionError("委托与项目的关联无法核实，未停止其他项目。") from exc
+                if not jobs.cancel_requested(owner):
+                    raise SessionError("委托状态已变化，请刷新后重试。")
+                # Never overwrite the session owned by a different worker process.
                 return {**data, "status": "stopping"}
             if data["status"] == "handoff":
                 raise SessionError("正在交接科研，请等待交接结果后在正式项目停止。")
@@ -452,10 +463,19 @@ class IdeationService:
             self.store.save(data)
             return data
 
-    def _editable(self, data):
+    def _require_campaign_owner(self, data):
+        """A cancelled or finished delegation never becomes an ordinary editable survey."""
+        if not data.get("campaign_id"):
+            return
+        from researchclaw.worker import jobs
+
         owner = self.store.active_campaign(data)
-        if owner and owner.resolve() != self.campaign_dir:
-            raise SessionError("该调研由后台委托管理，不能并发修改")
+        if (not owner or owner.resolve() != self.campaign_dir or jobs.cancel_requested(owner)
+                or (jobs.read_job(owner) or {}).get("state") not in ("queued", "running")):
+            raise SessionError("该调研由后台委托管理，不能作为普通会话修改或恢复")
+
+    def _editable(self, data):
+        self._require_campaign_owner(data)
         if data["status"] in ("running", "stopping", "handoff"):
             raise SessionError("请先停止当前任务，等待停止完成后修改。")
         if data.get("run_id"):

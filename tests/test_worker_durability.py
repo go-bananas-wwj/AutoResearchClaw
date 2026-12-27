@@ -154,6 +154,10 @@ def test_interrupted_handoff_must_revalidate_the_same_card_and_fulltext(
 @pytest.mark.parametrize("delegated", [False, True])
 def test_reconfirm_reuses_original_card_and_enqueues_exactly_once(
         tmp_path, engine, worker_config, monkeypatch, when, delegated):
+    if delegated:
+        # Match the worker's shared artifacts root. A campaign ID on a Web
+        # session alone must not authorize a new handoff after cancellation.
+        monkeypatch.setattr(engine, "store", SessionStore(tmp_path / "artifacts/ideation"))
     host, _ = prepared(engine)
     monkeypatch.setattr(IdeaFirstBatch, "model", comparisons)
     host.run()
@@ -169,8 +173,11 @@ def test_reconfirm_reuses_original_card_and_enqueues_exactly_once(
         data["reviews"].append(choice)
         data["campaign_id"] = CID
         engine.store.save(data)
+        owner = tmp_path / "artifacts/campaigns" / CID
+        jobs.write_job(owner, {"state":"running", "campaign_id":CID, "session_id":sid})
+        monkeypatch.setattr(engine, "campaign_dir", owner)
         monkeypatch.setitem(_app_state, "delegated_choice", choice)
-        monkeypatch.setitem(_app_state, "campaign_dir", tmp_path / "artifacts/campaigns" / CID)
+        monkeypatch.setitem(_app_state, "campaign_dir", owner)
     key = f"{sid}:{req.revision}:{card_id}"
 
     def crash(*a, **kw):

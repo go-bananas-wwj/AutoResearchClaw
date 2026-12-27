@@ -62,15 +62,18 @@ def _project_info(d: Path) -> dict[str, Any]:
         except (OSError, ValueError, TypeError):
             pass
     from researchclaw.server.routes.pipeline import _active_run
-    from researchclaw.worker.jobs import read_job
+    from researchclaw.worker.jobs import ACTIVE_STATES, FINAL_STATES, read_job
     job = read_job(d)
     live = None
     if _active_run and _active_run.get('run_id') == d.name:
         live = {'status': _active_run['status'], 'reason': _active_run.get('reason') or _active_run.get('error', '')}
-    elif job and job.get('state') in ('queued', 'running', 'stopping', 'interrupted', 'stopped', 'results_ready'):
-        # worker 执行：job.json 是运行态真相源（Web 重启后依然可见）
-        live = {'status': job['state'], 'reason': job.get('reason', '')}
+    elif job and job.get('state') in (*ACTIVE_STATES, *FINAL_STATES) and job.get('run_id', d.name) == d.name:
+        # A failed worker can exit before replacing the previous attempt's summary.
+        fallback = proj.get("reason", "") if proj.get("status") == job["state"] else ""
+        live = {'status': job['state'], 'reason': job.get('reason') or fallback}
         proj['auto_resumes'] = job.get('auto_resumes', 0)
+    elif (d / "job.json").exists():
+        live = {"status":"interrupted", "reason":"项目任务记录不可用，请核对原始记录"}
     if live:
         proj['status'] = live['status']
         proj['reason'] = live['reason']
@@ -81,6 +84,21 @@ def _project_info(d: Path) -> dict[str, Any]:
                 proj['stage_name'] = heartbeat.get('last_stage_name', '')
             except (OSError, ValueError, KeyError):
                 proj['current_stage'] = (proj.get('current_stage') or 0) + 1
+
+    if job and job.get("campaign_id") and job.get("paper_campaign"):
+        from researchclaw.server.routes.ideation import _campaign_view
+        campaign = _campaign_view(d.parent, job["campaign_id"])
+        current = campaign.get("run_id") == d.name
+        if current:
+            proj.update(campaign_id=job["campaign_id"], campaign=campaign)
+        # A redirected predecessor retains its own outcome. Completion of the
+        # experiment process alone cannot establish a verified manuscript.
+        if proj["status"] == "completed" and (not current or campaign["state"] != "completed"):
+            if current and campaign["state"] in ACTIVE_STATES:
+                proj.update(status=campaign["state"], reason="")
+            else:
+                proj.update(status="failed", reason=(campaign.get("reason") if current else "")
+                            or "当前项目缺少已核验的委托交付记录")
 
     proj["topic"] = _read_topic(d)
     # Confirmed ideation projects enter at experiment design; stages 1–8

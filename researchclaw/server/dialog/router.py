@@ -177,25 +177,31 @@ async def _handle_start(text: str, session: ChatSession) -> str:
 
 
 async def _handle_stop(text: str, session: ChatSession) -> str:
-    if session.pending.get("ideation_session"):
+    run_id = session.current_run
+    if not run_id and session.pending.get("ideation_session"):
         from researchclaw.server.routes.ideation import get_service
+        from researchclaw.ideation.store import SessionError
         sid = session.pending["ideation_session"]
-        if not get_service().snapshot(sid).get("run_id"):
-            from researchclaw.ideation.store import SessionError
-            try:
-                stopped = get_service().stop(sid)
-            except SessionError as exc:
-                return str(exc)
-            return "调研" + ("正在停止，当前请求返回后生效。" if stopped["status"] == "stopping" else "已停止。")
+        try:
+            service = get_service()
+            data = service.snapshot(sid)
+            run_id = data.get("run_id")
+            if data.get("campaign_id") or not run_id:
+                stopped = service.stop(sid)
+                label = "委托" if data.get("campaign_id") else "调研"
+                return label + ("正在停止，当前请求返回后生效。" if stopped["status"] == "stopping" else "已停止。")
+        except SessionError as exc:
+            return str(exc)
     from researchclaw.server.routes.pipeline import stop_pipeline
 
     try:
-        result = await stop_pipeline()
+        result = await stop_pipeline(run_id or None)
     except Exception as exc:  # noqa: BLE001
         logger.exception("pipeline stop failed from chat")
         return f"停止失败：{exc}"
-    session.current_run = ""
     detail = result if isinstance(result, dict) else {}
+    # A repeated message must never switch to the only remaining active project.
+    session.current_run = detail.get("run_id") or run_id or ""
     return f"已请求停止当前运行{('：' + detail.get('run_id')) if detail.get('run_id') else ''}。"
 
 
@@ -242,6 +248,7 @@ async def _handle_ideate(text: str, session: ChatSession) -> str:
         data = service.create(direction)
     except SessionError as exc:
         return str(exc)
+    session.current_run = ""
     session.pending["ideation_session"] = data["session_id"]
     return (f"已启动文献调研 **{data['session_id']}**（方向：{direction}）。\n"
             "检索筛选完成后，请在网页左侧审核文献；之后自动精读、查重，再由你审核创新点。"

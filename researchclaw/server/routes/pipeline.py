@@ -469,30 +469,88 @@ def _job_status(job: dict[str, Any]) -> dict[str, Any]:
             "executor": "worker"}
 
 
+def _unique_stop_target() -> str:
+    """Consider live controllers too. A failed attempt can still be under diagnosis."""
+    from researchclaw.worker import campaign_supervisor as campaigns, jobs
+
+    targets = {job["run_id"] for job in _worker_jobs() if isinstance(job.get("run_id"), str)}
+    for path in Path("artifacts/campaigns").glob("cp-*/job.json"):
+        owner = path.parent
+        if (jobs.read_job(owner) or {}).get("state") not in (*campaigns.ACTIVE, "interrupted", "awaiting_balance"):
+            continue
+        try:
+            current = campaigns.status(owner).get("run_id")
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            raise HTTPException(409, "无法确定唯一的运行项目，请指定要停止的项目编号") from exc
+        if current:
+            targets.add(current)
+    if not targets:
+        raise HTTPException(404, "No pipeline is running")
+    if len(targets) != 1:
+        raise HTTPException(409, "有多个项目或委托，请指定要停止的项目编号")
+    return targets.pop()
+
+
+def _stop_worker_run(run_id: str | None) -> dict[str, str]:
+    """Stop exactly one project and its live owner, even between execution attempts."""
+    from researchclaw.worker import campaign_supervisor as campaigns, jobs
+
+    if run_id is None:
+        run_id = _unique_stop_target()
+    run_dir = _validated_run_dir(run_id)
+    job = jobs.read_job(run_dir)
+    if not job or job.get("run_id") != run_id or run_dir.is_symlink():
+        raise HTTPException(404, "未找到指定项目的任务")
+
+    delegated = False
+    if job.get("campaign_id"):
+        try:
+            owner = campaigns.path_for(run_dir.parent, job["campaign_id"])
+            view = campaigns.status(owner)
+            # During the first handoff job.json can be visible before the
+            # controller has recorded run_id. The reserved session still binds it.
+            attaching = (not view.get("run_id") and job.get("state") in jobs.ACTIVE_STATES
+                         and str(job.get("idempotency_key")).startswith(view["session_id"] + ":"))
+            if not job.get("paper_campaign") or (view.get("run_id") != run_id and not attaching):
+                raise HTTPException(409, "此项目不是委托当前执行的项目，请打开当前项目后再停止")
+            if view["state"] in (*campaigns.ACTIVE, "interrupted", "awaiting_balance"):
+                campaigns.cancel(owner)
+                delegated = jobs.cancel_requested(owner)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            raise HTTPException(409, "委托与项目的关联无法核实，未停止其他项目") from exc
+
+    # A queued task can be picked up while the browser is waiting for the
+    # response. Publish the marker and the current state in the same job lock.
+    with jobs._locked(run_dir):
+        current = jobs.read_job(run_dir) or {}
+        if (current.get("run_id") != run_id or current.get("campaign_id") != job.get("campaign_id")):
+            raise HTTPException(409, "项目归属已变化，请刷新后重试")
+        if current.get("state") in jobs.ACTIVE_STATES:
+            if not jobs.cancel_requested(run_dir):
+                jobs.request_cancel(run_dir)
+            state = "stopped" if current["state"] == "queued" else "stopping"
+            jobs._write(run_dir, {**current, "state": state, "reason": "用户已停止", "updated_at": jobs.now()})
+        elif not delegated:
+            raise HTTPException(404, "该项目没有运行中的任务")
+    return {"status": "stopping", "run_id": run_id}
+
+
 @router.post("/pipeline/stop")
 async def stop_pipeline(run_id: str | None = None) -> dict[str, str]:
-    """Stop the currently running pipeline."""
+    """Stop the selected pipeline. Unscoped requests require a unique target."""
     global _active_run, _run_task
 
     if _worker_mode(_get_app_state()["config"]):
-        from researchclaw.worker.jobs import request_cancel, update_job
-        targets = [job for job in _worker_jobs() if not run_id or job.get("run_id") == run_id]
-        if not targets:
-            raise HTTPException(status_code=404, detail="No pipeline is running")
-        for job in targets:
-            run_dir = _validated_run_dir(str(job["run_id"]))
-            request_cancel(run_dir)
-            if not update_job(run_dir, expect_state=("queued",), state="stopped", reason="用户已停止"):
-                update_job(run_dir, expect_state=("running",), state="stopping")
-        return {"status": "stopping"}
+        return _stop_worker_run(run_id)
 
-    if not _run_task or not _active_run:
+    if (not _run_task or not _active_run or _active_run.get("status") not in ("running", "stopping")
+            or (run_id is not None and run_id != _active_run.get("run_id"))):
         raise HTTPException(status_code=404, detail="No pipeline is running")
 
     if _run_cancel_event:
         _run_cancel_event.set()
     _active_run["status"] = "stopping"
-    return {"status": "stopping"}
+    return {"status": "stopping", "run_id": _active_run["run_id"]}
 
 
 @router.get("/pipeline/status")
