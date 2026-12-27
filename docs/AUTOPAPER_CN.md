@@ -58,6 +58,7 @@ docker compose exec -T worker python -m researchclaw.autopaper --verify "$CAMPAI
 
 - `survey_counts` 依次统计检索记录、有已核实全文的入选概览、精读记录与候选。论文数量不等于支持假设的证据数量。
 - `current_stage` 来自当前项目心跳，`last_completed_stage` 来自受校验的检查点。正在运行的阶段尚未完成。
+- 第 10 阶段可能持续较久。项目页、调研页和命令行读取相同的 `implementation` 字段。识别到本轮计划、数据卡与任务清单后，`phase` 依次反映代码骨架、方法实现、集成和整体验收，也可能回到返修或等待诊断。`merged` 统计当前合并的方法数，任务退回后会减少。所有方法合并后仍需通过整体验收。`active_tasks` 只统计正在执行的代码任务，验收期间可以为零。
 - `data` 显示本项目最近保存的数据清单计数。远端已接单、本地登记和预处理三个数量分开统计。远程工具可能复用已有产品。已登记的文件数不代表独立样本数。数据校验时会重新计算文件哈希。
 - `--verify` 只读核验终态凭据，找到替换、缺失或不匹配就报错，不调用模型或重新训练。成功返回表示该次记录一致。还要看返回的 `state`，停止项目也可能有完整的核验凭据。
 - 项目交付以 `state=completed` 且 `--verify` 通过为准。检查 `artifacts/<run_id>/deliverables/` 中的 `paper.tex`、`paper_zh.tex`、两份 PDF、参考文献、图表、`paper_manifest.json`、`verification_report.json` 及 `claim_check.json`。如内部评审仍有次要意见，查看 `project.delivery.open_minor_comments` 与阶段 16 的报告。
@@ -92,6 +93,7 @@ docker compose exec -T worker python -m researchclaw.autopaper --resume "$CAMPAI
 | 交接 | 项目下的 `ideation_origin.json`、`research_brief.json`、`ideation_evidence/` | 原始会话、版本和卡片决定唯一交接。已有编号可查，不可拿一个任意编号创建新项目。 |
 | 数据与设计 | `stage-09/data_plan*.json`、`protocol_reviews/`、`stage-09/experiment_spec.json` | 工具按能力校验。通过预审只允许获取数据与实测。研究方案确实不可执行时可从原文重新构思，最多三次转向。 |
 | 准备与实现 | `prep/dataset_card.json`、`stage-10/`、`experiment_tree/` | 先做准备脚本、数据来源和实际读取检查。实现失败不补虚构程序。正式成绩来自通过验收的精确代码版本。 |
+| 试跑准入 | `validation_reviews/`、`stage-10/experiment/.rc-validation/` | 试跑触发准入条件时保存原始报告与复核输入。只有能逐字核对具体实现缺陷的独立意见才能授权修复。 |
 | 实测与评审 | `.formal_runs/`、`research_loop/`、`scientific_stop.json` | 正式结果按项目登记路径判断。只读诊断不重训。已记录停止时，无论退出码如何都不得继续选优。 |
 | 故障与补证 | `failure_reviews/`、`recovery_history/`、`research_loop/response/` | 先区分技术故障、未决材料和科学停止。技术修复受次数限制。只读补证需有对应的独立审查意见，记录已冻结的测量和变更的证据。 |
 | 写作与交付 | `stage-16/paper_status.json`、`stage-22/paper_manifest.json`、`stage-23/` | 导师批准写作后按证据账本成稿。两种语言、图件、引用、主张和文件版本核验通过后交付。 |
@@ -99,6 +101,20 @@ docker compose exec -T worker python -m researchclaw.autopaper --resume "$CAMPAI
 技术失败和负结果分开。方案不可检验时允许重新设计。实测不显著、精度较低等情况不构成重训或另选样本的理由。独立评审使用新的模型上下文与绑定证据，本地部署仍是同一模型家族。数值核对、逐字引文和文件哈希不保证因果解释正确。
 
 `review_stopped` 表示审查决定结束，`scientific_stop` 表示正式实验触发登记条件，`awaiting_new_evidence` 表示已有材料不能支撑继续。若出现 `verification_failed`、`invalid_review` 或 `interrupted`，先核对原始记录，切勿修改检查点、手动补测量或新建副本掩盖失败。
+
+### 一次失败后系统如何继续
+
+1. 宿主校对委托归属、运行编号、起始阶段、失败摘要及最后一个成功检查点。用户取消、明确的审查拒绝和正式停止优先。另一项目或另一次尝试的记录不能用于回滚。
+2. 只有已全程委托的任务才会自动安排独立故障诊断。每次重排队之前写入 `recovery_history/<时间>/intent.json` 和原始作业。进程在归档中途退出时继续同一笔操作。旧摘要、代码分支、失败记录和既有批准均可追溯。
+3. 数据准备、代码骨架、各独立方法、接线与整体验收分别统计重复故障。控制器对同一处技术故障最多安排 3 次重排队，写作前和写作部分各最多 8 次。并行失败对每个相关步骤计次。单次执行内部的代码编辑和验收修复另有配置上限。每次重试仍须满足原来的门槛。
+4. 同一版本的失败方法只接受绑定当前任务状态、分支和诊断的授权。已审查的合并中断后，宿主核对原提交再恢复。允许不同方法并行实现，涉及整个工作区的修复须等对应方法全部合并。
+5. 数据清单很大时，模型看到的是分组、字段和样例，实际沙箱仍拿到完整的只读规格。留存原文、实验计划和证据编号。需要逐条确认但材料无法完整呈现时，系统保留缺口。
+
+### 指标与停止条件
+
+对于已登记结果契约的项目，唯一正式结果入口是工作区根目录的 `results.json`。每个 `result_key` 对应原计划的检查位置。宿主还会识别误写到 `outputs/results.json` 或重复套用 `checks` 层的明确停止记录。放错位置的成功值不能用于通过验收。
+
+小规模试跑中发生准入失败时，独立复核会区分实现错误和材料不足。审查过程中断要沿用原报告。获准修复后，宿主先检查所指文件的代码结构是否变化，再重跑检查并复核原条件。正式运行前再次核对方法断言、试跑输出、数据回执及修复意见。旧版缺少相应凭据的登记任务不能沿用旧批准直接开跑。正式实验一旦触发预设停止条件，就保留原始结果和停止凭据。假设不成立也能成为有效科研结果，前提是数据和实验均通过原有要求。
 
 ## 支持边界和成本
 
@@ -123,5 +139,7 @@ python -m pytest -q tests/test_campaign_lifecycle.py tests/test_campaign_supervi
   tests/test_worker_durability.py tests/test_submission_recovery.py \
   tests/test_cross_domain_contracts.py tests/test_evidence_followup.py
 python -m pytest -q tests/test_campaign_runtime.py tests/test_formal_receipts.py
+python -m pytest -q tests/test_worker_requeue.py tests/test_tower.py tests/test_prompt_inventory.py \
+  tests/test_validation_review.py tests/test_implementation_progress.py
 node --test frontend-legacy/tests/*.test.cjs
 ```
