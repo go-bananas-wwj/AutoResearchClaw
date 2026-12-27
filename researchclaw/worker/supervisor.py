@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from researchclaw.pipeline.result_checks import scientific_stop
-from researchclaw.worker import jobs
+from researchclaw.worker import formal_watch, jobs
 
 logger = logging.getLogger(__name__)
 
@@ -88,23 +88,29 @@ class Supervisor:
             jobs.append_event(run_dir, "child_exit", code=code, state=(job or {}).get("state"))
             exits[run_id] = f"执行进程意外退出（exit {code}）"
 
-        queued: list[tuple[str, Path, dict[str, Any]]] = []
+        queued: list[tuple[str, Path, dict[str, Any], str | None]] = []
         inherited = 0
         for run_dir in self._run_dirs():
             try:
                 inherited += self._scan_project(run_dir, queued, exits)
             except OSError as exc:
+                inherited += 1  # A failed inspection is not proof of a vacant slot.
                 logger.error("Cannot inspect %s (%s)", run_dir.name, type(exc).__name__)
 
         now = datetime.now(timezone.utc)
-        for _, run_dir, job in sorted(queued, key=lambda item: item[0]):
-            if len(self.children) + inherited >= self.max_concurrent:
-                break
+        # A detached job already consumes a slot during backoff. Rejoining it
+        # transfers that reservation to the new owner, without counting it twice.
+        allocated = len(self.children) + inherited
+        for _, run_dir, job, reserved in sorted(queued, key=lambda item: (not item[3], item[0])):
+            if allocated - int(bool(reserved)) >= self.max_concurrent:
+                continue
             not_before = job.get("not_before")
             if not_before and datetime.fromisoformat(not_before) > now:
                 continue
             try:
-                self._launch(run_dir)
+                self._launch(run_dir, reserved)
+                if not reserved and run_dir.name in self.children:
+                    allocated += 1
             except OSError as exc:
                 logger.error("Cannot launch %s (%s)", run_dir.name, type(exc).__name__)
 
@@ -119,19 +125,33 @@ class Supervisor:
             state = (jobs.read_job(run_dir) or {}).get("state")
         if run_dir.name in self.children:
             return 0
-        if state in ("running", "stopping"):
+        reserved = None
+        work = run_dir / ".formal_runs"
+        if state in ("running", "stopping") or work.is_symlink() or any(work.glob("*.state.json")):
             with _execution_lease(run_dir) as lease:
                 if lease is None:
                     return 1
                 latest = jobs.read_job(run_dir) or {}
+                occupied = formal_watch.reservations(run_dir, latest)
+                if occupied:
+                    if latest.get("run_id") != run_dir.name:
+                        return len(occupied)
+                    if jobs.cancel_requested(run_dir) or latest.get("state") in ("stopping", "stopped"):
+                        if latest.get("state") != "stopping":
+                            jobs.update_job(run_dir, expect_state=(latest.get("state"),), state="stopping",
+                                            pid=None, reason="正在核对正式实验是否已停止")
+                        return len(occupied)
+                    if len(occupied) != 1 or not occupied[0]:
+                        return len(occupied)
+                    reserved = occupied[0]
                 if latest.get("state") in ("running", "stopping"):
                     reason = exits.get(run_dir.name, "执行进程已不存在（worker 重启或进程被终止）")
                     try:
                         jobs.validate_schedule(run_dir, latest)
-                        self._interrupted(run_dir, latest, reason)
+                        self._interrupted(run_dir, latest, reason, reserved)
                     except ValueError as exc:
                         jobs.suspend_invalid(run_dir, latest, str(exc))
-                        return 0
+                        return len(occupied)
             job = jobs.read_job(run_dir) or {}
             state = job.get("state")
         if state == "queued":
@@ -139,15 +159,21 @@ class Supervisor:
                 jobs.validate_schedule(run_dir, job)
             except ValueError as exc:
                 jobs.suspend_invalid(run_dir, job, str(exc))
-                return 0
-            queued.append((job.get("queued_at", ""), run_dir, job))
-        return 0
+                return int(bool(reserved))
+            queued.append((job.get("queued_at", ""), run_dir, job, reserved))
+        return int(bool(reserved))
 
     # -------------------------------------------------------------- actions
-    def _launch(self, run_dir: Path) -> None:
+    def _launch(self, run_dir: Path, reserved: str | None = None) -> None:
         with _execution_lease(run_dir) as lease:
             if lease is None:
                 return
+            if reserved:
+                current = jobs.read_job(run_dir) or {}
+                if (current.get("run_id") != run_dir.name or jobs.cancel_requested(run_dir)
+                        or _campaign_stopped(run_dir, current)
+                        or not formal_watch.matches_resume(run_dir, reserved, current.get("from_stage"))):
+                    return
             if (run_dir/"formal_recovery_hold.json").is_file():
                 jobs.update_job(run_dir, expect_state=("queued",),state="failed",pid=None,
                                 reason="正式运行记录无法核验，未重新执行",finished_at=jobs.now())
@@ -169,7 +195,7 @@ class Supervisor:
         jobs.append_event(run_dir, "launch", pid=proc.pid, from_stage=job.get("from_stage"))
         logger.info("launched %s (pid %s)", run_dir.name, proc.pid)
 
-    def _interrupted(self, run_dir: Path, job: dict[str, Any], reason: str) -> None:
+    def _interrupted(self, run_dir: Path, job: dict[str, Any], reason: str, reserved: str | None = None) -> None:
         from researchclaw.pipeline.stages import Stage
 
         if (run_dir/"formal_recovery_hold.json").is_file():
@@ -181,6 +207,8 @@ class Supervisor:
                             reason="正式结果已记录科学停止，不再恢复", finished_at=jobs.now())
             return
         if job.get("state") == "stopping" or jobs.cancel_requested(run_dir):
+            if reserved:
+                return  # Cancellation raced the last inspection. Reconcile before acknowledging.
             jobs.update_job(run_dir, state="stopped", pid=None, reason="用户已停止")
             jobs.clear_cancel(run_dir)
             return
@@ -192,6 +220,8 @@ class Supervisor:
         next_stage = job.get("from_stage") if initializing else (
             jobs.next_stage_from_checkpoint(run_dir, first=job.get("from_stage") or 1, last=job.get("to_stage"))
             or job.get("from_stage"))
+        if reserved and (initializing or not formal_watch.matches_resume(run_dir, reserved, next_stage)):
+            return
         end = int(job.get("to_stage") or max(Stage))
         if not initializing and next_stage and next_stage > end:
             self._finish_checkpoint(run_dir, job, end)

@@ -47,6 +47,9 @@ if __name__=="__main__":
     values=np.load(path,allow_pickle=False)
     result=float(measure(values))
     validation=os.getenv("RC_VALIDATION")=="1"
+    if not validation and Path("fixture_change.py").is_file():
+        import time
+        time.sleep(3)
     assert not os.environ.get("HF_TOKEN")
     assert not os.access(path,os.W_OK)
     Path("data_manifest.json").write_text(json.dumps([{{"id":key,"path":str(path)}}]))
@@ -76,7 +79,7 @@ print("RC_METHOD_CHECKS_OK")
 
 def _advisor(run, stage, config, llm, **kwargs):
     # Supply only a fixture plan, source changes and the review decision. Exit
-    # the first *test* worker after the real round result and before outcome save.
+    # the first *test* worker during the real round or just after its result.
     from researchclaw.research_loop.round import Round
 
     brief = read_json(run / "research_brief.json")
@@ -111,6 +114,7 @@ def _advisor(run, stage, config, llm, **kwargs):
         plan_text=execution,
         final_round=True,
     )
+    save_state(run, status="running", round=1)
     base = current.base(None)
     ready = current.dir / "verified_first_result.json"
     if not ready.is_file():
@@ -129,13 +133,28 @@ def _advisor(run, stage, config, llm, **kwargs):
     invoke = current._formal
 
     def perform(node):
+        if not ready.exists() and (Path.cwd() / "window").read_text() == "started":
+            from researchclaw.experiment import formal
+
+            def disconnect(sandbox, staging, state_path, state, poll):
+                assert formal._inspect(state["name"])[1] == "running"
+                write_json(ready, {"node": node, "container_id": state["id"]})
+                raise SystemExit(74)
+
+            with pytest.MonkeyPatch.context() as fault:
+                fault.setattr(formal, "_harvest", disconnect)
+                return invoke(node)
         result = invoke(node)
         assert not result[1], result[1]
         receipt = run / ".formal_runs" / f"{run.name[-6:]}-{node}.finished.json"
         if not ready.exists():
             write_json(ready, {"node": node, "receipt": read_json(receipt)})
             raise SystemExit(73)
-        assert read_json(ready) == {"node": node, "receipt": read_json(receipt)}
+        before = read_json(ready)
+        if "container_id" in before:
+            assert read_json(receipt)["record"]["id"] == before["container_id"]
+        else:
+            assert before == {"node": node, "receipt": read_json(receipt)}
         return result
 
     current._formal = perform
@@ -209,7 +228,8 @@ def _available():
     )
 
 
-def test_real_process_docker_and_bilingual_delivery(monkeypatch):
+@pytest.mark.parametrize("window", ["started", "harvested"])
+def test_real_process_docker_and_bilingual_delivery(monkeypatch, window):
     if not _available():
         pytest.skip("requires local experiment and LaTeX Docker images")
     import pymupdf
@@ -218,6 +238,7 @@ def test_real_process_docker_and_bilingual_delivery(monkeypatch):
     with tempfile.TemporaryDirectory(dir=base, prefix=".rc-runtime-") as work:
         with monkeypatch.context() as patch:
             root = Path(work).resolve()
+            (root / "window").write_text(window)
             patch.chdir(root)
             patch.setattr(supervisor, "_default_spawn", partial(_spawn, "worker"))
             data = root / "data"
