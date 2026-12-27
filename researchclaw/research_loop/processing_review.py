@@ -193,7 +193,8 @@ def queue_changed_evidence(root, job, config, *, client_factory=None):
     stage = summary.get("final_stage")
     after = read_json(root / "research_loop/response/after.json", {})
     if (stage not in (13,16) or summary.get("final_status")!="failed" or after.get("verdict")!="revise"
-            or jobs.read_job(root)!=job or review_state.disposition(root,stage)):
+            or jobs.read_job(root)!=job or review_state.disposition(root,stage)
+            or not review_state.current_failure(root, job, summary)):
         return False
     best = _tree(root, config).best()
     if not best:
@@ -213,7 +214,7 @@ def queue_changed_evidence(root, job, config, *, client_factory=None):
         return False
     with jobs._locked(root):
         if (jobs.read_job(root) != job or jobs.cancel_requested(root) or review_state.disposition(root,stage)
-                or read_json(root/"pipeline_summary.json")!=summary
+                or read_json(root/"pipeline_summary.json")!=summary or not review_state.current_failure(root, job, summary)
                 or read_json(root/"research_loop/response/after.json")!=after
                 or _tree(root,config).best()!=best or _current_proof(root,best)!=proof):
             return False

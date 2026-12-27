@@ -55,7 +55,7 @@ def observed_interfaces(run_dir, folder):
 def failure_material(run_dir, job):
     summary = read_json(run_dir / "pipeline_summary.json", {})
     stage = summary.get("final_stage")
-    if not isinstance(stage, int) or not 9 <= stage <= 23:
+    if not review_state.current_failure(run_dir, job, summary):
         raise ValueError("缺少可信失败阶段")
     folder = run_dir / f"stage-{stage:02}"
     items = {"job": clean(job.get("reason", ""), 6000)}
@@ -227,7 +227,8 @@ def recover(run_dir, original, decision):
                 or not job.get("materialized") or job.get("protocol_veto")):
             return False
         summary = read_json(run_dir / "pipeline_summary.json", {})
-        if (summary.get("final_stage") != stage or (summary.get("final_status") != "failed" and not schema_pause(run_dir, job))
+        if (not review_state.current_failure(run_dir, job, summary)
+                or summary.get("final_stage") != stage or (summary.get("final_status") != "failed" and not schema_pause(run_dir, job))
                 or stage not in range(9, 24)):
             return False
         prior = job.get("campaign_repairs", [])
@@ -392,6 +393,8 @@ def _watch(run_dir, poll, max_redesigns, campaign_dir, path, state, own):
         gate = review_state.disposition(run_dir,summary.get("final_stage"))
         if gate in review_state.HOLD or gate == "scientific_stop":
             return run_dir,gate
+        if not review_state.current_failure(run_dir, job, summary):
+            return run_dir, "invalid_review"
         config = load_job_config(job)
         if job.get("replication_hash") and (summary.get("final_stage") in (12, 13)
                 or read_json(run_dir / "research_loop/preflight/receipt.json", {}).get("verdict") == "stop"):

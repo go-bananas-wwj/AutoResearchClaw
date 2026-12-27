@@ -606,3 +606,52 @@ def test_incomplete_diagnostic_skips_supplement_assessment_until_repair(tmp_path
     monkeypatch.setattr(campaign,"time",SimpleNamespace(sleep=tick))
     assert campaign.watch(root)==(root,"stopped")
     assert calls==["failed"] and jobs.read_job(root)["from_stage"]==stage
+
+
+@pytest.mark.parametrize("fault", ["job", "summary", "from", "ahead", "behind", "foreign", "decision", "status"])
+def test_wrong_failure_cannot_reopen_or_pay_for_review(tmp_path, monkeypatch, fault):
+    root = tmp_path / ROOT
+    job = failed_run(root, stage=10, from_stage=9)
+    summary = dict(run_id=root.name, final_stage=10, final_status="failed", from_stage=9)
+    decision = dict(run_id=root.name, stage_id="10-code_generation", status="failed")
+    checkpoint = dict(run_id=root.name, last_completed_stage=9)
+    if fault == "job":
+        job = jobs.update_job(root, run_id="foreign")
+    elif fault == "summary":
+        summary["run_id"] = "foreign"
+    elif fault == "from":
+        summary["from_stage"] = 10
+    elif fault == "ahead":
+        checkpoint["last_completed_stage"] = 15
+    elif fault == "behind":
+        checkpoint["last_completed_stage"] = 8
+    elif fault == "foreign":
+        checkpoint["run_id"] = "foreign"
+    elif fault == "decision":
+        decision["run_id"] = "foreign"
+    elif fault == "status":
+        decision["status"] = "done"
+    write_json(root / "pipeline_summary.json", summary)
+    write_json(root / "stage-10/decision.json", decision)
+    write_json(root / "checkpoint.json", checkpoint)
+    monkeypatch.setattr(campaign, "diagnose", lambda **kw: pytest.fail("foreign failure diagnosed"))
+    assert campaign.watch(root) == (root, "invalid_review")
+    assert not campaign.recover(root, job, {"stage": 10, "action": "repair", "input_hash": "test"})
+    assert not (root / "recovery_history").exists()
+    with pytest.raises(ValueError, match="可信失败阶段"):
+        campaign.failure_material(root, job)
+    assert jobs.read_job(root) == job and read_json(root / "stage-10/decision.json") == decision
+
+
+@pytest.mark.parametrize("state", ["queued", "running", "failed"])
+def test_late_protocol_stop_cannot_be_erased_by_an_earlier_checkpoint(tmp_path, monkeypatch, state):
+    root = tmp_path / ROOT
+    job = failed_run(root, stage=10, state=state, from_stage=10)
+    write_json(root / "checkpoint.json", {"run_id": root.name, "last_completed_stage": 9})
+    marker = root / "stage-16/protocol_check.json"
+    write_json(marker, {"verdict": "stop"})
+    supervisor.Supervisor(tmp_path, spawn=lambda _: pytest.fail("stop bypassed")).scan_once()
+    assert jobs.read_job(root)["state"] == "failed"
+    assert not campaign.recover(root, job, {"action": "repair", "stage": 10, "input_hash": "fake"})
+    assert campaign.watch(root) == (root, "review_stopped")
+    assert read_json(marker)["verdict"] == "stop" and not (root / "recovery_history").exists()

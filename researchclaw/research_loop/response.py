@@ -157,8 +157,9 @@ def queue_response(root, job, decision):
             return False
         summary = read_json(root / "pipeline_summary.json", {})
         stage = summary.get("final_stage")
-        from researchclaw.worker.review_state import disposition
-        if stage not in (13, 16) or summary.get("final_status") != "failed" or disposition(root,stage):
+        from researchclaw.worker.review_state import current_failure, disposition
+        if (stage not in (13, 16) or summary.get("final_status") != "failed" or disposition(root,stage)
+                or not current_failure(root, job, summary)):
             return False
         if stage == 16 and state(root).get("status") != "write":
             return False

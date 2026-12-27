@@ -39,7 +39,10 @@ def resume_if_available(root: Path, job: dict, config) -> bool:
             or job.get("to_stage") or job.get("account_restored_at") or jobs.cancel_requested(root)
             or scientific_stop(root)):
         return False
-    stage = read_json(root / "pipeline_summary.json", {}).get("final_stage")
+    summary = read_json(root / "pipeline_summary.json", {})
+    if not review_state.current_failure(root, job, summary):
+        return False
+    stage = summary.get("final_stage")
     if review_state.disposition(root,stage) not in ("","diagnostic_repair") or not balance_available(config):
         return False
     with jobs._locked(root):
@@ -47,7 +50,7 @@ def resume_if_available(root: Path, job: dict, config) -> bool:
         stage = summary.get("final_stage")
         if (jobs.read_job(root) != job or jobs.cancel_requested(root) or scientific_stop(root)
                 or review_state.disposition(root,stage) not in ("","diagnostic_repair")
-                or summary.get("final_status") != "failed"
+                or not review_state.current_failure(root, job, summary) or summary.get("final_status") != "failed"
                 or type(stage) is not int or not 9 <= stage <= 23):
             return False
         history = jobs.archive_resume_outputs(root, stage)

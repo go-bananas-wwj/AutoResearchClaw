@@ -12,14 +12,47 @@ from researchclaw.research_loop.common import read_json
 HOLD = ("review_stopped", "awaiting_new_evidence", "invalid_review")
 
 
+def current_failure(root: Path, job: dict, summary: dict) -> bool:
+    """An old or foreign failure cannot authorize a model call, rollback or new experiment."""
+    from researchclaw.worker import jobs
+
+    if (not isinstance(summary, dict) or not isinstance(job, dict) or root.is_symlink()
+            or (root / "pipeline_summary.json").is_symlink()):
+        return False
+    stage = summary.get("final_stage")
+    if type(stage) is not int or not 9 <= stage <= 23:
+        return False
+    first = job.get("from_stage") or summary.get("from_stage") or 1
+    if (type(first) is not int or not 1 <= first <= stage or summary.get("from_stage", first) != first
+            or summary.get("run_id", root.name) != root.name or job.get("run_id", root.name) != root.name):
+        return False
+    try:
+        jobs.validate_schedule(root, job)
+        expected = jobs.next_stage_from_checkpoint(root, first=first, last=job.get("to_stage"))
+    except ValueError:
+        return False
+    if expected is not None and expected != stage:
+        return False
+    decision = root / f"stage-{stage:02d}/decision.json"
+    if decision.parent.is_symlink() or decision.is_symlink():
+        return False
+    if decision.exists():
+        row = read_json(decision)
+        if not isinstance(row, dict) or row.get("run_id", root.name) != root.name:
+            return False
+        if "stage_id" in row and str(row["stage_id"]).split("-", 1)[0] != str(stage).zfill(2):
+            return False
+        if "status" in row and row["status"] != summary.get("final_status"):
+            return False
+    return True
+
+
 def disposition(root: Path, stage: int | None) -> str:
     """No LLM or network. Repeat under the job lock before any requeue."""
     if scientific_stop(root):
         return "scientific_stop"
     if (root / "formal_recovery_hold.json").is_file():
         return "awaiting_new_evidence"
-    if type(stage) is not int or stage < 13:
-        return ""
     loop = root / "research_loop"
     for path, key, stops in (
         (root / "stage-16/protocol_check.json", "verdict", ("stop",)),
@@ -27,10 +60,12 @@ def disposition(root: Path, stage: int | None) -> str:
         (loop / "response/after.json", "verdict", ("stop",)),
         (loop / "response/review.json", "decision", ("stop", "pivot")),
     ):
+        if path.is_symlink():
+            return "invalid_review"
         if not path.exists():
             continue
         row = read_json(path)
-        if not isinstance(row, dict) or not isinstance(row.get(key), str) or path.is_symlink():
+        if not isinstance(row, dict) or not isinstance(row.get(key), str):
             return "invalid_review"
         if row[key] in stops:
             return "review_stopped"

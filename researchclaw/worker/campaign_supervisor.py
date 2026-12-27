@@ -383,51 +383,84 @@ class CampaignSupervisor:
         for cid, child in list(self.children.items()):
             if child.poll() is not None:
                 del self.children[cid]
-        for path in sorted(self.root.glob("cp-*/job.json")):
-            directory = path.parent
-            if (directory.name in self.children or not ID.fullmatch(directory.name) or directory.is_symlink()
-                    or self.root.is_symlink() or path.is_symlink()):
-                continue
+        if not self.root.is_dir() or self.root.is_symlink():
+            return
+        # Serialize slot accounting across supervisor replacements. An orphan's
+        # inherited owner lease counts even if its ID sorts after the new queue.
+        with (self.root / ".dispatch.lock").open("a") as dispatch:
+            try:
+                fcntl.flock(dispatch, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            pending = []
+            occupied = len(self.children)
+            for path in sorted(self.root.glob("cp-*/job.json")):
+                directory = path.parent
+                if (directory.name in self.children or not ID.fullmatch(directory.name) or directory.is_symlink()
+                        or path.is_symlink() or (directory / ".owner.lock").is_symlink()):
+                    continue
+                status = self._inspect(directory)
+                if status == "busy":
+                    occupied += 1
+                elif status == "ready":
+                    pending.append(directory)
+            for directory in pending:
+                if occupied >= self.maximum:
+                    break
+                if self._inspect(directory, launch=True) == "busy":
+                    occupied += 1
+
+    def _inspect(self, directory, launch=False):
+        state = None
+        try:
             record = jobs.read_job(directory)
             if not record or record.get("state") not in ACTIVE:
-                continue
+                return
             with (directory / ".owner.lock").open("a") as lease:
                 try:
                     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    continue
+                    return "busy"
                 state = jobs.read_job(directory)
                 if not state or state.get("state") not in ACTIVE:
-                    continue
-                try:
-                    _verified(directory)
-                    jobs.validate_schedule(directory, state, campaign=True)
-                except ValueError as exc:
-                    jobs.suspend_invalid(directory, state, str(exc))
-                    continue
+                    return
+                _verified(directory)
+                jobs.validate_schedule(directory, state, campaign=True)
                 if jobs.cancel_requested(directory):
                     cancel(directory)
                     jobs.update_job(directory,state="stopped",finished_at=jobs.now(),pid=None)
-                    continue
+                    return
                 if state["state"] == "running":
                     count = state.get("auto_resumes",0)
                     if count >= self.limit:
                         jobs.update_job(directory,state="interrupted",pid=None,reason="监管进程中断次数达到上限")
-                        continue
+                        return
                     jobs.update_job(directory,state="queued",auto_resumes=count+1,pid=None,
                                     not_before=time.time()+min(600,self.backoff*2**count))
                     jobs.append_event(directory,"campaign_recovered",attempt=count+1)
-                    continue
-                if len(self.children) >= self.maximum or state.get("not_before",0) > time.time():
-                    continue
-                jobs.update_job(directory,state="running",attempts=state.get("attempts",0)+1,started_at=jobs.now())
-                try:
-                    proc = self.spawn(directory,lease.fileno())
-                except OSError:
-                    LOG.warning("Could not spawn campaign %s",directory.name)
-                    continue
+                    return
+                if state.get("not_before",0) > time.time():
+                    return
+                if not launch:
+                    return "ready"
+                if not jobs.update_job(directory,expect_state=("queued",),state="running",
+                                       attempts=state.get("attempts",0)+1,started_at=jobs.now()):
+                    return
+                proc = self.spawn(directory,lease.fileno())
                 self.children[directory.name] = proc
                 jobs.update_job(directory,expect_state=("running",),pid=proc.pid)
+                return "busy"
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            if state:
+                from researchclaw.pipeline.activity import clean
+                try:
+                    jobs.suspend_invalid(directory, state, clean(exc, 400))
+                except OSError:
+                    LOG.warning("Cannot quarantine campaign %s", directory.name)
+        except OSError:
+            LOG.warning("Cannot inspect or launch campaign %s", directory.name)
+            if directory.name in self.children:
+                return "busy"
 
 
 if __name__ == "__main__":

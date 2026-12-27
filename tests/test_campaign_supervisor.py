@@ -352,3 +352,35 @@ def test_summary_counts_requests_not_redirects_or_inherited_calls(tmp_path,monke
     assert report["usage"]["project_count"]==2 and report["usage"]["usage_records"]==4
     assert report["usage"]["input_tokens"]==120 and report["usage"]["reserved_usd"]==pytest.approx(0.006)
     assert "direction" not in str(report)
+
+
+def _ordered_pair(tmp_path):
+    for index in (1, 2):
+        cs.submit(tmp_path, "cfg.yaml", "amended direction", delegated=True, request_id=f"slot-{index}")
+    return sorted((tmp_path / "campaigns").glob("cp-*"))
+
+
+def test_later_live_lease_reserves_capacity_across_supervisor_replacement(tmp_path):
+    waiting, live = _ordered_pair(tmp_path)
+    jobs.update_job(live, state="running")
+    supervisor = cs.CampaignSupervisor(tmp_path, max_concurrent=1, spawn=lambda *a: pytest.fail("oversubscribed"))
+    with (live / ".owner.lock").open("a") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        supervisor.scan_once()
+    assert jobs.read_job(waiting)["state"] == "queued" and jobs.read_job(live)["state"] == "running"
+
+
+def test_unrelated_cancellation_is_quarantined_without_blocking_next_controller(tmp_path):
+    bad, good = _ordered_pair(tmp_path)
+    other = tmp_path / "rc-20260101-000000-abcd"
+    jobs.write_job(other, {"campaign_id": good.name, "state": "running", "paper_campaign": True})
+    (bad / "watch.json").write_text(json.dumps({"run_id": other.name}))
+    jobs.request_cancel(bad)
+    launched = []
+    def spawn(path, fd):
+        launched.append(path)
+        return SimpleNamespace(pid=99)
+    cs.CampaignSupervisor(tmp_path, spawn=spawn).scan_once()
+    assert launched == [good]
+    assert jobs.read_job(bad)["invalid_record"]
+    assert not jobs.cancel_requested(other)

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from researchclaw.pipeline.result_checks import scientific_stop
-from researchclaw.worker import formal_watch, jobs
+from researchclaw.worker import formal_watch, jobs, review_state
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +58,17 @@ def _campaign_stopped(run_dir: Path, job: dict[str, Any]) -> bool:
     cid = job.get("campaign_id")
     return bool(job.get("paper_campaign") and isinstance(cid, str) and re.fullmatch(r"cp-[0-9a-f]{20}", cid)
                 and jobs.cancel_requested(run_dir.parent / "campaigns" / cid))
+
+
+def _review_blocked(root, job):
+    if not job.get("paper_campaign"):
+        return False
+    gate = review_state.disposition(root, job.get("from_stage"))
+    if gate in review_state.HOLD or gate == "scientific_stop":
+        jobs.update_job(root, expect_state=(job["state"],), state="failed", finished_at=jobs.now(),
+                        pid=None, reason=f"独立审查未放行，保留原证据并停止执行（{gate}）")
+        return True
+    return False
 
 
 class Supervisor:
@@ -185,6 +196,9 @@ class Supervisor:
             if jobs.cancel_requested(run_dir) or _campaign_stopped(run_dir, jobs.read_job(run_dir) or {}):
                 jobs.update_job(run_dir, expect_state=("queued",), state="stopped", pid=None, reason="用户已停止")
                 return
+            current = jobs.read_job(run_dir) or {}
+            if current.get("state") != "queued" or _review_blocked(run_dir, current):
+                return
             job = jobs.update_job(run_dir, expect_state=("queued",), state="running",
                                   boot_id=self.boot_id, started_at=jobs.now())
             if job is None:
@@ -211,6 +225,8 @@ class Supervisor:
                 return  # Cancellation raced the last inspection. Reconcile before acknowledging.
             jobs.update_job(run_dir, state="stopped", pid=None, reason="用户已停止")
             jobs.clear_cancel(run_dir)
+            return
+        if _review_blocked(run_dir, job):
             return
         resumes = int(job.get("auto_resumes") or 0)
         # Only child.on_start can confirm the brief, evidence and cost log
