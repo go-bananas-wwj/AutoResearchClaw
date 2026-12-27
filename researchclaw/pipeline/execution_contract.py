@@ -807,6 +807,18 @@ def accept_formal_result(result: Any, project: Path, *, config: Any, run_dir: Pa
             if report:
                 source, raw, structured = report
                 if reason:
+                    from researchclaw.research_loop.common import read_json
+                    from researchclaw.pipeline.experiment_prep import prepared_root
+                    approved = read_json(accepted_dir / "execution_acceptance.json", {})
+                    try:
+                        if "trial_inputs" in approved:
+                            _verify_trial_inputs(approved, plan)
+                        if ("data_manifest_hashes" in approved and
+                                approved["data_manifest_hashes"] != _manifest_hashes(plan, prepared_root(config, run_dir))):
+                            raise ValueError("清单漂移")
+                    except (ValueError, OSError, TypeError, KeyError, RuntimeError):
+                        structured = None
+                        reason = "原输入或清单在正式执行期间已变化，保留停止报告等待复核"
                     if structured is None:
                         # Preserve ambiguous bytes without treating them as a verified formal conclusion.
                         checksum = hashlib.sha256(raw).hexdigest()
@@ -928,7 +940,8 @@ def collect_data_receipts(project: Path, plan: dict, prepared_root: str | Path |
                                      if e.get("path") and e.get("dataset_id") == did})
         for entry in entries:
             raw = str(entry["path"])
-            path = (project / raw).resolve()
+            source = (project / raw).absolute()
+            path = source.resolve()
             registered = registered_files.get(path)
             if registered is None:
                 if kind == "local":
@@ -945,7 +958,11 @@ def collect_data_receipts(project: Path, plan: dict, prepared_root: str | Path |
             sha = sha256_file(path)
             if registered is not None and sha != registered.get("sha256"):
                 raise ValueError("真实数据文件哈希与宿主清单不符：" + raw)
+            external = kind == "local" or registered is not None
+            if external and source.resolve() != path:
+                raise ValueError("读取期间实际输入路径已变化")
             receipts.append({"id": did, "kind": kind, "path": raw, "bytes": path.stat().st_size,
+                             **({"host_path": str(source), "resolved_path": str(path)} if external else {}),
                              "sha256": sha, **({"manifest_entry": registered["id"]} if registered else {})})
     return receipts
 
@@ -957,6 +974,34 @@ def _manifest_hashes(plan: dict, prepared: Path | None) -> dict[str, str]:
         roots.add(prepared)
     return {str(root): sha256_file(root / "data_manifest.json")
             for root in roots if (root / "data_manifest.json").is_file()}
+
+
+def _trial_inputs(receipts):
+    """Pin host files only. A later full run may legitimately read additional observations."""
+    return [{key: row[key] for key in ("id", "host_path", "resolved_path", "bytes", "sha256")}
+            for row in receipts if row.get("kind") == "local" or "host_path" in row]
+
+
+def _verify_trial_inputs(acceptance, plan, *, verified=None):
+    from researchclaw.data_acquisition.download import sha256_file
+    inputs = acceptance.get("trial_inputs")
+    if inputs is None and not plan.get("result_contract"):
+        return  # Legacy projects without registered eligibility checks.
+    required = {row["id"] for row in plan.get("execution", {}).get("datasets", []) if row["kind"] == "local"}
+    if (not isinstance(inputs, list) or acceptance.get("trial_inputs_hash") != digest(inputs)
+            or not required.issubset({row["id"] for row in inputs})):
+        raise ValueError("未核实试跑实际读取的本地输入")
+    known = dict(verified or {})
+    for row in inputs:
+        original, target = Path(row["host_path"]), Path(row["resolved_path"])
+        if (not original.is_absolute() or not target.is_absolute()
+                or original.resolve(strict=True) != target or not target.is_file()
+                or target.stat().st_size != row["bytes"]):
+            raise ValueError("试跑时读取的文件或解析目标已改变")
+        if target not in known:
+            known[target] = sha256_file(target)
+        if original.resolve(strict=True) != target or known[target] != row["sha256"]:
+            raise ValueError("试跑时读取的文件内容发生变化")
 
 
 def verify_formal_inputs(root: Path, config, plan: dict, accepted: Path, *, node=None) -> str | None:
@@ -986,6 +1031,7 @@ def verify_formal_inputs(root: Path, config, plan: dict, accepted: Path, *, node
         hashes = _manifest_hashes(plan, prepared_root(config, root))
         if hashes != receipt.get("data_manifest_hashes"):
             raise ValueError("输入清单版本已改变")
+        verified = {}
         for path in hashes:
             base = Path(path)
             if base.is_symlink() or (base / "data_manifest.json").is_symlink():
@@ -993,10 +1039,12 @@ def verify_formal_inputs(root: Path, config, plan: dict, accepted: Path, *, node
             manifest = Manifest(base)
             for entry in manifest.data["entries"]:
                 if entry.get("path"):
-                    manifest_file(base, manifest.root, entry["path"])
+                    location = manifest_file(base, manifest.root, entry["path"])
+                    verified[location] = entry["sha256"]
             if not manifest.verify()["ok"]:
                 raise ValueError("已登记文件缺失或哈希变化")
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        _verify_trial_inputs(receipt, plan, verified=verified)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
         reason = f"正式执行前无法确认原始节点或数据：{exc}"
         marker = root / "formal_recovery_hold.json"
         if not marker.exists():
@@ -1022,8 +1070,9 @@ def formal_data_failure(project: Path, plan: dict, config: Any, run_dir: Path,
         if (acceptance.get("node") != node or acceptance.get("plan_hash") != record["plan_hash"]
                 or acceptance.get("data_manifest_hashes", hashes) != hashes):
             raise ValueError("正式运行节点、计划或数据清单与验收时不一致")
+        _verify_trial_inputs(acceptance, plan)
         record.update(receipts=collect_data_receipts(project, plan, prepared), data_manifest_hashes=hashes, ok=True)
-    except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         record["error"] = f"正式运行数据验收失败：{exc}"
     write_json(output_dir / "formal_data_receipts.json", record)
     return record.get("error", "")
@@ -1421,6 +1470,9 @@ def accept_final_code(files: dict[str, str], plan: dict, config: Any, run_dir: P
              run_dir=run_dir, phase="validation", status="failed")
         raise ExecutionContractError("方法实现未通过验收：" + "; ".join(map(str, audit["issues"])))
     validation = {}
+    host_inputs = _trial_inputs(json.loads((out / "data_receipts.json").read_text())
+                                if (out / "data_receipts.json").is_file() else [])
+    validation.update(trial_inputs=host_inputs, trial_inputs_hash=digest(host_inputs))
     if plan.get("result_contract"):
         validation["validation_hashes"] = _validation_hashes(exp_dir, plan)
         validation["validation_reviews"] = [row["decision_hash"] for row in validation_review.records(run_dir)]
@@ -1521,6 +1573,10 @@ def verify_accepted_code(exp_dir: Path, run_dir: Path, *, accepted_dir: Path | N
                 or not isinstance(receipt.get("validation_reviews"), list)
                 or not all(key in reviews for key in receipt["validation_reviews"])):
             raise ExecutionContractError("试跑验收证据已变化，禁止启动正式运行")
+        data = exp_dir / ".rc-validation/data_receipts.json"
+        observed = _trial_inputs(json.loads(data.read_text()) if data.is_file() else [])
+        if receipt.get("trial_inputs") != observed or receipt.get("trial_inputs_hash") != digest(observed):
+            raise ExecutionContractError("试跑的实际输入记录已变化")
     return plan
 
 

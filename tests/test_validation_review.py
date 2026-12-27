@@ -507,3 +507,70 @@ def test_timeout_keeps_both_budgets_and_required_comparisons(tmp_path, monkeypat
     detail = read_json(workspace / ".rc-validation/execution.json")
     assert detail["timeout_sec"] == 2 and detail["timed_out"] is True
     assert "试跑在 2 秒" in detail["failure"] and "不能移除对照" in detail["failure"]
+
+
+@pytest.mark.parametrize("input_kind", ["unmanaged", "symlink", "identical_bytes"])
+def test_trial_path_keeps_the_same_target_and_bytes_before_and_after_execution(
+    tmp_path, monkeypatch, input_kind
+):
+    from dataclasses import replace
+    from researchclaw.data_acquisition.manifest import Manifest
+    from tests.test_formal_execution_evidence import _entry
+
+    root, sample, cfg, plan, _ = _fixture(tmp_path, monkeypatch, campaign=True)
+    stage = root / "stage-10"
+    if input_kind == "unmanaged":
+        actual = sample
+        (sample.parent / "data_manifest.json").unlink()
+        cfg.experiment = replace(
+            cfg.experiment, execution_check=replace(cfg.experiment.execution_check, data_base="")
+        )
+    else:
+        other = sample.with_name("second.bin")
+        other.write_bytes(sample.read_bytes() if input_kind == "identical_bytes" else b"second")
+        registry = Manifest(sample.parent)
+        registry.add_file("second", other, kind="test", source_url="fixture", license="test")
+        registry.save()
+        actual = sample.with_name("latest")
+        actual.symlink_to(sample)
+    files = {
+        "main.py": _entry(actual),
+        "method_checks.py": (stage / "experiment/method_checks.py").read_text(),
+    }
+    (stage / "experiment/main.py").write_text(files["main.py"])
+    node = ec.accept_final_code(files, plan, cfg, root, stage, object())
+    assert ec.verify_formal_inputs(root, cfg, plan, stage, node=node) == node
+    assert read_json(stage / "execution_acceptance.json")["trial_inputs"][0]["resolved_path"] == str(sample)
+    if input_kind == "unmanaged":
+        sample.write_bytes(b"registered Input")
+    else:
+        actual.unlink()
+        actual.symlink_to(other)
+    project = root / "full"
+    write_json(project / "data_manifest.json", [{"id": "D", "path": str(actual)}])
+    error = ec.formal_data_failure(project, plan, cfg, root, stage, root / "stage-12", node)
+    assert "试跑" in error and read_json(root / "stage-12/formal_data_receipts.json")["ok"] is False
+    with pytest.raises(ec.ExecutionContractError, match="试跑"):
+        ec.verify_formal_inputs(root, cfg, plan, stage, node=node)
+    assert not scientific_stop(root) and review_state.disposition(root, 12) == "awaiting_new_evidence"
+
+
+def test_input_change_during_formal_run_does_not_create_a_scientific_conclusion(tmp_path, monkeypatch):
+    root, sample, cfg, plan, node = _fixture(tmp_path, monkeypatch, campaign=True)
+    project = root / "full"
+    write_json(project / "results.json", {"eligible": _result(False)})
+    sample.write_bytes(b"modified")
+    _, failure, _ = ec.accept_formal_result(
+        SandboxResult(0, "", "", 2.0, {}),
+        project,
+        config=cfg,
+        run_dir=root,
+        plan=_protocol(plan),
+        metric_key="score",
+        tree=ec._tree(root, cfg),
+        node=node,
+        accepted_dir=root / "stage-10",
+        output_dir=root / "stage-12",
+    )
+    assert "输入" in failure and not scientific_stop(root)
+    assert review_state.disposition(root, 12) == "awaiting_new_evidence"
