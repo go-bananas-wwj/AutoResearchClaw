@@ -126,3 +126,126 @@ def test_linear_candidate_drift_never_creates_fresh_node(tmp_path, monkeypatch, 
     with pytest.raises(ValidationHold):
         linear_formal.replay(root, stage, config, plan)
     assert (root / "formal_recovery_hold.json").exists() and not contract._tree(root, config).best()
+
+
+@pytest.mark.parametrize("window", ["trial-report", "formal-report"])
+def test_real_docker_veto_survives_loss_before_local_registration(monkeypatch, window):
+    """Run real no-network containers. Only an eligible trial may reach the full invocation."""
+    import tempfile
+    from dataclasses import replace
+    from pathlib import Path
+    import researchclaw.pipeline.validation_review as validation
+    from researchclaw.experiment import formal
+    from researchclaw.experiment.docker_sandbox import DockerSandbox
+    from tests.test_formal_receipts import _runtime, IMAGE
+
+    _runtime()
+    with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix=".linear-test-") as tmp:
+        root, sample, cfg, plan, _ = _fixture(Path(tmp), monkeypatch)
+        docker = replace(
+            cfg.experiment.docker,
+            image=IMAGE,
+            network_policy="none",
+            gpu_enabled=False,
+            memory_limit_mb=512,
+            shm_size_mb=128,
+            auto_install_deps=False,
+            data_mounts=(str(sample.parent),),
+        )
+        cfg.experiment = replace(cfg.experiment, mode="docker", docker=docker, time_budget_sec=60)
+        plan = _protocol(plan)
+        (root / "stage-09/exp_plan.yaml").write_text(yaml.safe_dump(plan))
+        stage = root / "stage-13"
+        workspace = stage / "experiment_v1"
+        workspace.mkdir(parents=True)
+        files = {
+            "method_checks.py": "assert 4>2\nprint('RC_METHOD_CHECKS_OK')\n",
+            "main.py": f"""import os,json
+from pathlib import Path
+p=Path({str(sample)!r})
+assert p.read_bytes() and not os.access(p,os.W_OK)
+trial=os.getenv("RC_VALIDATION")=="1"
+Path("data_manifest.json").write_text(json.dumps([{{"id":"D","path":str(p)}}]))
+if trial and {window == "formal-report"}:
+    Path("results.json").write_text(json.dumps({{"eligible":{_result(True)!r},"score":2}}))
+    print("score: 2")
+else:
+    Path("outputs").mkdir(exist_ok=True)
+    Path("outputs/results.json").write_text(json.dumps({{"eligible":{_result(False)!r}}}))
+""",
+        }
+
+        def materialize():
+            workspace.mkdir(exist_ok=True, parents=True)
+            for name, text in files.items():
+                (workspace / name).write_text(text)
+
+        materialize()
+        monkeypatch.setattr(
+            contract,
+            "audit_implementation",
+            lambda files, plan, source, llm, **kw: {
+                "ok": True,
+                "issues": [],
+                "source_hash": contract.digest(source),
+            },
+        )
+        launches = []
+        command = formal._command
+
+        def track(cmd, **kw):
+            if cmd[:2] == ["docker", "start"]:
+                launches.append(cmd[-1])
+            return command(cmd, **kw)
+
+        monkeypatch.setattr(formal, "_command", track)
+        run = DockerSandbox.run_project_detached
+        monkeypatch.setattr(
+            DockerSandbox, "run_project_detached", lambda self, *a, **kw: run(self, *a, poll_sec=0.15, **kw)
+        )
+        original = formal._save
+
+        def disappear(path, data):
+            if path.name == "returned.json":
+                raise Exit()
+            original(path, data)
+
+        def stop(*a, **kw):
+            raise Exit()
+
+        def propose():
+            return linear_formal.candidate(
+                files=files,
+                workspace=workspace,
+                stage_dir=stage,
+                run_dir=root,
+                config=cfg,
+                llm=object(),
+                plan=plan,
+                record={"iteration": 1},
+            )
+
+        with monkeypatch.context() as m:
+            if window == "trial-report":
+                m.setattr(validation, "seal", stop)
+            else:
+                m.setattr(formal, "_save", disappear)
+            with pytest.raises(Exit):
+                propose()
+        jobs.archive_resume_outputs(root, 13)
+        monkeypatch.setattr(DockerSandbox, "run_project", lambda *a, **kw: pytest.fail("trial repeated"))
+        if window == "trial-report":
+            materialize()
+            monkeypatch.setattr(
+                validation, "ask_json", lambda *a, **k: {"action": "hold", "cause": "original veto"}
+            )
+            with pytest.raises(ValidationHold, match="original veto"):
+                propose()
+            assert not launches and review_state.disposition(root, 13) == "awaiting_new_evidence"
+        else:
+            assert len(launches) == 1
+            with pytest.raises(ValidationHold):
+                linear_formal.replay(root, stage, cfg, plan)
+            assert len(launches) == 1 and outcome._stop_receipt(root)
+            assert review_state.disposition(root, 13) == "scientific_stop"
+        assert not contract._tree(root, cfg).best()
