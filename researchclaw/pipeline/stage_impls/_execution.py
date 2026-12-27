@@ -749,6 +749,59 @@ def _execute_experiment_run(
     )
 
 
+def _registered_candidate(*, files, workspace, stage_dir, run_dir, config, llm, plan, record):
+    """The linear co-pilot path must authorize a candidate before its first full execution."""
+    from researchclaw.experiment.factory import create_sandbox
+    from researchclaw.pipeline import execution_contract as contract
+    from researchclaw.pipeline.experiment_prep import prepared_root
+    from researchclaw.pipeline.experiment_tree import primary_value
+    from researchclaw.pipeline.result_checks import scientific_stop
+    from researchclaw.pipeline.validation_review import ValidationHold
+    from researchclaw.worker import jobs, review_state
+
+    def require_active():
+        if jobs.cancel_requested(run_dir):
+            raise InterruptedError("已停止候选评估")
+        if review_state.disposition(run_dir, 13) not in ("", "diagnostic_repair"):
+            raise ValidationHold("项目已有停止或待处理的审查凭据，保留原实验记录")
+
+    require_active()
+    tree = contract._tree(run_dir, config)
+    accepted = stage_dir / f"acceptance_v{record['iteration']}"
+    accepted.mkdir(exist_ok=True)
+    node = contract.accept_final_code(files, plan, config, run_dir, accepted, llm, workspace=workspace,
+                                      tree_parent=(tree.best() or {}).get("node"), tree_action="improve", stage=13)
+    receipt = json.loads((accepted / "execution_acceptance.json").read_text())
+    if (receipt.get("node") != node or contract.verify_accepted_code(workspace, run_dir, accepted_dir=accepted) != plan
+            or receipt.get("data_manifest_hashes") != contract._manifest_hashes(plan, prepared_root(config, run_dir))):
+        raise contract.ExecutionContractError("候选代码或输入与验收记录不符")
+    record.update(node=node, method_accepted=True)
+    require_active()
+    exp = config.experiment
+    sandbox = create_sandbox(exp, accepted / "sandbox")
+    if hasattr(sandbox, "run_project_detached"):
+        key = f"{run_dir.name[-6:]}-{node}"
+        state_root = run_dir / ".formal_runs"
+        result = sandbox.run_project_detached(workspace, run_key=key, state_root=state_root,
+                                              timeout_sec=exp.time_budget_sec)
+        project = state_root / key
+    else:
+        result = sandbox.run_project(workspace, timeout_sec=exp.time_budget_sec)
+        project = contract.sandbox_project(sandbox, exp.mode)
+    checked, failure, _ = contract.accept_formal_result(
+        result, project, config=config, run_dir=run_dir, plan=plan, metric_key=exp.metric_key,
+        tree=tree, node=node, accepted_dir=accepted, output_dir=accepted)
+    record["formal_failure"] = failure
+    record["sandbox"] = {"returncode": checked.returncode, "metrics": checked.metrics if not failure else {},
+                         "elapsed_sec": checked.elapsed_sec, "timed_out": checked.timed_out,
+                         "stdout": (checked.stdout or "")[:50000], "stderr": (checked.stderr or "")[:2000]}
+    if scientific_stop(run_dir):
+        raise ValidationHold("正式候选触发停止，禁止继续优化或改报其他结果")
+    record["ratchet_blocked"] = (tree.best() or {}).get("node") != node
+    record["metric"] = None if failure else primary_value(checked.metrics, exp.metric_key, plan)
+    return record["metric"]
+
+
 def _execute_iterative_refine(
     stage_dir: Path,
     run_dir: Path,
@@ -949,10 +1002,12 @@ def _execute_iterative_refine(
             return True
         return candidate > current if maximize else candidate < current
 
+    registered = False
     if config.experiment.execution_check.enabled:
         import yaml
         from researchclaw.pipeline.experiment_tree import primary_value
         plan = yaml.safe_load((run_dir / "stage-09/exp_plan.yaml").read_text())
+        registered = bool(plan.get("result_contract"))
 
     def _find_metric(metrics: dict[str, object], key: str) -> float | None:
         """R13-4: Find metric value with fuzzy key matching.
@@ -1070,7 +1125,7 @@ def _execute_iterative_refine(
     # BUG-58 fix: Find the best version across ALL cycles (not just latest)
     _best_prev_metric: float | None = None
     _best_prev_dir: Path | None = None
-    for _prd in _prev_refine_dirs:
+    for _prd in () if registered else _prev_refine_dirs:
         if not _prd.is_dir():
             continue
         _prd_log = _prd.parent / "refinement_log.json"
@@ -1092,7 +1147,9 @@ def _execute_iterative_refine(
             _best_prev_dir.parent.name,
             f"{_best_prev_metric:.4f}" if _best_prev_metric is not None else "N/A",
         )
-    if not exp_dir_text:
+    if registered:
+        exp_dir_text = str(run_dir / "stage-10/experiment")
+    elif not exp_dir_text:
         exp_dir_text = _read_prior_artifact(run_dir, "experiment/")
     best_files: dict[str, str] = {}
     if exp_dir_text and Path(exp_dir_text).is_dir():
@@ -1240,7 +1297,8 @@ def _execute_iterative_refine(
     timeout_refine_attempts = 0
 
     # R7-3: Read experiment plan to detect condition coverage gaps
-    _exp_plan_text = _read_prior_artifact(run_dir, "exp_plan.yaml") or ""
+    _exp_plan_text = ((run_dir / "stage-09/exp_plan.yaml").read_text() if registered
+                      else _read_prior_artifact(run_dir, "exp_plan.yaml") or "")
     _condition_coverage_hint = ""
     if _exp_plan_text and run_summaries:
         # Check if stdout contains condition labels
@@ -1282,7 +1340,7 @@ def _execute_iterative_refine(
         # P1: Detect metric saturation and inject difficulty upgrade hint
         _saturation_hint = ""
         _valid_metrics = [m for m in _metrics_history if m is not None]
-        if len(_valid_metrics) >= 2:
+        if not registered and len(_valid_metrics) >= 2:
             _last_two = _valid_metrics[-2:]
             _saturated = False
             # Use relative change rate instead of hard-coded thresholds
@@ -1334,7 +1392,10 @@ def _execute_iterative_refine(
 
         # --- Timeout-aware prompt injection ---
         user_prompt = ip.user + _saturation_hint
-        if prior_timed_out and baseline_metric is None:
+        if registered:
+            user_prompt += ("\n严格保持冻结的研究范围、判据、对照、消融和结果路径。"
+                            "仅改进实现，不得为提高分数或节约耗时更换评价口径、样本或门槛。")
+        elif prior_timed_out and baseline_metric is None:
             timeout_refine_attempts += 1
             timeout_hint = (
                 f"\n\nCRITICAL: The experiment TIMED OUT after {prior_time_budget}s "
@@ -1479,7 +1540,17 @@ def _execute_iterative_refine(
             iter_record["validation_issues"] = issue_text
 
         metric_val = None  # R6-3: initialize before conditional block
-        if validation.ok and config.experiment.mode in ("sandbox", "docker"):
+        runnable = validation.ok and config.experiment.mode in ("sandbox", "docker")
+        if runnable and registered:
+            from researchclaw.pipeline.execution_contract import ExecutionContractError
+            try:
+                metric_val = _registered_candidate(
+                    files=candidate_files, workspace=version_dir, stage_dir=stage_dir, run_dir=run_dir,
+                    config=config, llm=llm, plan=plan, record=iter_record)
+            except ExecutionContractError as exc:
+                iter_record.update(method_accepted=False, acceptance_error=str(exc), metric=None)
+                logger.warning("Registered candidate rejected: %s", exc)
+        elif runnable:
             # P7: Ensure deps for refined code (subprocess sandbox only)
             if config.experiment.mode == "sandbox":
                 _refine_code = "\n".join(candidate_files.values())
@@ -1664,6 +1735,7 @@ def _execute_iterative_refine(
                     metric_val = None
                     logger.warning("Stage 13 candidate rejected: %s", exc)
 
+        if runnable:
             if metric_val is not None:
                 consecutive_no_metrics = 0
                 # R6-1: Only count toward no_improve_streak when we have real metrics

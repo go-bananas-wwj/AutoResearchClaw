@@ -71,7 +71,7 @@ def _project(root: Path, owner: str, terminal: str) -> dict:
         if checks:
             proof["validation_reviews"] = [{"decision_hash": row["decision_hash"], "action": row["decision"]["action"]}
                                             for row in checks]
-            if terminal == "completed" and any(row["decision"]["action"] == "hold" for row in checks):
+            if terminal == "completed" and any(row["decision"]["action"] != "repair" for row in checks):
                 raise ValueError("试跑准入停止仍然有效，不能确认交付")
     if terminal == "completed":
         if (job.get("state") != "completed" or summary.get("final_stage") != 23

@@ -1417,9 +1417,9 @@ def _validation_hashes(exp_dir: Path, plan: dict) -> dict:
         raise ExecutionContractError(f"试跑凭据校验失败：{exc}") from exc
 
 
-def verify_accepted_code(exp_dir: Path, run_dir: Path) -> dict:
+def verify_accepted_code(exp_dir: Path, run_dir: Path, *, accepted_dir: Path | None = None) -> dict:
     """Bind formal execution to the exact accepted code, method and plan."""
-    receipt_path = exp_dir.parent / "execution_acceptance.json"
+    receipt_path = (accepted_dir or exp_dir.parent) / "execution_acceptance.json"
     if not receipt_path.is_file():
         raise ExecutionContractError("缺少最终代码验收记录，请从 CODE_GENERATION 恢复")
     receipt = json.loads(receipt_path.read_text())

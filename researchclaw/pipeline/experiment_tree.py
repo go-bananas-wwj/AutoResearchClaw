@@ -205,11 +205,19 @@ class ExperimentTree:
             return False
         if not node.get("results_sha256"):
             return True
-        from researchclaw.pipeline.execution_contract import declared_stop, _strict_result_object
+        from researchclaw.pipeline.execution_contract import declared_stop, _strict_result_object, inspect_reports
+        import yaml
         try:
-            report = _strict_result_object(result_path(self.root.parent, node["id"]).read_bytes())
+            source = result_path(self.root.parent, node["id"])
+            plan = self.root.parent / "stage-09/exp_plan.yaml"
+            if plan.is_file():
+                contract = yaml.safe_load(plan.read_text())
+                if isinstance(contract, dict) and contract.get("result_contract"):
+                    canonical, stop, errors = inspect_reports(source.parent, self.root.parent, contract, full=True)
+                    return bool(canonical and not stop and not errors)
+            report = _strict_result_object(source.read_bytes())
             return not declared_stop(report)
-        except (OSError, ValueError, TypeError, RecursionError):
+        except (OSError, ValueError, TypeError, RecursionError, yaml.YAMLError):
             return False
 
     def best(self) -> dict[str, Any] | None:

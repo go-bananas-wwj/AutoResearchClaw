@@ -284,3 +284,75 @@ def test_registered_foreground_stop_preserves_exact_original_after_teardown(
     (project / source).unlink()
     assert "停止" in failure and not ec._tree(root, cfg).best()
     assert outcome._stop_receipt(root)["results_sha256"] == hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize("fail_at", ["dry", "formal", "pass"])
+def test_registered_linear_path_checks_before_full_execution_and_keeps_negative_results(
+    tmp_path, monkeypatch, fail_at
+):
+    from researchclaw.pipeline.stage_impls._execution import _registered_candidate
+
+    root, sample, cfg, plan, _ = _fixture(tmp_path, monkeypatch, campaign=False)
+    plan = _protocol(plan)
+    (root / "stage-09/exp_plan.yaml").write_text(yaml.safe_dump(plan))
+    stage = root / "stage-13"
+    workspace = stage / "experiment_v1"
+    workspace.mkdir(parents=True)
+    files = {
+        "method_checks.py": "assert 1 == 1\nprint('RC_METHOD_CHECKS_OK')\n",
+        "main.py": f"""import os, json
+from pathlib import Path
+p = Path({str(sample)!r})
+assert p.read_bytes()
+Path('data_manifest.json').write_text(json.dumps([{{'id': 'D', 'path': str(p)}}]))
+mode = 'dry' if os.getenv('RC_VALIDATION') == '1' else 'formal'
+value = {_result(True)!r} if mode != {fail_at!r} else {_result(False)!r}
+report = {{'eligible': value, 'hypothesis_supported': False}}
+if value['passed']:
+    print('score: 2')
+    report['score'] = 2
+Path('results.json').write_text(json.dumps(report))
+""",
+    }
+    for name, body in files.items():
+        (workspace / name).write_text(body)
+    monkeypatch.setattr(
+        review, "ask_json", lambda *a, **k: {"action": "hold", "cause": "not enough observations"}
+    )
+    monkeypatch.setattr(
+        ec,
+        "audit_implementation",
+        lambda files, plan, source, llm, **kw: {"ok": True, "issues": [], "source_hash": ec.digest(source)},
+    )
+    record = {"iteration": 1}
+
+    def execute():
+        return _registered_candidate(
+            files=files,
+            workspace=workspace,
+            stage_dir=stage,
+            run_dir=root,
+            config=cfg,
+            llm=object(),
+            plan=plan,
+            record=record,
+        )
+
+    if fail_at == "pass":
+        assert execute() == 2 and not record["ratchet_blocked"]
+        tree = ec._tree(root, cfg)
+        assert tree.best()["node"] == record["node"]
+        target = result_path(root, record["node"])
+        assert read_json(target)["hypothesis_supported"] is False
+        write_json(target.parent / "outputs/results.json", {"eligible": _result(False)})
+        assert tree.best() is None
+        return
+    with pytest.raises(review.ValidationHold):
+        execute()
+    if fail_at == "dry":
+        assert not (stage / "acceptance_v1/sandbox").exists()
+        assert review_state.disposition(root, 13) == "awaiting_new_evidence"
+    else:
+        assert record["method_accepted"] and outcome._stop_receipt(root)
+        assert review_state.disposition(root, 13) == "scientific_stop"
+    assert not ec._tree(root, cfg).best()
