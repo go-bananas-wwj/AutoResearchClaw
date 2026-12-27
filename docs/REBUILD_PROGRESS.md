@@ -14,6 +14,13 @@
 - 网页服务在调研中和正式项目运行中各更新一次，后台 worker 启动时间未变化。真实 HTTP 接口、两个 WebSocket 入口和本机 Chromium 的调研页、项目页均已核对。中文桌面与移动宽度共 11 种布局无整页或主内容区水平溢出。未操作外部共享项目。
 - 全量及独立 Docker 测试结果见 `rebuild_checklist.json`。真实终稿、外部同步、历史指定项目的完整运行等条目仍需对应的独立凭据，不能由模拟测试代填。
 
+### 跨项目运行与交付回归
+
+- 版本 `7331eb8` 在独立临时工作区、禁网且无凭据的容器中执行 `pytest -q -rs tests`，4,175 项通过，63 项跳过，35 条警告，无失败。14 个容器用例在真实控制面补跑通过，其余跳过项依赖历史产物、干预脚本或额外供应商配置。前端全部 40 项测试通过。
+- `tests/test_campaign_runtime.py` 的两次分进程验收覆盖正式容器仍在运行、成果已收取但轮次尚未保存两种中断。恢复复用同一容器编号或同一结果回执，实际生成并读取中英文 PDF。实验是隔离 CPU 算例，候选、方法、模型回复、审稿决定、引文查询使用测试材料。
+- `tests/test_formal_watch.py` 检查失去执行进程后的容器归属、并发名额与取消请求。`tests/test_evidence_followup.py` 检查只有新的、绑定同一实验的材料才能再次送审。`tests/test_submission_recovery.py` 检查跨项目重复提交、旧回执与服务端回执丢失。
+- 仓库技能 `$researchclaw-campaign` 经本机 Codex 的 `skills/list` 验证为已启用。研发协作者只调用委托入口、校验产物、维护框架，不负责代选科学问题或补充实测。后台历史汇总见 `researchclaw.autopaper --summary`。
+
 ## 日志
 - 2026-11-03：建立进度文件与完成标准清单（19 条，全部 passes=false）。
 - 2026-11-03：P0 执行底座——rc-worker 独立执行 + 看门狗自动续跑（researchclaw/worker，tests/test_worker_supervisor.py）；server.executor=worker 时 Web 只投递任务。
