@@ -29,12 +29,31 @@ def normalize_direction(value: Any) -> str | None:
     return None
 
 
+def manifest_file(root: Path, files_root: Path, relative: str) -> Path:
+    """Only a local file or a file in this run's sibling shared store."""
+    if (not isinstance(relative, str) or not relative or "\\" in relative
+            or "\x00" in relative or any(p in ("", ".", "..") for p in relative.split("/"))):
+        raise ValueError("原始清单文件路径须为安全的相对路径")
+    base = files_root.resolve()
+    if root.resolve() != base and (root.resolve() != base / "runs" / root.name
+                                   or not relative.startswith("shared/")):
+        raise ValueError("原始清单文件不属于当前数据根或共享库")
+    path = base / relative
+    if path.resolve() != path:
+        raise ValueError("原始清单文件路径包含符号链接")
+    return path
+
+
 def manifest_summary(root: Path) -> dict[str, Any] | None:
     """Summarize a data_manifest.json written by researchclaw.data_acquisition."""
     path = root / "data_manifest.json"
+    if path.is_symlink():
+        raise ValueError("拒绝读取符号链接指向的数据清单")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and data.get("acquisition_in_progress"):
         return None
     entries = data.get("entries", []) if isinstance(data, dict) else []
     kinds: dict[str, int] = {}
@@ -49,7 +68,7 @@ def manifest_summary(root: Path) -> dict[str, Any] | None:
     seen: set[tuple[str, str]] = set()
     for entry in entries:
         kind = entry.get("kind", "?")
-        name = Path(entry["path"]).name if entry.get("path") else ""
+        name = manifest_file(root, Path(files_root), entry["path"]).name if entry.get("path") else ""
         # 文件"类型"按扩展名与文件名末段（如 _wrapped_phase.tif / _corr.tif）区分，每类给一个示例
         ext = name.split(".", 1)[-1] if "." in name else ""
         tail = []
@@ -76,17 +95,18 @@ def manifest_summary(root: Path) -> dict[str, Any] | None:
             "path_rule": f"文件绝对路径 = files_root + '/' + entry['path']（entry['path'] 相对 {files_root}，"
                          "不是相对清单目录）；清单顶层为 {'files_root':..., 'entries':[...]}",
             "file_variants": extensions, "entry_examples": examples,
-            "file_samples": _text_samples(examples, files_root),
+            "file_samples": _text_samples(examples, files_root, root),
             "entries": len(entries), "by_kind": kinds, "bytes": total,
             "sites": sorted({e["site"] for e in entries if e.get("site")}),
-            "references": [{k: e.get(k) for k in ("id", "source_url", "failure_date", "site", "target", "location")}
+            "references": [{k: e[k] for k in ("id", "source_url", "failure_date", "site", "target", "location",
+                                              "event_date", "claim", "quote") if k in e}
                            for e in entries if e.get("kind") == "reference"]}
 
 
-_TEXT_SUFFIXES = (".txt", ".md", ".json", ".csv", ".xml", ".yaml", ".yml", ".ann", ".log")
+_TEXT_SUFFIXES = (".txt", ".md", ".json", ".csv", ".tsv", ".jsonl", ".ndjson", ".xml", ".yaml", ".yml", ".ann", ".log")
 
 
-def _text_samples(examples: dict[str, list[dict]], files_root: str, *, chars: int = 2500) -> dict[str, str]:
+def _text_samples(examples: dict[str, list[dict]], files_root: str, root: Path, *, chars: int = 2500) -> dict[str, str]:
     """每种文本类文件给一份真实内容的开头：模型要解析元数据，必须先看到它的实际格式
     （真实运行中 prepare.py 没见过 HyP3 的 `Baseline: -18.52` 写法，把垂直基线判成缺失）。"""
     samples: dict[str, str] = {}
@@ -96,7 +116,10 @@ def _text_samples(examples: dict[str, list[dict]], files_root: str, *, chars: in
             if not path or not str(path).lower().endswith(_TEXT_SUFFIXES):
                 continue
             try:
-                with (Path(files_root) / path).open(encoding="utf-8", errors="replace") as fh:
+                source = manifest_file(root, Path(files_root), path)
+                if not source.is_file():
+                    continue
+                with source.open(encoding="utf-8", errors="replace") as fh:
                     samples[str(path)] = fh.read(chars)
             except OSError:
                 continue
@@ -125,7 +148,7 @@ def build_spec(plan: dict, brief: dict, resources: dict, *, metric_key: str, met
         "datasets": execution.get("datasets") or [],
         "real_data": [d for d in resources.get("real_data", [])],
         "method_requirements": requirements,
-        **{k: plan[k] for k in ("benchmark_protocol", "protocol_review", "protocol_actions") if k in plan},
+        **{k: plan[k] for k in ("benchmark_protocol", "protocol_review", "protocol_actions", "result_contract") if k in plan},
         "baselines": plan.get("baselines"),
         "ablations": plan.get("ablations"),
         "entrypoint": plan.get("entrypoint") or "main.py",
@@ -187,10 +210,15 @@ def load_spec(run_dir: Path) -> dict | None:
         spec = json.loads((run_dir / "stage-09" / SPEC_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    # real_data 是宿主对清单的摘要（非模型决策），按清单现状刷新，旧规格也能拿到路径规则
+    # Old specs can gain richer samples, but a refreshed summary cannot authorize changed files.
     if isinstance(spec, dict) and isinstance(spec.get("real_data"), list):
-        spec["real_data"] = [manifest_summary(Path(d["root"])) or d if isinstance(d, dict) and d.get("root") else d
-                             for d in spec["real_data"]]
+        for i, saved in enumerate(spec["real_data"]):
+            if not isinstance(saved, dict) or not saved.get("root"):
+                continue
+            current = manifest_summary(Path(saved["root"]))
+            if (current and saved.get("manifest_sha256") == current["manifest_sha256"]
+                    and saved.get("files_root", current["files_root"]) == current["files_root"]):
+                spec["real_data"][i] = current
     return spec
 
 

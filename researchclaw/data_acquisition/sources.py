@@ -17,14 +17,18 @@ import io
 import json
 import logging
 import os
+import re
 import time
 import zipfile
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import requests
 
+from researchclaw.data_acquisition import public_file
 from researchclaw.data_acquisition.download import fetch
 from researchclaw.data_acquisition.manifest import Manifest
 
@@ -37,6 +41,22 @@ PC_STAC = "https://planetarycomputer.microsoft.com/api/stac/v1"
 PC_SAS = "https://planetarycomputer.microsoft.com/api/sas/v1/token"
 INSAR_KEEP = ("_wrapped_phase.tif", "_corr.tif", "_unw_phase.tif", "_conncomp.tif",
               "_lv_theta.tif", "_lv_phi.tif", "_dem.tif", ".txt", ".md")
+
+
+def _component(value: str) -> str:
+    if (not isinstance(value, str) or not value or value in (".", "..")
+            or re.search(r"[/\\\x00-\x1f]", value)):
+        raise ValueError("产品标识或文件名不是有效的单个路径段")
+    return value
+
+
+def _shared(ctx, *parts: str) -> Path:
+    path = ctx.base / "shared"
+    for part in parts:
+        path /= _component(part)
+    if path.resolve() != ctx.base.resolve() / "shared" / Path(*parts):
+        raise ValueError("共享数据路径包含符号链接")
+    return path
 
 
 @dataclass
@@ -57,11 +77,15 @@ class Context:
 
     def register(self, entry_id: str, path: Path, **metadata: Any) -> None:
         """Count only files associated with this request, including verified cache hits."""
-        if not path.is_file() or not path.stat().st_size:
+        if (path.resolve() != self.manifest.root.resolve() / path.relative_to(self.manifest.root)
+                or not path.is_file() or not path.stat().st_size):
             raise ValueError(f"数据文件缺失或为空：{entry_id}")
         previous = self.manifest.get(entry_id)
         if not previous or previous.get("path") != str(path.relative_to(self.manifest.root)):
             self.manifest.add_file(entry_id, path, **metadata)
+        elif metadata.get("kind") == "http_file":
+            # A new validator or license can describe the same physical bytes.
+            previous.update(metadata)
         # Preserve the recorded hash on reuse. Manifest.verify checks it again.
         self.file_ids.add(entry_id)
 
@@ -272,6 +296,7 @@ class AsfInsarBurst:
     """Sentinel-1 burst interferograms (wrapped phase, coherence, geometry) via ASF HyP3."""
 
     name = "asf_insar_burst"
+    requires_location = True
     describe = ("Sentinel-1 IW 突发（burst）干涉对，按所属 target 的 lat/lon 自动检索覆盖该点的 burst（每个飞行方向取影像最多者），"
                 "经 ASF HyP3 INSAR_ISCE_BURST 生成地理编码的缠绕相位、"
                 "相干性、解缠相位、连通分量、入射/方位角与 DEM（约 40 m@10x2）。参数：start,end(YYYY-MM-DD，"
@@ -281,8 +306,19 @@ class AsfInsarBurst:
                 "重新校验既定独立性与样本门槛。不得按效果选择性删除、把失败当作阴性或放宽原停止条件。")
 
     def plan(self, params: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
-        groups = _bursts(params, target)
+        if date.fromisoformat(params["start"]) > date.fromisoformat(params["end"]):
+            raise ValueError("检索时间窗起止顺序错误")
+        if params.get("looks", "10x2") not in ("10x2", "20x4", "5x1"):
+            raise ValueError("无效的 HyP3 looks 处理规格")
+        ids = params.get("full_burst_ids", [])
+        if not isinstance(ids, list):
+            raise ValueError("full_burst_ids 必须是有效标识的列表")
+        for fid in ids:
+            _component(fid)
         neighbours = int(params.get("neighbours", 2))
+        if not 1 <= neighbours <= 3:
+            raise ValueError("neighbours 须在 1 到 3 之间")
+        groups = _bursts(params, target)
         return {burst: {"scenes": scenes, "pairs": _pairs(scenes, neighbours)} for burst, scenes in groups.items()}
 
     def estimate(self, params: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
@@ -361,7 +397,7 @@ class AsfInsarBurst:
         pending: dict[str, list[tuple[str, str]]] = {}
         for pair, burst in wanted.items():
             if pair in known and product_expired(known[pair]):
-                folder = ctx.base / "shared" / "hyp3" / looks / burst / f"{pair[0][14:22]}_{pair[1][14:22]}"
+                folder = _shared(ctx, "hyp3", looks, burst, f"{pair[0][14:22]}_{pair[1][14:22]}")
                 if not (folder / ".complete").is_file():
                     raise RuntimeError(f"HyP3 {burst} {looks} 产物过期且未缓存；需重新规划，不自动重复付费")
             if pair not in known and (looks, *pair) not in ctx.submitted_pairs:
@@ -426,12 +462,12 @@ class AsfInsarBurst:
 
     def _collect(self, pair: tuple[str, str], burst: str, job: dict[str, Any], ctx: Context, looks: str) -> bool:
         pair_id = f"{pair[0][14:22]}_{pair[1][14:22]}"
-        product_dir = ctx.base / "shared" / "hyp3" / looks / burst / pair_id
+        product_dir = _shared(ctx, "hyp3", looks, burst, pair_id)
         if not job.get("files"):
             return False
         info = job["files"][0]
         if not (product_dir / ".complete").is_file():
-            zpath = ctx.base / "shared" / "hyp3" / "_downloads" / info["filename"]
+            zpath = _shared(ctx, "hyp3", "_downloads", info["filename"])
             fetch(info["url"], zpath, expected_size=int(info["size"]))
             try:
                 with zipfile.ZipFile(zpath) as archive:
@@ -442,7 +478,8 @@ class AsfInsarBurst:
                     product_dir.mkdir(parents=True, exist_ok=True)
                     for member in archive.namelist():
                         if member.endswith(INSAR_KEEP):
-                            with archive.open(member) as src, (product_dir / Path(member).name).open("wb") as dst:
+                            output = _shared(ctx, "hyp3", looks, burst, pair_id, Path(member).name)
+                            with archive.open(member) as src, output.open("wb") as dst:
                                 dst.write(src.read())
             except (zipfile.BadZipFile, OSError) as exc:
                 logger.warning("product %s corrupt, will re-download: %s", pair_id, exc)
@@ -463,7 +500,8 @@ class AsfInsarBurst:
 # ------------------------------------------------------------------ Planetary Computer STAC
 class PlanetaryComputer:
     name = "planetary_computer"
-    describe = ("Microsoft Planetary Computer STAC 集合（匿名，SAS 签名下载）。参数：collection(须为目录中真实存在的 id)，"
+    requires_location = True
+    describe = ("Microsoft Planetary Computer STAC 集合（匿名，SAS 签名下载，target 须有 lat/lon）。参数：collection(须为目录中真实存在的 id)，"
                 "asset(资产键，默认 data)，pad_deg(以目标点为中心的边长一半，度)，datetime(可选 'A/B')，max_items。"
                 "注意：该平台不提供 Sentinel-1 SLC/干涉图。")
 
@@ -511,7 +549,7 @@ class PlanetaryComputer:
             ctx.check_stop()
             # Different assets and items can share a basename. Never let one stand in for another.
             identity = hashlib.sha256(f"{item_id}\0{asset}\0{href}".encode()).hexdigest()
-            dest = ctx.base / "shared" / "stac" / collection / identity / Path(href).name
+            dest = _shared(ctx, "stac", collection, identity, urlsplit(href).path.rsplit("/", 1)[-1])
             entry_id = f"{ctx.target['id']}/{collection}/{item_id}/{asset}"
             if not dest.is_file():
                 if token is None:
@@ -528,24 +566,19 @@ class PlanetaryComputer:
 # ------------------------------------------------------------------ plain public URL
 class HttpFile:
     name = "http_file"
-    describe = "公开 HTTPS 文件直链（论文补充数据、监测数据集等）。参数：url，license，filename(可选)。"
+    requires_published_url = True
+    describe = ("公开数据文件直链（表格、文本、压缩包、数组等），不要求地理坐标和时间。参数：url（完整直链须逐字见于"
+                "该 target 引用的入选论文全文，HTTPS 443、无需凭据或跳转、可取得非零文件大小），"
+                "license（按原文，无信息写 unspecified），filename（可选，只填单个文件名）。")
 
     def estimate(self, params: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
-        head = requests.head(params["url"], allow_redirects=True, timeout=60)
-        if head.status_code >= 400:
-            raise ValueError(f"URL 不可访问（HTTP {head.status_code}）：{params['url']}")
-        size = int(head.headers.get("Content-Length") or 0)
-        return {"credits": 0, "gb": round(size / 1e9, 3)}
+        return public_file.inspect_file(params)
 
     def acquire(self, params: dict[str, Any], ctx: Context) -> dict[str, Any]:
         ctx.check_stop()
-        url = params["url"]
-        name = params.get("filename") or Path(url.split("?")[0]).name or "download"
-        dest = ctx.base / "shared" / "http" / hashlib.sha256(url.encode()).hexdigest()[:16] / name
-        entry_id = f"{ctx.target['id']}/http/{dest.parent.name}/{name}"
-        if entry_id not in ctx.manifest or not dest.is_file():
-            fetch(url, dest)
-        ctx.register(entry_id, dest, source_url=url, kind="http_file", target=ctx.target["id"],
+        dest, entry_id = public_file.download(params, ctx)
+        ctx.register(entry_id, dest, source_url=params["url"], kind="http_file", target=ctx.target["id"],
+                     etag=ctx.estimate.get("etag"),
                      license=params.get("license", "unspecified"))
         ctx.manifest.save()
         return {"files": 1}
