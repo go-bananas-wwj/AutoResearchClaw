@@ -255,6 +255,36 @@ def validate(reply: Any, payload: dict) -> str:
     return ""
 
 
+def _merge_checks(partial: dict | None, reply: dict, payload: dict) -> tuple[dict, str]:
+    """Retain valid rows of a truncated checklist; never override a finding on retry."""
+    if partial is None:
+        return reply, validate(reply, payload)
+    if not isinstance(reply, dict) or not isinstance(reply.get("checks"), list):
+        return partial, "缺项修订需要 checks 数组"
+    previous = {row["id"]: row for row in partial["checks"]}
+    fresh = []
+    for row in reply["checks"]:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            return partial, "检查项编号无效"
+        if row["id"] in previous:
+            if previous[row["id"]] != row:
+                return partial, "不能更改已核对的检查项，请只返回缺失编号"
+            continue
+        fresh.append(row)
+    combined = {**reply, "checks": partial["checks"] + fresh}
+    return combined, validate(combined, payload)
+
+
+def _partial_feedback(partial, payload, error):
+    if not partial:
+        return error
+    seen = {row["id"] for row in partial["checks"]}
+    return {"error": error, "reviewed": partial["checks"],
+            "return_only": [key for key in payload["requirements"] if key not in seen],
+            "instruction": "只在 checks 返回 return_only 中每个编号的审核。保留所有先前判定。"
+                           "assessment 和 verdict 必须覆盖完整清单，取全部项目中最严重的判定。"}
+
+
 def review(run_dir: Path, config: Any) -> dict:
     from researchclaw.llm.client import LLMClient
 
@@ -272,14 +302,31 @@ def review(run_dir: Path, config: Any) -> dict:
             return saved
     write_json(root / "evidence.json", payload)
     emit("review", "独立复核下载后的数据、停止条件及正式结果", run_dir=run_dir, phase="validation")
-    feedback = ""
-    for attempt in range(1, 4):
+    partial, feedback = None, ""
+    prior = sorted(root.glob("attempt-*.json"), key=lambda p: p.stat().st_mtime)
+    for path in prior:
+        saved_attempt = read_json(path, {})
+        candidate = saved_attempt.get("combined") or saved_attempt.get("reply")
+        if validate(candidate, payload).startswith("缺少检查项：") and candidate.get("checks"):
+            partial = candidate
+            feedback = validate(partial, payload)
+            break
+    start = max((int(p.stem.split("-")[-1]) for p in prior), default=0) + 1
+    for attempt in range(start, start + 3):
         if cancel_requested(run_dir):
             raise InterruptedError("已请求停止")
-        reply = ask_json(LLMClient.from_rc_config(config), system, {**review_view(payload), "format_feedback": feedback},
-                         max_tokens=config.experiment.research_loop.advisor_max_tokens)
-        feedback = validate(reply, payload)
-        write_json(root / f"attempt-{attempt}.json", {"at": now(), "error": feedback, "reply": reply})
+        request = {**review_view(payload), "required_ids": list(payload["requirements"]),
+                   "format_feedback": _partial_feedback(partial, payload, feedback)}
+        prompt = system
+        if partial:
+            prompt += "\n本次为同版本缺项补核，按 format_feedback.return_only 覆盖剩余编号。"
+        raw = ask_json(LLMClient.from_rc_config(config), prompt, request,
+                       max_tokens=config.experiment.research_loop.advisor_max_tokens)
+        reply, feedback = _merge_checks(partial, raw, payload)
+        write_json(root / f"attempt-{attempt}.json", {"at": now(), "error": feedback, "reply": raw,
+                                                     "combined": reply})
+        if feedback.startswith("缺少检查项：") and reply.get("checks"):
+            partial = reply
         if not feedback:
             original = {k: reply[k] for k in ("assessment", "verdict", "checks")}
             receipt = {**original, "at": now(), "input_hash": key, "reply_hash": fingerprint(original),

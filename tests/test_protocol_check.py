@@ -97,7 +97,7 @@ def project(tmp_path, monkeypatch):
             p.clients.append(self)
 
         def chat(self, messages, *, system, json_mode, **kwargs):
-            assert system == pc.SYSTEM and json_mode and len(messages) == 1 and messages[0]["role"] == "user"
+            assert system.startswith(pc.SYSTEM) and json_mode and len(messages) == 1 and messages[0]["role"] == "user"
             p.calls.append(json.loads(messages[0]["content"]))
             return SimpleNamespace(content=json.dumps(p.replies.pop(0)))
 
@@ -285,3 +285,22 @@ def test_no_repairs_after_charter_limit_or_cancellation(project):
     assert not state(p.run).get("protocol_pending_round") and not p.writes
     jobs.request_cancel(p.run)
     assert p.stage().status == StageStatus.FAILED and len(p.calls) == 1
+
+
+def test_partial_review_completes_only_missing_ids(project):
+    first = reply("revise")
+    missing = first["checks"].pop()
+    second = {**reply("revise"), "checks": [missing]}
+    project.replies = [first, second]
+    result = pc.review(project.run, project.config)
+    assert result["verdict"] == "revise"
+    assert result["checks"] == [*first["checks"], missing]
+    assert project.calls[-1]["format_feedback"]["return_only"] == ["issue-1"]
+
+
+def test_retry_cannot_overwrite_adverse_check(project):
+    original = reply("revise")
+    original["checks"].pop()
+    payload = pc.materials(project.run, project.config)
+    merged, error = pc._merge_checks(original, reply(), payload)
+    assert error and merged["verdict"] == "revise"
