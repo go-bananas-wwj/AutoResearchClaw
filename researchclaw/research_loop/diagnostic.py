@@ -289,6 +289,11 @@ def _review_ok(reply, plan, code, output=None):
 
 def _request(client, system, payload, max_tokens):
     # The source, contract and decision evidence cannot be silently truncated.
+    from researchclaw.pipeline.prompt_inventory import card_view, workspace_view
+    if isinstance(payload.get("sources"),dict):
+        payload={**payload,"sources":workspace_view(payload["sources"])}
+    if isinstance(payload.get("prepared_data"),dict):
+        payload={**payload,"prepared_data":card_view(payload["prepared_data"])}
     text = json.dumps(payload, ensure_ascii=False, indent=1)
     _require(len((system + text).encode("utf-8")) <= _INPUT_BYTES,
              "纯诊断材料过长，保留完整证据但不能在截断的上下文中审查")

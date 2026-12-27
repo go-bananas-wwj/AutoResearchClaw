@@ -153,7 +153,9 @@ class PatchCodeAgent:
 
     # ------------------------------------------------------------ model step
     def _prompt(self, step: str, instruction: str, files: dict[str, str], feedback: list[str]) -> str:
-        workspace = "\n\n".join(f"### {p}\n```\n{c}```" for p, c in sorted(files.items())) or "（空工作区）"
+        from researchclaw.pipeline.prompt_inventory import workspace_view, card_view
+        view = workspace_view(files)
+        workspace = "\n\n".join(f"### {p}\n```\n{c}```" for p, c in sorted(view.items())) or "（空工作区）"
         spec = {k: self.spec.get(k) for k in ("topic", "scientific_question", "primary_metric",
                 "secondary_metrics", "validation_level", "datasets", "real_data", "method_requirements",
                 "baselines", "ablations", "entrypoint", "resources", "deferred_validation")}
@@ -161,7 +163,7 @@ class PatchCodeAgent:
         if "result_contract" in self.spec:
             spec["result_contract"] = self.spec["result_contract"]
         if self.spec.get("prepared_data"):  # 仅有实验准备产物时加入，旧项目提示词与缓存不变
-            spec["prepared_data"] = self.spec["prepared_data"]
+            spec["prepared_data"] = card_view(self.spec["prepared_data"])
         parts = [f"## 当前步骤：{step}\n{instruction}",
                  "## ExperimentSpec\n" + json.dumps(spec, ensure_ascii=False, indent=1),
                  "## 实验计划（完整）\n" + self.plan_text,

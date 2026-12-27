@@ -303,7 +303,7 @@ class LLMClient:
 
         last_error: Exception | None = None
 
-        for m in models:
+        for model_index, m in enumerate(models):
             try:
                 from researchclaw.pipeline.activity import emit
                 emit("model", "正在请求模型", status="running", model=m, phase="model")
@@ -339,9 +339,10 @@ class LLMClient:
                     raise LLMAccountError(f"模型服务账户不可用（HTTP {exc.code}：{reason}），"
                                           "需人工处理账户后恢复；未把它当作实现失败重试") from exc
                 from researchclaw.pipeline.activity import emit
-                emit("error", "模型调用未完成，准备检查或切换模型", str(exc),
+                retry_model = model_index+1 < len(models)
+                emit("error", "模型调用未完成，转至已配置的下一模型" if retry_model else "模型调用未完成", str(exc),
                      status="failed", model=m, phase="model")
-                logger.warning("Model %s failed: %s. Trying next.", m, exc)
+                logger.warning("Model %s failed: %s%s", m, exc, ". Trying next." if retry_model else "")
                 last_error = exc
 
         raise RuntimeError(
@@ -420,6 +421,18 @@ class LLMClient:
                     pass
 
                 # Non-retryable errors
+                if status in (400,413,422):
+                    # The service may echo private instructions in its error.
+                    # Publish only a controlled class and transport byte count.
+                    low = body.lower()
+                    large = status==413 or any(hint in low for hint in (
+                        "context length","context_length","maximum context","too many tokens",
+                        "request too large","payload too large","input too long","上下文长度"))
+                    kind = "请求体或上下文超限" if large else "请求格式或参数被拒绝"
+                    size = getattr(e,"request_bytes",None)
+                    e.msg = kind + (f"（请求体 {size} 字节）" if size else "")
+                    if large:
+                        raise
                 if status == 403 and "not allowed to use model" in body:
                     raise  # Model not available — let fallback handle
 
@@ -600,7 +613,7 @@ class LLMClient:
 
             if on_content and self._normalize_wire_api(self.config.wire_api)=='chat_completions':
                 body.update(stream=True,stream_options={'include_usage':True})
-            payload = json.dumps(body).encode("utf-8")
+            payload = json.dumps(body, ensure_ascii=False, separators=(",",":")).encode("utf-8")
             url = self._endpoint_url(self.config.base_url)
 
             headers = {
@@ -620,11 +633,14 @@ class LLMClient:
                     data = self._read_stream_response(resp,on_content) if on_content and body.get('stream') else json.loads(resp.read())
             except (urllib.error.URLError, OSError) as exc:
                 # MetaClaw bridge: fallback to direct LLM if proxy unreachable
-                if self.config.fallback_url:
+                if isinstance(exc,urllib.error.HTTPError):
+                    exc.request_bytes = len(payload)
+                    if 400 <= exc.code < 500:
+                        raise
+                if self.config.fallback_url and self._endpoint_url(self.config.fallback_url) != url:
                     logger.warning(
-                        "Primary endpoint unreachable, falling back to %s: %s",
-                        self.config.fallback_url,
-                        exc,
+                        "Primary endpoint unreachable, falling back to configured endpoint (%s)",
+                        type(exc).__name__,
                     )
                     fallback_url = self._endpoint_url(self.config.fallback_url)
                     fallback_key = self.config.fallback_api_key or self.config.api_key

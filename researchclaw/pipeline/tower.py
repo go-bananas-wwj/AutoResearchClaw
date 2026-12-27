@@ -163,16 +163,24 @@ class Mission:
     stuck: int = 0  # 同一失败连续重复的次数
 
 
-def framework_version() -> str:
+def _loaded_version() -> str:
     """实现链路源码的哈希：mission 失败后框架被修改，恢复时给它新的机会；未改则仍是真失败。"""
     import hashlib
     here = Path(__file__).resolve().parent
     digest = hashlib.sha256()
-    for name in ("tower.py", "patch_agent.py", "execution_contract.py", "experiment_prep.py"):
+    for name in ("tower.py", "patch_agent.py", "execution_contract.py", "experiment_prep.py","prompt_inventory.py"):
         path = here / name
         if path.is_file():
             digest.update(path.read_bytes())
     return digest.hexdigest()[:16]
+
+
+_IMPLEMENTATION_VERSION = _loaded_version()
+
+
+def framework_version() -> str:
+    """Attribute a failure to the worker's code, even if a release arrived mid-step."""
+    return _IMPLEMENTATION_VERSION
 
 
 def _card_structure(card: Any) -> Any:

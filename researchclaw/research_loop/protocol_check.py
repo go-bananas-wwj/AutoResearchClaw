@@ -230,7 +230,14 @@ def review_view(payload: dict) -> dict:
     evidence = {key: ({**item, "sources": index(item["sources"])}
                       if key.startswith("D") and isinstance(item, dict) and "sources" in item else item)
                 for key, item in payload.get("evidence", {}).items()}
+    from researchclaw.pipeline.prompt_inventory import review_inventory
+    evidence, inventory = review_inventory(evidence)
     view = {**payload, "evidence": evidence}
+    if inventory:
+        view["input_inventory"] = inventory
+        for key,row in list(evidence.items()):
+            if key.startswith("E") and isinstance(row,dict) and "receipts" in row:
+                evidence[key] = {**row,"receipts":index(row["receipts"])}
     if "addendum" in view and "observed_reads" in view["addendum"]:
         view["addendum"] = {**view["addendum"], "observed_reads": index(view["addendum"]["observed_reads"])}
     return view

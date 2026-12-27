@@ -1040,7 +1040,8 @@ def audit_implementation(files: dict[str, str], plan: dict, source: dict, llm: A
     # 只有引文对不上而没有实质问题时，要求审查者改正引文重答（最多 2 次）：真实运行中这类审查者自身的
     # 引用失误被当成代码问题派给修复 mission，worker 无从修改而失败。
     from researchclaw.pipeline._helpers import _chat_with_prompt
-    payload = {"confirmed_method": source, "plan": plan, "files": files}
+    from researchclaw.pipeline.prompt_inventory import workspace_view
+    payload = {"confirmed_method": source, "plan": plan, "files": workspace_view(files)}
     if observations:
         payload["observed_interfaces"] = observations
         payload["inspection_scope"] = ("请交叉核对预处理端的写入定义、单位、主键和调用端读取与聚合的语义。"
