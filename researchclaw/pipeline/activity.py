@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextvars
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import functools
 import json
@@ -57,23 +58,31 @@ def emit(kind: str, title: str, detail: Any = "", *, run_dir: Path | None = None
         pass
 
 
+@contextmanager
+def activity_scope(run_dir: Path | None):
+    """Route events for a run or subtask without emitting pipeline lifecycle events."""
+    token = _current.set(Path(run_dir).resolve() if run_dir else None)
+    try:
+        yield
+    finally:
+        _current.reset(token)
+
+
 def observed_run(function):
     @functools.wraps(function)
     def wrapped(*args, **kwargs):
-        token = _current.set(Path(kwargs["run_dir"]))
-        emit("run", "科研任务开始执行", phase="pipeline", status="running",
-             from_stage=int(kwargs.get("from_stage", 1)))
-        try:
-            result = function(*args, **kwargs)
-            last = result[-1] if result else None
-            emit("run", "本轮执行结束", getattr(last, "error", ""), phase="pipeline",
-                 status=getattr(getattr(last, "status", None), "value", "stopped"))
-            return result
-        except Exception as exc:
-            emit("error", "科研任务执行异常", str(exc), phase="pipeline", status="failed")
-            raise
-        finally:
-            _current.reset(token)
+        with activity_scope(kwargs["run_dir"]):
+            emit("run", "科研任务开始执行", phase="pipeline", status="running",
+                 from_stage=int(kwargs.get("from_stage", 1)))
+            try:
+                result = function(*args, **kwargs)
+                last = result[-1] if result else None
+                emit("run", "本轮执行结束", getattr(last, "error", ""), phase="pipeline",
+                     status=getattr(getattr(last, "status", None), "value", "stopped"))
+                return result
+            except Exception as exc:
+                emit("error", "科研任务执行异常", str(exc), phase="pipeline", status="failed")
+                raise
     return wrapped
 
 

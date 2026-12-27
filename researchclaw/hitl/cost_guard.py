@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass, field
+import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from researchclaw.cost_tracker import get_global_tracker
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +52,8 @@ class CostGuard:
     ) -> None:
         self.budget_usd = budget_usd
         self.thresholds = sorted(thresholds)
-        self._notified_thresholds: set[float] = set()
+        self._notified_thresholds: set[tuple[Path | None, float]] = set()
+        self._notification_lock = threading.Lock()
 
     def check(self, run_dir: Path | None = None) -> CostStatus:
         """Check current cost against budget.
@@ -57,7 +61,12 @@ class CostGuard:
         Returns CostStatus with information about whether a threshold
         was breached.
         """
-        total = self._get_total_cost(run_dir)
+        tracker = get_global_tracker(run_dir)
+        try:
+            total = tracker.total_cost_usd
+        except (OSError, json.JSONDecodeError):
+            logger.warning("Unable to read project cost log")
+            total = 0.0
 
         if self.budget_usd <= 0:
             return CostStatus(total_usd=total)
@@ -70,18 +79,19 @@ class CostGuard:
             over_budget=pct >= 1.0,
         )
 
-        # Check thresholds
-        for threshold in self.thresholds:
-            if pct >= threshold and threshold not in self._notified_thresholds:
-                self._notified_thresholds.add(threshold)
-                status.threshold_breached = f"{int(threshold * 100)}%"
-                logger.warning(
-                    "Cost guard: %.1f%% of $%.2f budget used ($%.4f)",
-                    pct * 100,
-                    self.budget_usd,
-                    total,
-                )
-                break
+        with self._notification_lock:
+            for threshold in self.thresholds:
+                key = (tracker.path, threshold)
+                if pct >= threshold and key not in self._notified_thresholds:
+                    self._notified_thresholds.add(key)
+                    status.threshold_breached = f"{int(threshold * 100)}%"
+                    logger.warning(
+                        "Cost guard: %.1f%% of $%.2f budget used ($%.4f)",
+                        pct * 100,
+                        self.budget_usd,
+                        total,
+                    )
+                    break
 
         return status
 
@@ -103,31 +113,3 @@ class CostGuard:
             f"Cost: ${status.total_usd:.4f} / ${status.budget_usd:.2f} "
             f"[{bar}] {status.percent_used:.0f}%"
         )
-
-    def _get_total_cost(self, run_dir: Path | None) -> float:
-        """Read total cost from the global cost tracker or cost log."""
-        # Try global cost tracker
-        try:
-            from researchclaw.cost_tracker import get_global_tracker
-
-            tracker = get_global_tracker()
-            if run_dir is None or getattr(tracker, "path", None) is not None:
-                return tracker.total_cost_usd
-        except Exception:
-            pass
-
-        # Try cost_log.jsonl in run_dir
-        if run_dir is not None:
-            cost_log = run_dir / "cost_log.jsonl"
-            if cost_log.exists():
-                try:
-                    total = 0.0
-                    for line in cost_log.read_text(encoding="utf-8").strip().split("\n"):
-                        if line.strip():
-                            entry = json.loads(line)
-                            total += entry.get("cost_usd", 0.0)
-                    return total
-                except (json.JSONDecodeError, OSError):
-                    pass
-
-        return 0.0

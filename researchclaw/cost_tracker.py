@@ -7,12 +7,14 @@ import json
 import threading
 from pathlib import Path
 
+from researchclaw.pipeline.activity import activity_scope
+
 _current = contextvars.ContextVar("researchclaw_cost_tracker", default=None)
 
 
 class CostTracker:
     def __init__(self, run_dir=None):
-        self.path = Path(run_dir) / "cost_log.jsonl" if run_dir else None
+        self.path = Path(run_dir).resolve() / "cost_log.jsonl" if run_dir else None
         self.lock = threading.RLock()
 
     @property
@@ -39,17 +41,25 @@ class CostTracker:
                 stream.write(json.dumps(record) + "\n")
 
 
-def get_global_tracker():
-    # Compatibility with the existing runner/CostGuard, without cross-run global spend.
-    return _current.get() or CostTracker()
+def get_global_tracker(run_dir: Path | None = None) -> CostTracker:
+    """Reuse the active ledger and lock only for the requested project."""
+    tracker = _current.get()
+    if run_dir is None:
+        return tracker or CostTracker()
+    if tracker and tracker.path and tracker.path.parent == Path(run_dir).resolve():
+        return tracker
+    return CostTracker(run_dir)
 
 
 def tracked_run(function):
     @functools.wraps(function)
     def wrapped(*args, **kwargs):
-        token = _current.set(CostTracker(kwargs.get("run_dir")))
+        run_dir = kwargs.get("run_dir")
+        token = _current.set(get_global_tracker(run_dir) if run_dir else CostTracker())
         try:
-            return function(*args, **kwargs)
+            # Some worker subtasks have a separate run directory and no observed_run.
+            with activity_scope(run_dir):
+                return function(*args, **kwargs)
         finally:
             _current.reset(token)
     return wrapped

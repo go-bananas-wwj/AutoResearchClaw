@@ -90,6 +90,59 @@ def test_missions_run_in_parallel_review_and_merge(tmp_path):
     assert all(m["status"] == "merged" for m in state["missions"])
 
 
+def test_parallel_projects_meter_each_tower_response_once(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from itertools import count
+
+    from researchclaw.cost_tracker import get_global_tracker, tracked_run
+    from researchclaw.llm.client import LLMClient, LLMConfig
+    from researchclaw.pipeline.activity import observed_run, read_activity
+
+    # Force the two independent requirements in each project to overlap.
+    overlap = threading.Barrier(4, timeout=15)
+
+    @tracked_run
+    @observed_run
+    def run(*, run_dir):
+        owner = get_global_tracker()
+        seen = []
+        sequence = count()
+        # Only one project needs a retry. The rejected response still counts.
+        retry = {"M1#0": LAYOUT} if run_dir.name == "a" else {}
+        fake = FakeDeepSeek(workers=retry)
+
+        class OfflineClient(LLMClient):
+            def _call_with_retry(self, model, messages, *args, **kwargs):
+                if re.match(r"## 当前步骤：M[12]#0\b", messages[-1]["content"]):
+                    overlap.wait()
+                seen.append(get_global_tracker())
+                reply = fake.chat(messages[1:], system=messages[0]["content"])
+                reply.model = f"{model}-{next(sequence)}"
+                reply.prompt_tokens = reply.completion_tokens = 100
+                return reply
+
+        client = OfflineClient(LLMConfig(base_url="", api_key="", primary_model=run_dir.name,
+                                         fallback_models=[]))
+        _tower(run_dir, client).run()
+        _tower(run_dir, client).run()  # Resuming merged work must not charge again.
+        expected = 10 if retry else 9  # Coordinator, four workers and four reviews.
+        assert len(fake.calls) == expected
+        charges = [json.loads(line) for line in owner.path.read_text().splitlines()]
+        labels = sorted(f"{run_dir.name}-{i}" for i in range(expected))
+        assert sorted(c["model"] for c in charges) == labels
+        assert owner.total_cost_usd == pytest.approx(0.003 * expected)
+        assert all(t is owner for t in seen)
+        events = [e for e in read_activity(run_dir)["events"] if e["kind"] == "model"]
+        assert len(events) == 2 * expected
+        assert [e["model"] for e in events if e["status"] == "running"] == [run_dir.name] * expected
+        assert sorted(e["model"] for e in events if e["status"] == "completed") == labels
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        projects = [pool.submit(run, run_dir=tmp_path / name) for name in ("a", "b")]
+        for project in projects:
+            project.result()
+
+
 def test_out_of_scope_edit_is_rejected_then_redone(tmp_path):
     llm = FakeDeepSeek(workers={"M1": lambda attempt: f"<<<FILE methods/m2.py>>>\nstolen = 1\n<<<END>>>\n{DONE}\n"
                                 if attempt == 0 else f"<<<FILE methods/m1.py>>>\ndef f():\n    return 'm1 done'\n<<<END>>>\n{DONE}\n"})

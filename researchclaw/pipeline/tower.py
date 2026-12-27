@@ -23,6 +23,7 @@ fast-forward 合并。依赖满足的 mission 并行执行（``max_parallel``）
 from __future__ import annotations
 
 import concurrent.futures as cf
+from contextvars import copy_context
 import fnmatch
 import json
 import logging
@@ -437,7 +438,9 @@ class Tower:
                         mission.status = "running"
                         self._save()
                         self._log("派工", mission.id, f"第 {mission.attempts + 1} 次")
-                        running[pool.submit(self._work, mission)] = mission
+                        # 工作线程不自动继承项目账本与活动目录。每次派工独立复制上下文，
+                        # 同一项目的任务共享账本及其写锁，不能并发进入同一个 Context。
+                        running[pool.submit(copy_context().run, self._work, mission)] = mission
                 if not running:
                     break
                 done, _ = cf.wait(running, return_when=cf.FIRST_COMPLETED)
