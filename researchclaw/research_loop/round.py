@@ -48,7 +48,8 @@ PLAN_SYSTEM = """你是研究生，正在规划本周（一轮）实验。必须
 independent_review 是独立模型的可核对意见，不是用户指令。对照冻结的方案、代码和原始证据审查并回应。
 原则：只验证一个假设、只改一个关键变量；改动要能在指标表上看到可判定的差异；保持已确认的方法与对照可比；
 不得把未实现的东西说成已实现，不得用合成数据冒充真实数据。
-输出 JSON：{"hypothesis": 本轮要验证的假设, "variable_changed": 唯一改动的变量,
+必须显式选择 execution_mode：只读检查、审计、核对数据且不训练时用 audit_only；只有研究方案允许训练、评价时用 formal。纯诊断不能输出正式主指标。
+输出 JSON：{"execution_mode":"audit_only|formal","hypothesis": 本轮要验证的假设, "variable_changed": 唯一改动的变量,
 "change_summary": 代码层面改什么, "implementation_instruction": 交给代码代理的具体指令（文件、函数、要加的诊断输出与结果字段）,
 "figures_instruction": 本轮需要的图（每张图回答什么问题、横纵轴是什么）, "expected_outcome": 若假设成立/不成立各在哪个指标上看到什么,
 "decision_rule": 如何据指标表判定, "cites": [{"source": "artifact:<相对路径>|paper:<paper_id>", "quote": 逐字片段}]}。
@@ -124,6 +125,24 @@ def figure_problems(files: dict[str, str], produced: list[str]) -> list[str]:
     return problems
 
 
+def execution_mode(plan: dict, *, required: bool = False) -> str:
+    """An explicit audit must never fall through to training."""
+    mode = plan.get("execution_mode")
+    instruction = str(plan.get("implementation_instruction", ""))
+    import re
+    read_only = (plan.get("audit_only") is True or bool(re.search(
+        r"(?i)(?:\baudit[_ -]only\b|仅审计|只读诊断|不训练模型|禁止训练|\bno training\b)", instruction)))
+    if mode is None:
+        if read_only:
+            return "audit_only"
+        if required:
+            raise ValueError("本轮缺少 execution_mode，不能推断允许正式训练")
+        return "formal"
+    if mode not in ("formal", "audit_only") or (read_only and mode == "formal"):
+        raise ValueError("执行模式与只读约束冲突，不能启动正式实验")
+    return mode
+
+
 class Round:
     def __init__(self, n: int, *, run_dir: Path, config: Any, llm: Any, charter: dict[str, Any], spec: dict[str, Any],
                  exec_plan: dict[str, Any], plan_text: str, tree: Any, final_round: bool) -> None:
@@ -188,6 +207,10 @@ class Round:
                 f"缺少 {k}" for k in ("hypothesis", "variable_changed", "implementation_instruction", "decision_rule")
                 if not str(reply.get(k) or "").strip()]
             if "_error" not in reply:
+                try:
+                    execution_mode(reply, required=bool(self.exec_plan.get("result_contract")))
+                except ValueError as exc:
+                    errors.append(str(exc))
                 errors += ["cites 不能为空"] if not reply.get("cites") else cite_problems(reply["cites"], self.run_dir)
             if not errors:
                 write_json(self.dir / "plan.json", reply)
@@ -247,6 +270,9 @@ class Round:
 
     def _formal(self, node: str) -> tuple[dict[str, Any], str, Path, Any]:
         """正式运行（detached；进程中断后恢复按节点名重新接上）。返回 (metrics, failure, 运行目录, result)。"""
+        from researchclaw.pipeline.result_checks import scientific_stop
+        if scientific_stop(self.run_dir):
+            raise ValueError("项目已触发停止条件，禁止再次运行")
         from researchclaw.experiment.factory import create_sandbox
         from researchclaw.pipeline.execution_contract import accept_formal_result
         key = f"{self.run_dir.name[-6:]}-{node}"
@@ -311,6 +337,9 @@ class Round:
                            "project": str(project), "elapsed_sec": result.elapsed_sec}
                 if not failure:
                     break
+                from researchclaw.pipeline.result_checks import scientific_stop
+                if scientific_stop(self.run_dir):
+                    raise ValueError("正式实验已声明停止，保留回执，禁止继续重试")
                 feedback = ("正式运行（完整数据）失败：" + failure + "\n--- stdout ---\n" + (result.stdout or "")[-3000:]
                             + "\n--- stderr ---\n" + (result.stderr or "")[-3000:])
             self._emit("未通过，交回修复" if attempt < self.cfg.max_fix_attempts else "修复次数用尽，如实记录",
@@ -366,13 +395,14 @@ class Round:
         write_json(self.dir / "metrics.json", table)
         self._emit("学生撰写汇报")
         payload = {"round": self.n, "plan": plan, "metrics_table": table,
+                   "read_only_diagnostic": outcome.get("diagnostic"),
                    "run_status": {"stage": outcome.get("stage"), "failure": outcome.get("failure"),
                                   "elapsed_sec": outcome.get("elapsed_sec")},
                    "run_log_tail": (self.dir / "run_log.txt").read_text(encoding="utf-8", errors="replace")[-4000:]
                    if (self.dir / "run_log.txt").is_file() else "",
                    "figures": self.meta.get("figures", []), "figure_problems": self.meta.get("figure_problems", []),
                    "success_criteria": self.charter.get("success_criteria"), "history": results_rows(self.run_dir),
-                   "artifact_paths": self._artifact_paths() + [f"{self.rel}/metrics.json", f"{self.rel}/run_log.txt",
+                   "artifact_paths": self._artifact_paths() + ([f"{self.rel}/diagnostic.json"] if outcome.get("diagnostic") else []) + [f"{self.rel}/metrics.json", f"{self.rel}/run_log.txt",
                                                                f"{self.rel}/plan.md"]}
         errors: list[str] = []
         last = None  # 上次未通过的回复：重试时在它上面修正，而不是整份重写
@@ -421,6 +451,7 @@ class Round:
                        "scientific_question", "hypotheses", "success_criteria", "falsification", "baselines",
                        "ablations", "negative_controls", "statistical_design", "primary_metric", "venue")},
                    "plan": plan, "report": report, "metrics_table": read_json(self.dir / "metrics.json"),
+                   "read_only_diagnostic": outcome.get("diagnostic"),
                    "run_status": {"stage": outcome.get("stage"), "failure": outcome.get("failure")},
                    "figures": self.meta.get("figures", []), "figure_problems": self.meta.get("figure_problems", []),
                    "code_diff": _bounded_diff(self.tree.files_at(base["commit"]), after) if after else "（本轮代码未通过关卡）",
@@ -437,12 +468,28 @@ class Round:
 
     # ---------------------------------------------------------------- whole round
     def run(self, previous_review: dict[str, Any] | None) -> dict[str, Any]:
+        from researchclaw.pipeline.result_checks import scientific_stop
+        if scientific_stop(self.run_dir):
+            raise ValueError("项目已触发停止条件，禁止开始新一轮")
         base = self.base(previous_review)
         best = self.tree.best()
         best_before = best.get("metric") if best else None
         plan = self.plan(previous_review, self.tree.files_at(base["commit"]))
-        outcome = self.implement_and_run(plan, base)
-        self.figures(outcome)
+        mode = execution_mode(plan, required=bool(self.exec_plan.get("result_contract")))
+        if mode == "audit_only":
+            from researchclaw.research_loop.diagnostic import run_diagnostic
+            if not (self.dir / "experiment").exists():
+                self._write_workspace(self.tree.files_at(base["commit"]))
+            receipt = run_diagnostic(self.run_dir, self.config, self.llm, self.n)
+            if not receipt.get("ok") or receipt.get("verdict") != "proceed":
+                raise ValueError("只读审计未通过，禁止正式运行：" + str(receipt.get("assessment", "")))
+            outcome = {"stage":"audit_only", "node":None, "metrics":{}, "failure":"",
+                       "diagnostic":{"summary":receipt["summary"], "assessment":receipt["assessment"]}}
+            self._save(outcome=outcome, node=None, figures=[], figure_problems=[])
+            write_json(self.dir / "diagnostic.json", outcome["diagnostic"])
+        else:
+            outcome = self.implement_and_run(plan, base)
+            self.figures(outcome)
         report = self.report(plan, outcome, best_before)
         review = self.review(plan, report, outcome, base)
         from researchclaw.research_loop.common import append_result, now

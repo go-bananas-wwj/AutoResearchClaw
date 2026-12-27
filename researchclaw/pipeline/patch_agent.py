@@ -158,6 +158,8 @@ class PatchCodeAgent:
                 "secondary_metrics", "validation_level", "datasets", "real_data", "method_requirements",
                 "baselines", "ablations", "entrypoint", "resources", "deferred_validation")}
         spec.update({k: self.spec[k] for k in ("benchmark_protocol", "protocol_review", "protocol_actions") if k in self.spec})
+        if "result_contract" in self.spec:
+            spec["result_contract"] = self.spec["result_contract"]
         if self.spec.get("prepared_data"):  # 仅有实验准备产物时加入，旧项目提示词与缓存不变
             spec["prepared_data"] = self.spec["prepared_data"]
         parts = [f"## 当前步骤：{step}\n{instruction}",
@@ -170,6 +172,9 @@ class PatchCodeAgent:
         advice = repair_advice(self.run_dir, 10)
         if advice:
             parts.append(advice)
+        if self.spec.get("result_contract"):
+            from researchclaw.pipeline.result_checks import INSTRUCTIONS
+            parts.append(INSTRUCTIONS)
         parts.append(PROTOCOL)
         return "\n\n".join(parts)
 

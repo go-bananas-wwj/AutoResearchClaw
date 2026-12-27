@@ -234,6 +234,9 @@ class ExperimentTree:
 
     def promote(self, node_id: str, required: tuple[str, ...] = GATES) -> tuple[bool, str]:
         """Make ``node_id`` the best only if every required gate passed and the metric improved."""
+        from researchclaw.pipeline.result_checks import scientific_stop
+        if scientific_stop(self.root.parent):
+            return False, "项目已触发科学停止，禁止晋级"
         node = self.node(node_id)
         if node is None:
             return False, "节点不存在"

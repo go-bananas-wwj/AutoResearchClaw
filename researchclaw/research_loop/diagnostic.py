@@ -159,7 +159,8 @@ def _inputs(root, n):
     plan = _object(plan_path)
     instruction = plan.get("implementation_instruction", "")
     _require(isinstance(instruction, str) and instruction.strip() and plan.get("decision_rule")
-             and (plan.get("audit_only") is True or re.search(r"audit[_ -]only", instruction, re.I)),
+             and (plan.get("execution_mode") == "audit_only" or plan.get("audit_only") is True
+                  or re.search(r"audit[_ -]only|仅审计|只读诊断|不训练模型|禁止训练|no training", instruction, re.I)),
              "冻结计划未明确授权纯诊断")
     charter_path = root / "research_loop/charter.json"
     charter = _object(charter_path)

@@ -134,8 +134,10 @@ def materials(run_dir: Path, config: Any, *, include_supplements: bool = True) -
     if hashlib.sha256(raw).hexdigest() != best["results_sha256"]:
         raise ValueError("正式结果与最佳节点登记的哈希不符")
     results = contract._strict_result_object(raw)
-    if reason := contract.declared_stop(results):
-        raise ValueError(reason)
+    from researchclaw.pipeline.result_checks import observed_checks, scientific_stop
+    reason, incomplete = observed_checks(results, plan, full=True)
+    if reason or incomplete or scientific_stop(run_dir) or contract.declared_stop(results):
+        raise ValueError(reason or "；".join(incomplete) or contract.declared_stop(results) or "项目已触发停止条件")
     scalars = contract._result_scalars(results, strict=True)
     if primary_value(scalars, best["metric_key"], plan) != best["metric"]:
         raise ValueError("最佳节点主指标与正式结果文件不一致")

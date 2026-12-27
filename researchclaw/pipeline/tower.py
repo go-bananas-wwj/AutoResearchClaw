@@ -71,7 +71,7 @@ print("RC_METHOD_CHECKS_OK")
 
 SPEC_KEYS = ("topic", "primary_metric", "secondary_metrics", "validation_level", "datasets", "real_data",
              "prepared_data", "method_requirements", "baselines", "ablations", "entrypoint", "resources",
-             "deferred_validation")
+             "deferred_validation", "result_contract", "protocol_actions")
 
 
 def scaffold(reqs: list[dict], spec: dict | None = None) -> dict[str, str]:

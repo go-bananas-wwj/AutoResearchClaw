@@ -17,6 +17,7 @@ from researchclaw.cost_tracker import tracked_run
 from researchclaw.evolution import EvolutionStore, extract_lessons
 from researchclaw.knowledge.base import write_stage_to_kb
 from researchclaw.pipeline.executor import StageResult, execute_stage
+from researchclaw.pipeline.result_checks import scientific_stop
 from researchclaw.pipeline.stages import (
     DECISION_ROLLBACK,
     MAX_DECISION_PIVOTS,
@@ -516,17 +517,23 @@ def _repair_and_retry_experiment_run(
         # 执行契约路径：正式运行失败回到阶段 10，由同一套补丁/Tower 修复与全部验收关卡处理，
         # 不走旧的整项目重写修复（多文件项目一次性重写易截断，且其重跑不经验收关卡）
         for attempt in range(1, _MAX_EXPERIMENT_RUN_REPAIRS + 1):
+            if scientific_stop(run_dir):
+                return result
             print(f"{prefix} 正式运行失败 — 回到阶段 10 修复并重新验收（第 {attempt}/{_MAX_EXPERIMENT_RUN_REPAIRS} 次）")
             fixed = execute_stage(Stage.CODE_GENERATION, run_dir=run_dir, run_id=run_id, config=config,
                                   adapters=adapters, auto_approve_gates=auto_approve_gates)
-            if fixed.status == StageStatus.FAILED:
+            if fixed.status != StageStatus.DONE:
                 return fixed
+            if scientific_stop(run_dir):
+                return result
             result = execute_stage(stage, run_dir=run_dir, run_id=run_id, config=config,
                                    adapters=adapters, auto_approve_gates=auto_approve_gates)
             if result.status != StageStatus.FAILED:
                 return result
         return result
     for attempt in range(1, _MAX_EXPERIMENT_RUN_REPAIRS + 1):
+        if scientific_stop(run_dir):
+            return result
         logger.warning(
             "[%s] Stage 12 hard failure — repair loop attempt %d/%d",
             run_id, attempt, _MAX_EXPERIMENT_RUN_REPAIRS,
@@ -536,7 +543,7 @@ def _repair_and_retry_experiment_run(
             f"（第 {attempt}/{_MAX_EXPERIMENT_RUN_REPAIRS} 次）"
         )
         _run_experiment_repair(run_dir, config, run_id)
-        if not _promote_best_repair_code(run_dir, run_id):
+        if scientific_stop(run_dir) or not _promote_best_repair_code(run_dir, run_id):
             logger.warning(
                 "[%s] No repaired code with real metrics — stop retrying", run_id
             )
@@ -617,6 +624,11 @@ def execute_pipeline(
         started = _should_start(stage, from_stage, started)
         if not started:
             continue
+        if scientific_stop(run_dir):
+            results.append(StageResult(stage=stage, status=StageStatus.FAILED,
+                                       artifacts=(), evidence_refs=("scientific_stop.json",),
+                                       error="已记录科学停止，不能继续执行或写作"))
+            break
 
         # ── Check for cancellation before each stage ──
         if cancel_event is not None and cancel_event.is_set():
@@ -961,9 +973,10 @@ def execute_pipeline(
         if result.status == StageStatus.FAILED:
             if skip_noncritical and stage in NONCRITICAL_STAGES:
                 logger.warning("Noncritical stage %s failed - skipping", stage.name)
-            elif stage == Stage.EXPERIMENT_RUN and not (run_dir / "replication.json").exists() and getattr(
+            elif (stage == Stage.EXPERIMENT_RUN and not (run_dir / "replication.json").exists()
+                  and not scientific_stop(run_dir) and getattr(
                 getattr(config.experiment, "repair", None), "enabled", False
-            ):
+            )):
                 # 阶段 12 硬失败不再直接终止整条流水线：修复循环 + 回写代码 + 重试
                 retried = _repair_and_retry_experiment_run(
                     stage=stage,
@@ -974,10 +987,12 @@ def execute_pipeline(
                     auto_approve_gates=auto_approve_gates,
                     prefix=prefix,
                 )
-                if retried is None or retried.status == StageStatus.FAILED:
+                if retried is None:
                     break
                 result = retried
                 results.append(result)
+                if result.status != StageStatus.DONE or scientific_stop(run_dir):
+                    break
             else:
                 break
 
