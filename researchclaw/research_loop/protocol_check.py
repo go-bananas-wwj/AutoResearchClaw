@@ -205,6 +205,8 @@ def materials(run_dir: Path, config: Any, *, include_supplements: bool = True,
                                          "excerpts": processing["excerpts"],
                                          "limitations": processing["report"]["limitations"],
                                          "requested": [r["id"] for r in processing["report"]["findings"]]}
+                if processing.get("provider"):
+                    payload["processing"]["provider"] = processing["provider"]
                 evidence.update({f"P{i}": row for i, row in enumerate(processing["report"]["findings"], 1)})
                 from researchclaw.research_loop.corrigendum import verify_record
                 changes = verify_record(run_dir, best)
@@ -246,8 +248,12 @@ def _instructions(payload: dict) -> str:
         text += ("\nP 为事后处理链溯源，见 processing.excerpts。须亲自检查版本、源码调用与覆盖参数。"
                  "P 不能改写正式记录或证明事前已冻结，明确区分产品证据、软件默认值与真实作业配置。"
                  "若对 processing.requested 的检查判为 pass，必须同时引用对应 P 与此前的 A。"
-                 "若缺失的记录仍无法核实且是必需门槛，保留 revise 或 stop，不得凭猜测判通过。"
-                 "严格区分仅使用某一输入的消融和另行训练的同类逻辑回归，不能混用名称。")
+                 "若缺失的记录仍无法核实且是必需门槛，保留 revise 或 stop，不得凭猜测判通过。")
+        if payload["processing"].get("provider"):
+            text += "核对每项比较所用的实际代码与数据来源，不能把复用同一测量的不同名称当作独立实验。"
+        else:
+            # Preserve the exact original prompt hash for historical receipts only.
+            text += "严格区分仅使用某一输入的消融和另行训练的同类逻辑回归，不能混用名称。"
     if "corrigendum" in payload:
         text += ("\nC 是原始输出保留不变的具名更正，J1 是本批实测任务参数汇总。按更正后的合并声明审核，但必须保留原始矛盾。"
                  "逐项判断能否支持明确标为事后、非确认性的有限结论。严禁追认原有事前冻结或掩盖负结果。"
@@ -383,6 +389,7 @@ def review(run_dir: Path, config: Any) -> dict:
         if not feedback:
             original = {k: reply[k] for k in ("assessment", "verdict", "checks")}
             receipt = {**original, "at": now(), "input_hash": key, "reply_hash": fingerprint(original),
+                       "model":config.llm.primary_model,
                        "node": payload["best"]["node"], "results_sha256": payload["best"]["results_sha256"],
                        "protocol_review_hash": payload["protocol_review"]["input_hash"]}
             write_json(root / "check.json", receipt)

@@ -93,6 +93,20 @@ def _versions(text):
     return result
 
 
+def available(root, config):
+    """Advertise this adapter only for actual products with registered job IDs."""
+    data = config.experiment.execution_check.data_base
+    if not data:
+        return False
+    try:
+        path = _bound(Path(data).resolve(), f"runs/{root.name}/data_manifest.json")
+        rows = json.loads(path.read_text(encoding="utf-8"))["entries"]
+        return any(row.get("kind") == "insar_product" and isinstance(row.get("hyp3_job_id"), str)
+                   and _JOB_ID.fullmatch(row["hyp3_job_id"]) for row in rows)
+    except (ValueError,OSError,KeyError,TypeError,AttributeError):
+        return False
+
+
 def _inventory(root, base, issues):
     manifest = _bound(base, f"runs/{root.name}/data_manifest.json")
     raw = manifest.read_bytes()

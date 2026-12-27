@@ -37,20 +37,27 @@ def _base(run, best, prior):
     directory = run / "research_loop/protocol_checks" / prior["input_hash"]
     payload = read_json(directory / "evidence.json")
     from researchclaw.research_loop.protocol_check import _instructions, validate
-    key = fingerprint([_instructions(payload), "deepseek-flash", payload])
+    key = fingerprint([_instructions(payload), prior.get("model","deepseek-flash"), payload])
     if (key != prior["input_hash"] or prior != read_json(directory / "check.json")
             or payload["best"] != best or payload["processing"]["receipt_hash"] != version["receipt_hash"]
             or validate({k: prior[k] for k in ("verdict", "assessment", "checks")}, payload)):
         raise ValueError("更正前的来源、复核或实验不一致")
     required = {c["id"]: c for c in prior["checks"] if c["status"] != "pass"}
-    data = processing_provenance.snapshot(run)
-    index = data["index"]
-    if not data["ok"] or index["registered_jobs"] != index["job_parameters"]["matched_jobs"]:
-        raise ValueError("实际作业参数未覆盖全部产品")
     sources = {k: v for k, v in payload["evidence"].items() if k.startswith(("R", "A", "P"))}
     sources.update(version["excerpts"])
-    sources["J1"] = {"versions": index["versions"], "parameters": index["job_parameters"],
-                     "scope": index["scope"], "digest": fingerprint(data["hashes"])}
+    if version.get("provider") == "execution":
+        execution = payload["evidence"]["E1"]
+        if execution["node"] != best["node"]:
+            raise ValueError("更正与原始正式运行不一致")
+        sources["J1"] = {"commit":best["commit"], "execution":execution,
+                         "scope":"仅核对已登记执行代码和回执，不能据此推断上游产品处理参数或新观测。"}
+    else:
+        data = processing_provenance.snapshot(run)
+        index = data["index"]
+        if not data["ok"] or index["registered_jobs"] != index["job_parameters"]["matched_jobs"]:
+            raise ValueError("实际作业参数未覆盖全部产品")
+        sources["J1"] = {"versions": index["versions"], "parameters": index["job_parameters"],
+                         "scope": index["scope"], "digest": fingerprint(data["hashes"])}
     return {"review": required, "evidence": sources, "formal": payload["results"],
             "registered_requirements": {k: payload["requirements"][k] for k in required},
             "disclosures": (jobs.read_job(run) or {}).get("response_review", {}).get("disclosures", [])}
@@ -127,7 +134,7 @@ def prepare(*, run_dir, config, client_factory):
         raise ValueError("更正前后输入不一致或已请求停止")
     write_json(folder / "receipt.json", {"record_sha256": fingerprint(plan),
                "checked_at": now(), "job_evidence": payload["evidence"]["J1"],
-               "scope":"锁定事后解释后重新比对既有官方作业回执、版本来源和原始结果，无新观测、不代表原实验事前冻结。"})
+               "scope":"锁定事后解释后重新比对原执行回执、来源和原始结果，无新观测、不代表原实验事前冻结。"})
     verify_record(run_dir, best)
 
 
