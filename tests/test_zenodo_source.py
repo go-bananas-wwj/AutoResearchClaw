@@ -102,6 +102,25 @@ def test_wrong_identifiers_never_issue_requests(tmp_path, archive, source):
     assert errors and not archive.calls
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_archive_requires_the_selected_document_pin_before_catalogue_access(tmp_path, archive, resume):
+    proposal = _plan(tmp_path)
+    if resume:
+        plan = validated(tmp_path, proposal)
+        next((tmp_path / "stage-09/catalogue").glob("*.json")).unlink()
+        archive.calls.clear()
+    manifest = tmp_path / "ideation_evidence/manifest.json"
+    data = json.loads(manifest.read_text())
+    data["papers"][0].pop("asset_document_hash")
+    manifest.write_text(json.dumps(data))
+    if resume:
+        with pytest.raises(ValueError, match="入选文献"):
+            acquire(tmp_path, tmp_path / "data", plan)
+    else:
+        assert planner.validate(proposal, tmp_path, {})[0]
+    assert not archive.calls
+
+
 @pytest.mark.parametrize(
     "fault",
     [

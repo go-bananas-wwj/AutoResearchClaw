@@ -42,7 +42,14 @@ def case(project, monkeypatch):
     old, fresh = "https://example.invalid/old.csv", "https://example.invalid/independent.csv"
     text = root / "ideation_evidence/related work/p-1/fulltext.txt"
     evidence = "Independent held out records"
-    text.write_text(text.read_text() + f"\n{evidence} {fresh}\n")
+    body = text.read_text() + f"\n{evidence} {fresh}\n"
+    document = {"pages": [{"location": "Appendix", "text": body}]}
+    text.write_text("Appendix\n" + body)
+    write_json(root / "ideation_evidence/fulltext/p-1.json", document)
+    manifest_path = root / "ideation_evidence/manifest.json"
+    manifest = read_json(manifest_path)
+    manifest["papers"][0]["asset_document_hash"] = fingerprint(document)
+    write_json(manifest_path, manifest)
     proposal = read_json(root / "stage-09/data_plan.json")
     proposal["acquisitions"] = [{"tool": "http_file", "target": "old", "params": {"url": old}}]
     material = protocol_review.materials(root, proposal)

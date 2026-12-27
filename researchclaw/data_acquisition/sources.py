@@ -12,12 +12,14 @@ jobs instead of paying twice.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import io
 import json
 import logging
 import os
 import re
+import tempfile
 import time
 import zipfile
 from dataclasses import dataclass, field
@@ -43,6 +45,7 @@ PC_STAC = "https://planetarycomputer.microsoft.com/api/stac/v1"
 PC_SAS = "https://planetarycomputer.microsoft.com/api/sas/v1/token"
 INSAR_KEEP = ("_wrapped_phase.tif", "_corr.tif", "_unw_phase.tif", "_conncomp.tif",
               "_lv_theta.tif", "_lv_phi.tif", "_dem.tif", ".txt", ".md")
+_JOB_PRIORITY = {"SUCCEEDED": 3, "RUNNING": 2, "PENDING": 1}
 
 
 def _component(value: str) -> str:
@@ -88,6 +91,11 @@ class Context:
         elif metadata.get("kind") in ("http_file", "zenodo_record"):
             # A new validator or license can describe the same physical bytes.
             previous.update(metadata)
+        elif metadata.get("kind") == "insar_product":
+            for key in ("kind", "hyp3_job_id", "looks", "burst", "granules", "target"):
+                if key in previous and previous[key] != metadata[key]:
+                    raise ValueError("HyP3 清单中的产品标识与实际作业不一致")
+                previous.setdefault(key, metadata[key])
         # Preserve the recorded hash on reuse. Manifest.verify checks it again.
         self.file_ids.add(entry_id)
 
@@ -152,7 +160,59 @@ def _pairs(scenes: list[dict[str, Any]], neighbours: int) -> list[tuple[str, str
 
 
 def _pair_key(looks, pair):
-    return request_key("hyp3/INSAR_ISCE_BURST", {"granules":list(pair),"looks":looks})
+    return request_key("hyp3/INSAR_ISCE_BURST", {"granules": list(pair), "looks": looks})
+
+
+def _matches_job(directory: Path, job_id: str) -> bool:
+    marker = directory / ".complete"
+    return marker.is_file() and not marker.is_symlink() and marker.read_text().strip() == job_id
+
+
+def product_paths(root: Path, looks: str, burst: str, pair, job_id: str) -> tuple[Path, Path]:
+    """Keep old exact matches readable. Never share a filename or date alone across jobs."""
+    if not isinstance(job_id, str) or not job_id.strip() or job_id.strip() != job_id:
+        raise ValueError("HyP3 产品缺少有效的作业编号")
+    dates = _component(f"{pair[0][14:22]}_{pair[1][14:22]}")
+    key = request_key("hyp3/product", [job_id, burst, looks, list(pair)])
+    folder = root / _component(looks) / _component(burst)
+    legacy, current = folder / dates, folder / f"{dates}-{key}"
+    archive = root / "_downloads" / f"{key}.zip"
+    for path in (legacy, current, archive, archive.with_suffix(".zip.part"), archive.with_suffix(".lock")):
+        if path.resolve() != path.absolute():
+            raise ValueError("HyP3 缓存路径包含符号链接")
+    return (legacy if _matches_job(legacy, job_id) else current), archive
+
+
+def cached_product(root: Path, looks: str, burst: str, pair, job_id: str) -> bool:
+    if not job_id:
+        return False
+    directory, _ = product_paths(root, looks, burst, pair, job_id)
+    return _matches_job(directory, job_id) and any(
+        p.is_file() and not p.is_symlink() and p.stat().st_size > 0 for p in directory.glob("*.tif")
+    )
+
+
+def _receipt_pairs(path: Path) -> set[tuple[str, str, str]]:
+    """Read acknowledged jobs only. An unreadable receipt must not authorize payment."""
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("HyP3 提交回执路径无效")
+    if not path.exists():
+        return set()
+    result = set()
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if (not isinstance(row, dict) or not isinstance(row.get("looks"), str) or not row["looks"]
+                    or not isinstance(row.get("pairs"), list)):
+                raise ValueError("HyP3 提交回执格式无效，无法核对历史付费")
+            for pair in row["pairs"]:
+                if (not isinstance(pair, list) or len(pair) != 2
+                        or not all(isinstance(g, str) and g for g in pair)):
+                    raise ValueError("HyP3 提交回执缺少完整影像对，无法核对历史付费")
+                result.add((row["looks"], *pair))
+    return result
 
 
 class Hyp3:
@@ -255,6 +315,26 @@ def product_expired(job: dict) -> bool:
         return True
 
 
+def _matching_jobs(ctx, looks, wanted, listing):
+    """Submission and collection must agree about duplicate jobs, even if their listing order changes."""
+    def rank(pair, job):
+        expired = product_expired(job)
+        status = job.get("status_code")
+        cached = expired and status == "SUCCEEDED" and cached_product(
+            _shared(ctx, "hyp3"), looks, wanted[pair], pair, job.get("job_id"))
+        return (status != "FAILED", not expired, _JOB_PRIORITY.get(status, 0), bool(job.get("files")), cached)
+
+    matches = {}
+    for job in listing:
+        params = job["job_parameters"]
+        pair = tuple(params["granules"])
+        if pair not in wanted or params.get("looks", "20x4") != looks:
+            continue
+        if pair not in matches or rank(pair, job) > rank(pair, matches[pair]):
+            matches[pair] = job
+    return matches
+
+
 def terminal_failures(jobs):
     """Only explicit failed pairs with no viable or in-flight duplicate."""
     failed, others = {}, set()
@@ -273,6 +353,7 @@ def preview_processed(estimates: dict, lookup: dict) -> dict:
     if "jobs" not in lookup:
         lookup["jobs"] = {}
         lookup["expired"] = set()
+        lookup["expired_ids"] = {}
         try:
             remote = Hyp3(earthdata_token()).all_jobs()
             lookup["terminal_failures"] = terminal_failures(remote)
@@ -281,6 +362,8 @@ def preview_processed(estimates: dict, lookup: dict) -> dict:
                 key = (params.get("looks", "20x4"), *params["granules"])
                 if product_expired(job):
                     lookup["expired"].add(key)
+                    if job.get("status_code") == "SUCCEEDED" and job.get("job_id") and job.get("files"):
+                        lookup["expired_ids"].setdefault(key, set()).add(job["job_id"])
                 elif job.get("status_code") == "SUCCEEDED" and job.get("files"):
                     lookup["jobs"].setdefault(key, job)
         except Exception as exc:
@@ -327,14 +410,7 @@ class AsfInsarBurst:
         receipts = directory / self.progress_file
         if not receipts.is_file() and not received:
             return {}
-        submitted = set()
-        if receipts.is_file():
-            with receipts.open(encoding="utf-8") as stream:
-                for line in stream:
-                    if not line.strip():
-                        continue
-                    row = json.loads(line)
-                    submitted.update((row["looks"],*pair) for pair in row["pairs"])
+        submitted = _receipt_pairs(receipts)
         return {"submitted_jobs":len(submitted),"registered_products":len(received)}
 
     describe = ("Sentinel-1 IW 突发（burst）干涉对，按所属 target 的 lat/lon 自动检索覆盖该点的 burst（每个飞行方向取影像最多者），"
@@ -411,11 +487,9 @@ class AsfInsarBurst:
         wanted = self._selection(params, ctx)
         # Acknowledged submissions survive a stage archive. A temporary hole
         # in the remote list is not authorization to pay for the pair again.
-        receipts = ctx.manifest.manifest_dir / "hyp3_submissions.jsonl"
-        if not ctx.submitted_pairs and receipts.is_file():
-            for line in receipts.read_text(encoding="utf-8").splitlines():
-                saved = json.loads(line)
-                ctx.submitted_pairs.update((saved["looks"], *p) for p in saved["pairs"])
+        receipts = ctx.manifest.manifest_dir / self.progress_file
+        if not ctx.submitted_pairs:
+            ctx.submitted_pairs.update(_receipt_pairs(receipts))
 
         def record(chunk: list[tuple[str, str]]) -> None:
             receipts.parent.mkdir(parents=True, exist_ok=True)
@@ -426,28 +500,35 @@ class AsfInsarBurst:
 
         if all((looks, *pair) in ctx.submitted_pairs for pair in wanted):
             return
-        journal = Submissions(_shared(ctx,"requests"))
+        journal = Submissions(_shared(ctx, "requests"))
         hyp3 = Hyp3(earthdata_token())
-        known = {}
-        for job in hyp3.all_jobs():
-            params_used = job["job_parameters"]
-            pair = tuple(params_used["granules"])
-            if params_used.get("looks", "20x4") != looks or job.get("status_code") == "FAILED":
-                continue
-            if pair not in known or product_expired(known[pair]):
-                known[pair] = job
-        journal.observed(_pair_key(looks,pair) for pair in wanted if pair in known)
-        reserved = journal.existing(_pair_key(looks,pair) for pair in wanted if pair not in known)
+        known = _matching_jobs(ctx, looks, wanted, hyp3.all_jobs())
+        # A processing failure is still an accepted job, unlike a rejected POST.
+        journal.observed(_pair_key(looks, pair) for pair in wanted if pair in known)
+        unknown = {_pair_key(looks, pair) for pair in wanted if pair not in known}
+        reserved = journal.existing(unknown)
+        # Older workers wrote only per-project receipts. Import them before
+        # authorizing any new payment, including after a shared DB restore.
+        runs = ctx.base / "runs"
+        if unknown - reserved and runs.exists():
+            if runs.resolve() != ctx.base.resolve() / "runs":
+                raise ValueError("HyP3 历史回执目录无效")
+            for folder in runs.iterdir():
+                ctx.check_stop()
+                if folder.is_dir():
+                    rows = _receipt_pairs(folder / self.progress_file)
+                    if rows:
+                        journal.observed(_pair_key(spec, pair) for spec, *pair in rows)
+            reserved = journal.existing(unknown)
         if reserved:
             ctx.emit("等待远端提交回执", f"{len(reserved)} 项已登记，先查询状态，不重复提交")
         pending: dict[str, list[tuple[str, str]]] = {}
         for pair, burst in wanted.items():
             if pair in known and product_expired(known[pair]):
-                folder = _shared(ctx, "hyp3", looks, burst, f"{pair[0][14:22]}_{pair[1][14:22]}")
-                if not (folder / ".complete").is_file():
+                if not cached_product(_shared(ctx, "hyp3"), looks, burst, pair, known[pair].get("job_id")):
                     raise RuntimeError(f"HyP3 {burst} {looks} 产物过期且未缓存；需重新规划，不自动重复付费")
             if (pair not in known and (looks, *pair) not in ctx.submitted_pairs
-                    and _pair_key(looks,pair) not in reserved):
+                    and _pair_key(looks, pair) not in reserved):
                 pending.setdefault(burst, []).append(pair)
         for burst, missing in pending.items():
             ctx.check_stop()
@@ -466,24 +547,13 @@ class AsfInsarBurst:
         collected = set()
         stalled = 0
         high_water = {}
-        priority = {"SUCCEEDED": 3, "RUNNING": 2, "PENDING": 1}
-        journal = Submissions(_shared(ctx,"requests"))
-        waiting = {pair:_pair_key(looks,pair) for pair in wanted}
+        journal = Submissions(_shared(ctx, "requests"))
+        waiting = {pair: _pair_key(looks, pair) for pair in wanted}
         reserved = journal.existing(waiting.values())
-        waiting = {pair:key for pair,key in waiting.items() if key in reserved}
+        waiting = {pair: key for pair, key in waiting.items() if key in reserved}
         while True:
             ctx.check_stop()
-            jobs = {}
-            for candidate in hyp3.all_jobs(refresh=True):
-                params_used = candidate["job_parameters"]
-                pair = tuple(params_used["granules"])
-                if pair not in wanted or params_used.get("looks", "20x4") != looks:
-                    continue
-                # A failed historical duplicate must not hide an active or successful job.
-                existing = jobs.get(pair)
-                if not existing or (not product_expired(candidate), priority.get(candidate["status_code"], 0)) > (
-                        not product_expired(existing), priority.get(existing["status_code"], 0)):
-                    jobs[pair] = candidate
+            jobs = _matching_jobs(ctx, looks, wanted, hyp3.all_jobs(refresh=True))
             visible = waiting.keys() & jobs.keys()
             if visible:
                 journal.observed(waiting[pair] for pair in visible)
@@ -503,7 +573,7 @@ class AsfInsarBurst:
                     else:
                         status = "INCOMPLETE"
                 counts[status] = counts.get(status, 0) + 1
-                rank = priority.get(status, 0)
+                rank = _JOB_PRIORITY.get(status, 0)
                 if rank > high_water.get(pair, -1):
                     high_water[pair] = rank
                     progressed = True
@@ -518,40 +588,70 @@ class AsfInsarBurst:
             _sleep(ctx, min(ctx.poll_sec, 60))
 
     def _collect(self, pair: tuple[str, str], burst: str, job: dict[str, Any], ctx: Context, looks: str) -> bool:
-        pair_id = f"{pair[0][14:22]}_{pair[1][14:22]}"
-        product_dir = _shared(ctx, "hyp3", looks, burst, pair_id)
         if not job.get("files"):
             return False
+        job_id = job["job_id"]
+        product_dir, zpath = product_paths(_shared(ctx, "hyp3"), looks, burst, pair, job_id)
         info = job["files"][0]
-        if not (product_dir / ".complete").is_file():
-            zpath = _shared(ctx, "hyp3", "_downloads", info["filename"])
-            fetch(info["url"], zpath, expected_size=int(info["size"]))
-            try:
-                with zipfile.ZipFile(zpath) as archive:
-                    if archive.testzip():
-                        raise zipfile.BadZipFile("CRC 校验失败")
-                    if not any(m.endswith(INSAR_KEEP) and m.endswith(".tif") for m in archive.namelist()):
-                        raise zipfile.BadZipFile("缺少栅格产品")
-                    product_dir.mkdir(parents=True, exist_ok=True)
-                    for member in archive.namelist():
-                        if member.endswith(INSAR_KEEP):
-                            output = _shared(ctx, "hyp3", looks, burst, pair_id, Path(member).name)
-                            with archive.open(member) as src, output.open("wb") as dst:
-                                dst.write(src.read())
-            except (zipfile.BadZipFile, OSError) as exc:
-                logger.warning("product %s corrupt, will re-download: %s", pair_id, exc)
-                zpath.unlink(missing_ok=True)
-                return False
-            (product_dir / ".complete").write_text(job["job_id"])
-            zpath.unlink(missing_ok=True)
+        if not _matches_job(product_dir, job_id):
+            if product_expired(job):
+                raise RuntimeError("HyP3 产品已过期，缺少同一作业的有效缓存")
+            zpath.parent.mkdir(parents=True, exist_ok=True)
+            # Two projects may collect the same job while a download is in progress.
+            # Serialize its resumable .part file and publish only complete directories.
+            with zpath.with_suffix(".lock").open("a") as lock:
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        _sleep(ctx, 0.25)
+                ctx.check_stop()
+                if not _matches_job(product_dir, job_id):
+                    if product_dir.exists():
+                        raise ValueError("HyP3 现有缓存与作业编号不一致，拒绝覆盖")
+                    fetch(info["url"], zpath, expected_size=int(info["size"]))
+                    try:
+                        self._unpack(zpath, product_dir, job_id)
+                    except (zipfile.BadZipFile, OSError) as exc:
+                        logger.warning("product %s corrupt, will re-download: %s", product_dir.name, exc)
+                        zpath.unlink(missing_ok=True)
+                        return False
+                    zpath.unlink(missing_ok=True)
         for path in sorted(product_dir.iterdir()):
-            entry_id = f"{ctx.target['id']}/{burst}/{pair_id}/{path.name}"
             if path.name.endswith(INSAR_KEEP):
+                entry_id = f"{ctx.target['id']}/{burst}/{product_dir.name}/{path.name}"
+                previous = ctx.manifest.get(entry_id)
+                # Different looks can share legacy dates and filenames. Keep the
+                # disambiguated ID stable after the other selection is retired.
+                alternate = f"{ctx.target['id']}/{burst}/{zpath.stem}/{path.name}"
+                if alternate in ctx.manifest or (
+                        previous and previous.get("path") != str(path.relative_to(ctx.manifest.root))):
+                    entry_id = alternate
                 ctx.register(entry_id, path, source_url=info["url"].split("?")[0], kind="insar_product",
                              license="Contains modified Copernicus Sentinel data; ASF HyP3",
                              target=ctx.target["id"], burst=burst, granules=list(pair),
-                             hyp3_job_id=job["job_id"], looks=looks)
+                             hyp3_job_id=job_id, looks=looks)
         return any(p.stat().st_size > 0 for p in product_dir.glob("*.tif"))
+
+    @staticmethod
+    def _unpack(zpath: Path, product_dir: Path, job_id: str) -> None:
+        product_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=product_dir.parent) as working:
+            staged = Path(working) / "product"
+            staged.mkdir()
+            with zipfile.ZipFile(zpath) as archive:
+                if archive.testzip():
+                    raise zipfile.BadZipFile("CRC 校验失败")
+                for member in archive.infolist():
+                    if member.filename.endswith(INSAR_KEEP):
+                        output = staged / _component(Path(member.filename).name)
+                        with archive.open(member) as src, output.open("xb") as dst:
+                            dst.write(src.read())
+            if not any(p.stat().st_size > 0 for p in staged.glob("*.tif")):
+                raise zipfile.BadZipFile("缺少栅格产品")
+            (staged / ".complete").write_text(job_id)
+            staged.rename(product_dir)
 
 
 # ------------------------------------------------------------------ Planetary Computer STAC

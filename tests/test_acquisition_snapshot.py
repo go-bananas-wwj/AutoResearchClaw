@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import zipfile
 from types import SimpleNamespace
@@ -108,6 +109,119 @@ def test_submit_once_for_two_requests_and_collect_from_frozen_pairs(tmp_path, mo
     saved = json.loads((root / "hyp3_submissions.jsonl").read_text())
     assert saved["pairs"] == [list(pair)]
     assert Manifest(root).verify()["files"] == 1
+
+
+def test_collection_never_relabels_or_overwrites_a_legacy_job(tmp_path, monkeypatch):
+    pair = ("a" * 14 + "20260101", "b" * 14 + "20260102")
+    folder = tmp_path / "shared/hyp3/10x2/burst/20260101_20260102"
+    folder.mkdir(parents=True)
+    (folder / ".complete").write_text("old")
+    (folder / "x_corr.tif").write_bytes(b"previous")
+    unbound = tmp_path / "shared/hyp3/_downloads/same.zip"
+    unbound.parent.mkdir()
+    unbound.write_bytes(b"unbound")
+    tool = sources.AsfInsarBurst()
+    downloads = []
+
+    def fetch(url, path, **kwargs):
+        assert path != unbound
+        downloads.append(url)
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("x_corr.tif", b"new")
+
+    monkeypatch.setattr(sources, "fetch", fetch)
+
+    def collect(name, job_id="new", expired=False):
+        ctx = sources.Context(tmp_path, Manifest(tmp_path / "runs" / name, files_root=tmp_path),
+                              {"id": "target"}, lambda: False, Mock(), 0)
+        job = {"job_id": job_id, "expiration_time": "2001-01-01" if expired else None,
+               "files": [{"filename": "same.zip", "size": 7, "url": "https://example.invalid/" + job_id}]}
+        assert tool._collect(pair, "burst", job, ctx, "10x2")
+        ctx.manifest.save()
+        assert ctx.manifest.verify()["ok"]
+        entry, = ctx.manifest.data["entries"]
+        assert entry["hyp3_job_id"] == job_id
+        return tmp_path / entry["path"]
+
+    assert collect("original", "old", expired=True) == folder / "x_corr.tif"
+    with pytest.raises(RuntimeError, match="过期"):
+        collect("expired", expired=True)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first, second = workers.map(collect, ["first", "second"])
+    assert first == second and first.read_bytes() == b"new"
+    assert first.parent != folder and (first.parent / ".complete").read_text() == "new"
+    assert collect("second", expired=True) == first
+    assert downloads == ["https://example.invalid/new"]
+    assert (folder / ".complete").read_text() == "old"
+    assert (folder / "x_corr.tif").read_bytes() == b"previous"
+    assert unbound.read_bytes() == b"unbound"
+
+
+def test_expired_recovery_requires_a_matching_cached_job(tmp_path, monkeypatch):
+    pair = ("a" * 14 + "20260101", "b" * 14 + "20260102")
+    folder = tmp_path / "shared/hyp3/10x2/burst/20260101_20260102"
+    folder.mkdir(parents=True)
+    (folder / ".complete").write_text("old")
+    (folder / "x_corr.tif").write_bytes(b"previous")
+    job = {"job_parameters": {"looks": "10x2", "granules": list(pair)}, "job_id": "other",
+           "status_code": "SUCCEEDED", "expiration_time": "2001-01-01T00:00:00Z",
+           "files": [{"filename": "same.zip", "size": 7, "url": "https://example.invalid/job"}]}
+    remote = Mock()
+    remote.all_jobs.return_value = [job]
+    tool = sources.AsfInsarBurst()
+    monkeypatch.setattr(tool, "plan", lambda *a: {"burst": {"pairs": [pair]}})
+    monkeypatch.setattr(sources, "earthdata_token", lambda: None)
+    monkeypatch.setattr(sources, "Hyp3", lambda _: remote)
+    monkeypatch.setattr(sources, "fetch", lambda *args, **kwargs: pytest.fail("downloaded expired product"))
+    ctx = sources.Context(tmp_path, Manifest(tmp_path / "runs/rc-next", files_root=tmp_path),
+                          {"id": "target"}, lambda: False, Mock(), 0)
+    with pytest.raises(RuntimeError, match="过期"):
+        tool.submit({}, ctx)
+    remote.all_jobs.return_value.append({**job, "job_id": "old"})
+    for listing in (remote.all_jobs.return_value, list(reversed(remote.all_jobs.return_value))):
+        remote.all_jobs.return_value = listing
+        tool.submit({}, ctx)
+        assert tool.acquire({}, ctx)["pairs"] == 1
+        entry, = ctx.manifest.data["entries"]
+        assert entry["hyp3_job_id"] == "old"
+    remote.submit.assert_not_called()
+
+
+def test_waiting_for_a_shared_product_honors_cancellation(tmp_path, monkeypatch):
+    job = {"job_id": "j", "files": [{"filename": "same.zip", "size": 7, "url": "https://example.invalid/job"}]}
+    ctx = sources.Context(tmp_path, Manifest(tmp_path / "runs/rc-next", files_root=tmp_path),
+                          {"id": "target"}, lambda: True, Mock(), 0)
+    lock = Mock(side_effect=BlockingIOError())
+    monkeypatch.setattr(sources.fcntl, "flock", lock)
+    monkeypatch.setattr(sources, "fetch", lambda *args, **kwargs: pytest.fail("downloaded on cancellation"))
+    with pytest.raises(InterruptedError):
+        sources.AsfInsarBurst()._collect(("first", "second"), "burst", job, ctx, "10x2")
+    lock.assert_called_once()
+
+
+def test_distinct_legacy_looks_keep_their_file_ids_after_one_is_retired(tmp_path, monkeypatch):
+    pair = ("a" * 14 + "20260101", "b" * 14 + "20260102")
+    manifest = Manifest(tmp_path / "runs/rc-next", files_root=tmp_path)
+    tool = sources.AsfInsarBurst()
+    monkeypatch.setattr(sources, "fetch", lambda *a, **kw: pytest.fail("redownloaded a matching legacy product"))
+
+    def collect(looks):
+        ctx = sources.Context(tmp_path, manifest, {"id": "target"}, lambda: False, Mock(), 0)
+        job = {"job_id": "job-" + looks, "files": [{"url": "https://example.invalid/" + looks}]}
+        assert tool._collect(pair, "burst", job, ctx, looks)
+        key, = ctx.file_ids
+        return key
+
+    for looks in ("10x2", "20x4"):
+        folder = tmp_path / "shared/hyp3" / looks / "burst/20260101_20260102"
+        folder.mkdir(parents=True)
+        (folder / ".complete").write_text("job-" + looks)
+        (folder / "x_corr.tif").write_text(looks)
+    first, second = collect("10x2"), collect("20x4")
+    assert first != second and manifest.verify()["files"] == 2
+    manifest.remove(first)
+    assert collect("20x4") == second
+    assert manifest.verify()["files"] == 1
 
 
 @pytest.mark.parametrize("mutation", ["target", "params", "pairs", "credits", "missing"])

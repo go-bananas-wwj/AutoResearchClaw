@@ -20,7 +20,7 @@ from pathlib import Path
 import requests
 
 from researchclaw.data_acquisition import sources
-from researchclaw.data_acquisition.planner import _selection_hash, _selection_summary
+from researchclaw.data_acquisition.planner import _selection_hash, _selection_summary, receipt_gb
 from researchclaw.experiment.docker_sandbox import DockerSandbox
 
 _MAX_SAMPLES = 3
@@ -148,15 +148,6 @@ def _selection(run_dir, request, target, receipt):
     return selection
 
 
-def _checked_path(root, *parts):
-    if any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", part) for part in parts):
-        raise _Unavailable("invalid_product_identity")
-    path = root.joinpath(*parts)
-    if path.resolve() != path:
-        raise _Unavailable("invalid_cache_path")
-    return path
-
-
 def _download(url, size, path, check):
     """One bounded GET, no redirects, no untrusted URLs in diagnostic output."""
     if not url.startswith("https://"):
@@ -180,13 +171,10 @@ def _download(url, size, path, check):
 def _inspect(base, docker, row, job, lookup, check):
     info = job["files"][0]
     pair = row["granules"]
-    pair_id = f"{pair[0][14:22]}_{pair[1][14:22]}"
-    local = _checked_path(base, row["looks"], row["burst"], pair_id)
-    marker = local / ".complete"
-    if marker.is_file() and not marker.is_symlink() and marker.read_text().strip() == job["job_id"]:
+    local, archive = sources.product_paths(base, row["looks"], row["burst"], pair, job["job_id"])
+    if sources._matches_job(local, job["job_id"]):
         return _sandbox(local, docker, check)
-    archive = _checked_path(base, "_downloads", info["filename"])
-    if not archive.name.lower().endswith(".zip"):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.zip", info["filename"], re.IGNORECASE):
         raise _Unavailable("not_a_zip_product")
     size = int(info["size"])
     expected = lookup.get(job["job_id"], {}).get("directory_sha256")
@@ -226,7 +214,7 @@ def _within_budget(plan, estimates, limits):
         if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in values):
             return False
         amount = sum(values)
-        if amount > limit or totals.get(key) != (round(amount, 2) if key == "gb" else amount):
+        if amount > limit or totals.get(key) != (receipt_gb(amount) if key == "gb" else amount):
             return False
     return True
 

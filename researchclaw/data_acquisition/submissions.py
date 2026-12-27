@@ -78,8 +78,11 @@ class Submissions:
             )
 
     def observed(self, keys):
+        """Reconcile remote listings and durable receipts, including pre-journal runs."""
         with self._connection() as db:
             db.executemany(
-                "UPDATE submitted SET state='accepted',updated=? WHERE request=? AND state='pending'",
-                [(time.time(), key) for key in keys],
+                "INSERT INTO submitted VALUES (?,NULL,'accepted',?) "
+                "ON CONFLICT(request) DO UPDATE SET state='accepted',updated=excluded.updated "
+                "WHERE submitted.state!='accepted'",
+                ((key, time.time()) for key in keys),
             )

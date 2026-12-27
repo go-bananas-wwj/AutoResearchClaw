@@ -62,6 +62,14 @@ def _case(tmp_path, count=1):
     return run, config, plan, estimates, lookup
 
 
+def _product_paths(case):
+    settings = case[1].experiment.execution_check
+    job = next(iter(case[-1]["jobs"].values()))
+    params = job["job_parameters"]
+    return sources.product_paths(Path(settings.data_base) / "shared/hyp3", params["looks"],
+                                 "burst0", params["granules"], job["job_id"])
+
+
 @pytest.fixture(autouse=True)
 def _offline(monkeypatch):
     def blocked(*a, **kw):
@@ -143,7 +151,7 @@ def test_download_reuses_only_verified_archive_without_formal_manifest(tmp_path,
     reader = Mock(return_value=_read())
     monkeypatch.setattr(probe, "_sandbox", reader)
     first = probe.probe_products(*case, lambda: False)
-    archive = tmp_path / "data/shared/hyp3/_downloads/fixture0.zip"
+    _, archive = _product_paths(case)
     assert first["samples"] and archive.read_bytes() == raw
     assert first == probe.probe_products(*case, lambda: False)
     get.assert_called_once()
@@ -154,6 +162,25 @@ def test_download_reuses_only_verified_archive_without_formal_manifest(tmp_path,
     archive.write_bytes(b"x" * len(raw))
     bad = probe.probe_products(*case, lambda: False)
     assert not bad["samples"] and bad["failures"][0]["reason"] == "archive_directory_changed"
+
+
+def test_same_archive_filename_cannot_substitute_for_another_job(tmp_path, monkeypatch):
+    case = _case(tmp_path)
+    _, original = _product_paths(case)
+    original.parent.mkdir(parents=True)
+    original.write_bytes(_archive())
+    unbound = original.parent / "fixture0.zip"
+    unbound.write_bytes(_archive())
+    job = next(iter(case[-1]["jobs"].values()))
+    job["job_id"] = "another"
+    _, other = _product_paths(case)
+    assert original != other
+    download = Mock(side_effect=lambda url, size, path, check: path.write_bytes(_archive()))
+    monkeypatch.setattr(probe, "_download", download)
+    monkeypatch.setattr(probe, "_sandbox", _read)
+    assert probe.probe_products(*case, lambda: False)["samples"]
+    download.assert_called_once()
+    assert other.read_bytes() == original.read_bytes() == unbound.read_bytes() == _archive()
 
 
 def test_cancel_during_read_removes_temporary_product(tmp_path, monkeypatch):
@@ -195,7 +222,7 @@ def test_docker_sibling_reads_real_geotiff_mask_and_geometry():
     with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix=".probe-test-") as tmp:
         root = Path(tmp)
         case = _case(root)
-        archive = root / "data/shared/hyp3/_downloads/fixture0.zip"
+        _, archive = _product_paths(case)
         archive.parent.mkdir(parents=True)
         archive.write_bytes(_archive())
         zipped = probe.probe_products(*case, lambda: False)
@@ -221,6 +248,23 @@ def test_probe_budget_is_checked_against_each_receipt_before_rounding(tmp_path):
     estimates["0"]["gb"] = 0.034
     report = probe.probe_products(run, config, plan, estimates, lookup, lambda: False)
     assert report["failures"] == [{"reason": "missing_or_over_budget_estimate"}]
+
+
+@pytest.mark.parametrize("tool", ["http_file", "zenodo_record"])
+def test_probe_uses_the_same_byte_precision_as_a_mixed_data_plan(tmp_path, monkeypatch, tool):
+    run, config, plan, estimates, lookup = _case(tmp_path)
+    plan["acquisitions"].append({"target": "unit", "tool": tool})
+    estimates["1"] = {"credits": 0, "bytes": 27, "gb": 27 / 1e9}
+    estimates["total"]["gb"] = 0.030000027
+    inspect = Mock(return_value=_read())
+    monkeypatch.setattr(probe, "_inspect", inspect)
+    assert probe.probe_products(run, config, plan, estimates, lookup, lambda: False)["samples"]
+    config.experiment.execution_check = ExecutionCheckConfig(data_base=str(tmp_path), data_max_gb=0.03)
+    for total in (0.030000027, 0.03):
+        estimates["total"]["gb"] = total
+        result = probe.probe_products(run, config, plan, estimates, lookup, lambda: False)
+        assert result["failures"] == [{"reason": "missing_or_over_budget_estimate"}]
+    inspect.assert_called_once()
 
 
 def test_probe_deadline_is_returned_as_diagnostic_before_io(tmp_path, monkeypatch):

@@ -83,12 +83,14 @@ def _archived_text(root: Path, paper_id: str) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
-def _approved_text(run_dir: Path, pid: str, selected: dict | None) -> str:
+def _approved_text(run_dir: Path, pid: str, selected: dict | None, *, require_pin: bool = False) -> str:
     if not isinstance(pid, str) or (selected is not None and pid not in selected):
         return ""
     expected = (selected or {}).get(pid, {}).get("asset_document_hash")
     if not expected:
-        return fulltext(run_dir, pid)
+        # Legacy citations remain readable. A bare text export cannot authorize
+        # a new external file request, even when its paper ID is still selected.
+        return "" if require_pin else fulltext(run_dir, pid)
     return verified_archive_text((run_dir / "ideation_evidence").resolve(), pid, expected)
 
 
@@ -227,6 +229,11 @@ def _load_selection(run_dir: Path, request: dict, target: dict, receipt: dict, *
     return estimate
 
 
+def receipt_gb(amount: float) -> float:
+    """Decimal GB, to one byte. Always enforce limits on the unrounded sum."""
+    return round(amount, 9)
+
+
 def validate(plan: Any, run_dir: Path, budget: dict[str, float]) -> tuple[list[str], dict[str, Any]]:
     """Return (errors, estimates); estimates come from real catalogue queries."""
     errors: list[str] = []
@@ -242,6 +249,15 @@ def validate(plan: Any, run_dir: Path, budget: dict[str, float]) -> tuple[list[s
     elif len(targets) != len(raw_targets):
         errors.append("targets 每项须为具有唯一字符串 id 的对象")
     selected = _selected_papers(run_dir)
+    acquisitions = plan.get("acquisitions")
+    if not isinstance(acquisitions, list) or not acquisitions:
+        errors.append("缺少 acquisitions")
+        acquisitions = []
+    published_targets = {
+        a["target"] for a in acquisitions
+        if isinstance(a, dict) and isinstance(a.get("target"), str) and isinstance(a.get("tool"), str)
+        and requires_fulltext(REGISTRY.get(a["tool"]))
+    }
     originals = {}
     points = {}
     for tid, t in targets.items():
@@ -262,7 +278,7 @@ def validate(plan: Any, run_dir: Path, budget: dict[str, float]) -> tuple[list[s
                 errors.append(f"{tid}: event_date 不是 YYYY-MM-DD")
         ref = t["reference"] if isinstance(t.get("reference"), dict) else {}
         quote, pid = ref.get("quote"), ref.get("paper_id")
-        originals[tid] = _approved_text(run_dir, pid, selected)
+        originals[tid] = _approved_text(run_dir, pid, selected, require_pin=tid in published_targets)
         if not isinstance(quote, str) or len(norm(quote)) < 6 or norm(quote) not in norm(originals[tid]):
             errors.append(f"{tid}: reference.quote 未在入选论文 {pid!r} 的全文中逐字找到；请从 fulltext 复制连续原文")
     # This spatial guard only applies to targets with actual locations.
@@ -276,10 +292,6 @@ def validate(plan: Any, run_dir: Path, budget: dict[str, float]) -> tuple[list[s
             if km < sep:
                 errors.append(f"{a} 与 {b} 相距约 {km:.2f} km（< {sep} km），不能作为独立研究对象；合并或换成其他对象")
     credits = gb = 0.0
-    acquisitions = plan.get("acquisitions")
-    if not isinstance(acquisitions, list) or not acquisitions:
-        errors.append("缺少 acquisitions")
-        acquisitions = []
     for i, acq in enumerate(acquisitions):
         if (not isinstance(acq, dict) or not isinstance(acq.get("tool"), str)
                 or not isinstance(acq.get("target"), str) or not isinstance(acq.get("params", {}), dict)):
@@ -300,7 +312,7 @@ def validate(plan: Any, run_dir: Path, budget: dict[str, float]) -> tuple[list[s
             params = acq.get("params") or {}
             published = requires_fulltext(tool)
             if published:
-                source_hash = _published_source(target, params, originals[acq["target"]] if selected else "",tool)
+                source_hash = _published_source(target, params, originals[acq["target"]], tool)
             est = tool.estimate(params, target)
             if published:
                 est["source_text_sha256"] = source_hash
@@ -316,7 +328,7 @@ def validate(plan: Any, run_dir: Path, budget: dict[str, float]) -> tuple[list[s
         errors.append(f"预计消耗 {credits:.0f} credits，超过预算 {budget['max_credits']:.0f}")
     if gb > budget.get("max_gb", float("inf")):
         errors.append(f"预计数据量 {gb:.9g} GB，超过预算 {budget['max_gb']:.9g} GB")
-    estimates["total"] = {"credits": credits, "gb": round(gb, 9)}
+    estimates["total"] = {"credits": credits, "gb": receipt_gb(gb)}
     return errors, estimates
 
 
@@ -386,7 +398,7 @@ catalogue_history 是宿主实测的历次目录摘要，只有完全相同参�
             from researchclaw.research_loop.protocol_review import review
             from researchclaw.worker.execution import load_job_config
             config = load_job_config(read_job(run_dir))
-            from researchclaw.data_acquisition.sources import preview_processed
+            from researchclaw.data_acquisition.sources import cached_product, preview_processed
             if not cached or proposal.get("review_scope") != "acquisition_v2":
                 proposal["review_scope"] = "acquisition_v3"
             proposal.pop("product_probe", None)
@@ -409,8 +421,9 @@ catalogue_history 是宿主实测的历次目录摘要，只有完全相同参�
                     base = Path(config.experiment.execution_check.data_base) / "shared" / "hyp3"
                     keys = [(looks, *pair) for pair in selection["bursts"][burst]["granule_pairs"]]
                     expired = [k for k in keys if k in preview_cache["expired"] and k not in preview_cache["jobs"]]
-                    if any(not (base / looks / burst / f"{a[14:22]}_{b[14:22]}" / ".complete").is_file()
-                           for _, a, b in expired):
+                    if any(not any(cached_product(base, looks, burst, key[1:], job_id)
+                                   for job_id in preview_cache["expired_ids"].get(key, ()))
+                           for key in expired):
                         problems.append(f"acquisitions[{idx}] {burst} {looks} 存在已过期且未缓存的产品。"
                                         f"相同影像对其他处理规格的完成数：{status['other_looks_completed']}。"
                                         "由模型重新选取可用处理参数，沿用规格须保持方法与分辨率一致。")
@@ -539,8 +552,8 @@ def execute(plan: dict[str, Any], run_dir: Path, base: Path, *, should_stop: Cal
         tool = REGISTRY[acq["tool"]]
         source_hash = None
         if requires_fulltext(tool):
-            text = _approved_text(run_dir, target["reference"]["paper_id"], selected) if selected else ""
-            source_hash = _published_source(target, acq["params"], text,tool)
+            text = _approved_text(run_dir, target["reference"]["paper_id"], selected, require_pin=True)
+            source_hash = _published_source(target, acq["params"], text, tool)
             if plan.get("estimates",{}).get(str(i),{}).get("source_text_sha256") != source_hash:
                 raise ValueError("直链原文版本与检索凭证不符，请重新预审")
         estimate = _load_selection(run_dir,acq,target,plan.get("estimates",{}).get(str(i),{}),source_hash=source_hash)

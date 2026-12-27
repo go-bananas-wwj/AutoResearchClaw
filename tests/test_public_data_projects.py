@@ -199,7 +199,8 @@ def test_spatial_tools_still_require_locations_before_catalogue_queries(tmp_path
     assert "按各自坐标" in prep._instruction({"x": {"kind": "insar_product"}})
 
 
-@pytest.mark.parametrize("fault", ["unselected", "quote", "url", "prefix", "paper", "text", "wrong_version", "missing_manifest"])
+@pytest.mark.parametrize("fault", ["unselected", "quote", "url", "prefix", "paper", "text", "wrong_version",
+                                   "missing_manifest", "missing_hash"])
 def test_unapproved_paper_or_url_never_reaches_network(tmp_path, network, fault):
     proposal = project(tmp_path, selected=fault != "unselected")
     params = proposal["acquisitions"][0]["params"]
@@ -218,8 +219,25 @@ def test_unapproved_paper_or_url_never_reaches_network(tmp_path, network, fault)
         (tmp_path / "ideation_evidence/fulltext/p-1.json").write_text("{}")
     elif fault == "missing_manifest":
         (tmp_path / "ideation_evidence/manifest.json").unlink()
+    elif fault == "missing_hash":
+        manifest = tmp_path / "ideation_evidence/manifest.json"
+        data = json.loads(manifest.read_text())
+        data["papers"][0].pop("asset_document_hash")
+        manifest.write_text(json.dumps(data))
+        assert ref["quote"] in planner.evidence(tmp_path)["papers"][0]["fulltext"]
     assert planner.validate(proposal, tmp_path, {})[0]
     assert network.calls == []
+
+
+def test_public_file_rechecks_the_document_pin_on_resume(tmp_path, network):
+    plan = validated(tmp_path, project(tmp_path))
+    manifest = tmp_path / "ideation_evidence/manifest.json"
+    data = json.loads(manifest.read_text())
+    data["papers"][0].pop("asset_document_hash")
+    manifest.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="入选文献"):
+        acquire(tmp_path, tmp_path / "data", plan)
+    assert [call[0] for call in network.calls] == ["HEAD"]
 
 
 @pytest.mark.parametrize("url", ["http://data.example.org/raw", "https://user:password@data.example.org/raw",
