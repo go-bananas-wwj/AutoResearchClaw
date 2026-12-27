@@ -63,6 +63,10 @@ const API = {
   ideationSessions() { return this.get('/ideation/sessions'); },
   ideationSession(id) { return this.get(`/ideation/sessions/${id}`); },
   createIdeation(direction, paper_limit=10) { return this.post('/ideation/sessions', { direction, paper_limit }); },
+  delegationOptions() { return this.get('/ideation/delegation'); },
+  delegateCampaign(direction, paper_limit, request_id) {
+    return this.post('/ideation/delegation', {direction,paper_limit,request_id,delegate_through_paper:true});
+  },
   ideationAction(id, action, body = {}) { return this.post(`/ideation/sessions/${id}/${action}`, body); },
   async uploadIdeationPaper(id, revision, file) {
     const res = await fetch(`${this.base}/ideation/sessions/${id}/papers/upload?revision=${revision}`, {

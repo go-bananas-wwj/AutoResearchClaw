@@ -66,7 +66,8 @@ def _verified(directory: Path) -> dict:
 
 
 def submit(artifacts: Path, config_path: str, direction: str, feedback: str = "", paper_limit: int = 10,
-           *, delegated: bool = False, request_id: str | None = None, venue: str = "general") -> dict:
+           *, delegated: bool = False, request_id: str | None = None, venue: str = "general",
+           visible_budget: float | None = None) -> dict:
     """Persist authorization and identity before any literature or model call."""
     if not delegated or not 4 <= len(direction.strip()) <= 4000 or paper_limit not in (10, 20, 30):
         raise ValueError("需要明确委托、有效的方向和文献数量")
@@ -83,13 +84,24 @@ def submit(artifacts: Path, config_path: str, direction: str, feedback: str = ""
               "authorization_hash":fingerprint(scope), "state":"queued", "phase":"survey",
               "queued_at":jobs.now(), "attempts":0, "auto_resumes":0}
     with jobs._locked(directory):
-        if (directory / jobs.JOB_FILE).exists():
+        existing = (directory / jobs.JOB_FILE).exists()
+        if existing:
             prior = _verified(directory)
             if prior.get("request") != scope:
                 raise ValueError("同一请求编号已有不同委托，拒绝覆盖")
-            return prior
-        jobs._write(directory, record)
-    jobs.append_event(directory, "delegated", session_id=record["session_id"])
+            record = prior
+        else:
+            jobs._write(directory, record)
+        if visible_budget is not None and record["state"] == "queued":
+            # The Web client needs a stable read-only page immediately, even
+            # while other campaigns hold all the controller slots. No model call.
+            from researchclaw.ideation.store import SessionStore
+            store = SessionStore(artifacts / "ideation")
+            sid = record["session_id"]
+            if not (store.directory(sid) / "session.json").exists():
+                store.create(scope["direction"],visible_budget,paper_limit,session_id=sid,campaign_id=cid)
+    if not existing:
+        jobs.append_event(directory, "delegated", session_id=record["session_id"])
     return record
 
 

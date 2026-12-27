@@ -125,6 +125,7 @@ server:
   executor: "worker"
   max_concurrent_runs: 1
   max_auto_resumes: 5
+  campaign_config: "config.campaign.example.yaml"  # 本机显式勾选全程委托时使用，普通网页仍按协作模式
 
 security:
   hitl_required_stages: [5, 9, 20]

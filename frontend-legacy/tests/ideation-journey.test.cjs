@@ -363,3 +363,15 @@ test('campaign holds and scientific stops are not presented as human selections 
   assert.doesNotMatch(view._statusStripHtml(stopped),/稿件已核验/);
   assert.match(view._sessionHtml(stopped),/打开当前委托项目/);
 });
+
+test('web delegation is opt-in with transparent cost and does not replace ordinary surveys',()=>{
+  view._delegate=false;view._delegation=null;view.busy=false;
+  assert.doesNotMatch(view._newHtml(),/idea-delegate/);
+  view._delegation={enabled:true,unlimited:true};
+  const html=view._newHtml();
+  assert.match(html,/开始调研/);assert.match(html,/当前未设美元上限/);
+  assert.doesNotMatch(html,/id="idea-delegate"[^>]*checked/);
+  view._delegate=true;
+  assert.match(view._newHtml(),/启动全程委托/);
+  view._delegate=false;view._delegation=null;
+});

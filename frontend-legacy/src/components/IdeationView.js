@@ -32,11 +32,20 @@ const IdeationView = {
 
   render(host, opts={}) {
     this.destroy(); this.host=host; this.data=null; this.sessionId=opts.sessionId || null;
+    this._delegation=null;this._delegate=false;this._submission=null;
     this.busy=false; this._bookmark=null; this._error=''; this._signature=''; this._paperPage=0; this._pending='';
     this._listener=e=>{ const button=e.target.closest('[data-action]'); if(button && !button.disabled) this._act(button.dataset.action,button.dataset.index); };
     host.addEventListener('click',this._listener);
     if(this.sessionId) { this.refresh(); this._timer=setInterval(()=>this.refresh(),4000); }
-    else this._paint();
+    else {
+      this._paint();
+      const token=this._token;
+      if(typeof API!=='undefined' && API.delegationOptions)API.delegationOptions().then(options=>{
+        if(token===this._token && this.host===host && !this.sessionId && options?.enabled===true) {
+          this._delegation=options;this._paint();
+        }
+      }).catch(()=>{}); // An older server still offers the original survey form.
+    }
   },
   destroy() {
     this._token++; clearInterval(this._timer); this._timer=null; this._closeDialog(false);
@@ -67,7 +76,7 @@ const IdeationView = {
     this.host.dataset.revision=String(d && d.revision);
     this.host.innerHTML=`<div class="ideation-workspace">
       <div class="ideation-heading"><div><span class="idea-step">研究准备</span><h2>文献调研与方向确认</h2></div><button class="idea-text-btn" data-action="prompt">生成方式与提示词</button></div>
-      <p class="proj-welcome-sub">${d?.campaign_id?'本次已委托后台完成调研、选题和验证。可以随时离开页面，进度会保留。':'智能体先调研相关文献，你确认方向后，它会比较论文、核对依据并寻找创新点。'}</p>
+      <p class="proj-welcome-sub">${d?.campaign_id?'本次已委托后台完成调研、选题和验证。可以随时离开页面，进度会保留。':this._delegate?'启动后由后台核对文献和选择方案。你可以随时查看进度或停止。':'智能体先调研相关文献，你确认方向后，它会比较论文、核对依据并寻找创新点。'}</p>
       <div class="ideation-steps"><span class="${!d || ['retrieval','literature_review'].includes(d.phase)?'active':''}">1 · 确认文献方向</span><span class="${d && ['reading','synthesis','generate','audit','idea_review'].includes(d.phase)?'active':''}">${d?.phase==='idea_review'?'2 · 确认创新点':'2 · 构思与相近研究检查'}</span><span class="${d && d.run_id?'active':''}">3 · 自动科研与论文</span></div>
       ${d?this._statusStripHtml(d):''}
       ${this._pending?`<div class="card literature-live" role="status" aria-live="polite"><span class="literature-spinner" aria-hidden="true"></span>${this._esc(this._pending)}</div>`:''}
@@ -79,13 +88,19 @@ const IdeationView = {
     const focused=document.getElementById(focus); if(focused){focused.focus({preventScroll:true});if(typeof selection==='number' && focused.setSelectionRange)focused.setSelectionRange(selection,selection);}
     this.host.scrollTop=top;
     const upload=document.getElementById('lit-upload');if(upload)upload.addEventListener('change',()=>this._upload(upload.files[0]));
+    document.getElementById('idea-delegate')?.addEventListener('change',event=>{
+      this._delegate=event.target.checked;this._paint();
+    });
 
   },
   _newHtml() { return `<div class="card ideation-intake"><label for="idea-direction">你想研究什么？</label>
     <textarea id="idea-direction" class="gate-textarea" rows="3" placeholder="例如：我想研究流域建模的 LS 因子"></textarea>
     <div class="ideation-limit"><label for="idea-paper-limit">调研文献上限</label><select id="idea-paper-limit" class="gate-input"><option value="10" selected>10 篇</option><option value="20">20 篇</option><option value="30">30 篇</option></select></div>
-    <button class="proj-btn primary" data-action="start" ${this.busy?'disabled':''}>${this.busy?'正在创建调研…':'开始调研'}</button>
-    <p class="idea-evidence-note">系统检索并阅读全文。确认方向后，你可以从有文献依据的候选问题中选一个开展实验。</p></div>`; },
+    ${this._delegation?.enabled?`<div class="ideation-delegation">
+      <label><input type="checkbox" id="idea-delegate" aria-describedby="delegation-scope" ${this._delegate?'checked':''} ${this.busy?'disabled':''}>全程委托</label>
+      <p id="delegation-scope">后台自动选题、获取数据、跑实验和独立复核。只有证据通过才生成稿件，不自动投稿。会消耗模型和数据处理额度。${this._delegation.unlimited?'当前未设美元上限。':''}</p></div>`:''}
+    <button class="proj-btn primary" data-action="start" ${this.busy?'disabled':''}>${this.busy?'正在提交…':this._delegate?'启动全程委托':'开始调研'}</button>
+    <p class="idea-evidence-note">${this._delegate?'提交后即可离开，进度保存在左侧调研记录中。':'系统检索并阅读全文。确认方向后，你可以从有文献依据的候选问题中选一个开展实验。'}</p></div>`; },
   _sessionHtml(d) {
     const active=['running','pending','stopping'].includes(d.status), locked=!!d.campaign_id || active || this.busy || d.status==='handoff' || !!d.run_id;
     return `<div class="card ideation-route-card" id="ideation-workflow" data-material-stage="workflow">${this._progressHtml(d,active)}</div>
@@ -420,8 +435,23 @@ const IdeationView = {
     if(this.busy)return;
     if(action==='start'){
       const direction=document.getElementById('idea-direction').value.trim();if(direction.length<4){this._error='请至少写4个字符描述方向。';this._paint();return;}
+      if(this.busy)return;
+      const limit=Number(document.getElementById('idea-paper-limit').value);
+      const delegated=this._delegation?.enabled===true && this._delegate===true &&
+        document.getElementById('idea-delegate')?.checked===true;
       this.busy=true;this._paint(); const token=this._token;
-      try { const data=await API.createIdeation(direction,Number(document.getElementById('idea-paper-limit').value));if(token===this._token)App.openIdeation(data.session_id); }
+      try {
+        let data;
+        if(delegated) {
+          const key=JSON.stringify([direction,limit]);
+          if(this._submission?.key!==key) {
+            const bytes=window.crypto.getRandomValues(new Uint8Array(16));
+            this._submission={key,id:Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('')};
+          }
+          data=await API.delegateCampaign(direction,limit,this._submission.id);
+        } else data=await API.createIdeation(direction,limit);
+        if(token===this._token)App.openIdeation(data.session_id);
+      }
       catch(e){if(token===this._token){this.busy=false;this._error=e.message;this._paint();}} return;
     }
     if(action==='confirm-direction')return this._action('direction-confirm',{feedback:document.getElementById('lit-feedback').value});

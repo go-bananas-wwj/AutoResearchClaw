@@ -14,7 +14,7 @@ from urllib.parse import unquote
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from researchclaw.ideation.service import IdeationService
 from researchclaw.ideation.store import SessionError, now
 
@@ -76,6 +76,14 @@ class IdeationStartRequest(BaseModel):
     paper_limit: int = Field(default=10, ge=3, le=30)
 
 
+class CampaignRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    direction: str = Field(min_length=4,max_length=4000)
+    paper_limit: int = Field(default=10,strict=True)
+    request_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    delegate_through_paper: StrictBool
+
+
 class IdeationStartResponse(BaseModel):
     session_id: str
     run_id: str  # compatibility alias, NOT a formal rc-* run
@@ -116,6 +124,38 @@ class ConfirmRequest(VersionRequest):
 @router.post("/ideation/sessions")
 async def create_session(req: IdeationStartRequest):
     return public(invoke(get_service().create, req.direction, req.paper_limit))
+
+
+@router.get("/ideation/delegation")
+def delegation_options(request: Request):
+    from researchclaw.server.app import _app_state
+    from researchclaw.server.campaign_access import settings
+    selected = settings(request,_app_state["config"],REPO_ROOT)
+    if not selected:
+        return {"enabled":False}
+    preset = selected[1]
+    return {"enabled":True, "unlimited":preset.hitl.cost_budget_usd<=0
+            and preset.experiment.cli_agent.max_budget_usd<=0}
+
+
+@router.post("/ideation/delegation")
+def delegate_campaign(req: CampaignRequest, request: Request):
+    """Create the same durable authorization as the CLI. Never approve a Web session in place."""
+    from researchclaw.server.app import _app_state
+    from researchclaw.server.campaign_access import settings
+    from researchclaw.worker import campaign_supervisor as campaigns
+    selected = settings(request,_app_state["config"],REPO_ROOT)
+    if not selected or req.delegate_through_paper is not True:
+        raise HTTPException(403,"此入口需要允许全程委托的本机部署和明确授权")
+    path,preset = selected
+    service = get_service()
+    try:
+        record = campaigns.submit(service.store.root.parent,str(path),req.direction,paper_limit=req.paper_limit,
+                      delegated=True,request_id="web-"+req.request_id,
+                      visible_budget=float(preset.hitl.cost_budget_usd or 0))
+    except ValueError as exc:
+        raise HTTPException(409,str(exc)) from exc
+    return {k:record[k] for k in ("campaign_id","session_id","state")}
 
 
 @router.get("/ideation/sessions")

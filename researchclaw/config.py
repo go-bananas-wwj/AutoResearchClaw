@@ -825,6 +825,8 @@ class ServerConfig:
     executor: str = "inprocess"
     max_concurrent_runs: int = 1
     max_auto_resumes: int = 5
+    # Explicit Web delegation is separate from the default co-pilot flow.
+    campaign_config: str = ""
 
 
 @dataclass(frozen=True)
@@ -1825,6 +1827,7 @@ def _parse_server_config(data: dict[str, Any]) -> ServerConfig:
         executor=str(data.get("executor", "inprocess")),
         max_concurrent_runs=max(1, int(data.get("max_concurrent_runs", 1))),
         max_auto_resumes=max(0, int(data.get("max_auto_resumes", 5))),
+        campaign_config=str(data.get("campaign_config") or ""),
     )
 
 
