@@ -61,9 +61,9 @@ def _campaign_stopped(run_dir: Path, job: dict[str, Any]) -> bool:
 
 
 def _review_blocked(root, job):
-    if not job.get("paper_campaign"):
+    if not job.get("paper_campaign") and not any((root / name).exists() for name in ("validation_reviews", ".validation_trials")):
         return False
-    gate = review_state.disposition(root, job.get("from_stage"))
+    gate = review_state.disposition(root, job.get("from_stage") if job.get("state") == "queued" else None)
     if gate in review_state.HOLD or gate == "scientific_stop":
         jobs.update_job(root, expect_state=(job["state"],), state="failed", finished_at=jobs.now(),
                         pid=None, reason=f"独立审查未放行，保留原证据并停止执行（{gate}）")

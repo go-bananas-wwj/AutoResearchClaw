@@ -54,9 +54,9 @@ def disposition(root: Path, stage: int | None) -> str:
     if (root / "formal_recovery_hold.json").is_file():
         return "awaiting_new_evidence"
     repair = False
-    if (root / "validation_reviews").exists():
+    if (root / "validation_reviews").exists() or (root / ".validation_trials").exists():
         from researchclaw.pipeline.validation_review import disposition as validation_disposition
-        veto = validation_disposition(root)
+        veto = validation_disposition(root, stage)
         if veto == "diagnostic_repair":
             repair = True
         elif veto:

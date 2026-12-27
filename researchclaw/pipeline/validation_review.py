@@ -77,12 +77,47 @@ def records(root: Path) -> list[dict]:
     return result
 
 
-def disposition(root: Path) -> str:
+def _pending(root):
+    directory = root / ".validation_trials"
+    marker = directory / "pending.json"
+    if directory.is_symlink() or marker.is_symlink():
+        raise ValueError("试跑登记目录无效")
+    if not marker.exists():
+        return None
+    record = read_json(marker)
+    if (
+        not isinstance(record, dict)
+        or not isinstance(record.get("trial"), dict)
+        or fingerprint(record["trial"]) != record.get("hash")
+    ):
+        raise ValueError("试跑登记无法核对")
+    item = record["trial"]
+    if (
+        item.get("run_id") != root.name
+        or item.get("stage") not in (10, 13)
+        or not re.fullmatch("n[0-9]+", str(item.get("node")))
+        or not re.fullmatch(r"_(?:docker_)?project_[0-9]+", str(item.get("project")))
+    ):
+        raise ValueError("试跑登记与项目不符")
+    return item
+
+
+def disposition(root: Path, stage=None) -> str:
     try:
-        actions = {row["decision"]["action"] for row in records(root)}
-        if "hold" in actions:
+        if (root / ".validation_trials/hold.json").exists():
             return "awaiting_new_evidence"
-        return "diagnostic_repair" if "pending" in actions else ""
+        pending = _pending(root)
+        stages = {pending["stage"]} if pending else set()
+        for row in records(root):
+            if row["decision"]["action"] == "hold":
+                return "awaiting_new_evidence"
+            if row["decision"]["action"] == "pending":
+                stages.add(row["binding"]["stage"])
+        if not stages:
+            return ""
+        if len(stages) > 1 or (stage is not None and stage not in stages):
+            return "invalid_review"
+        return "diagnostic_repair"
     except (OSError, ValueError, TypeError, KeyError):
         return "invalid_review"
 
@@ -122,11 +157,11 @@ def _decision(reply, files):
     }
 
 
-def seal(root, stage_dir, stop, raw, files, plan, manifest_hashes, llm):
+def seal(root, stage_dir, stop, raw, files, plan, manifest_hashes, llm, stage=10):
     """Publish the immutable inputs before invoking a model or leaving the sandbox."""
     from researchclaw.worker.campaign import observed_interfaces
 
-    if disposition(root):
+    if disposition(root, stage) not in ("", "diagnostic_repair"):
         raise ValidationHold("此前的准入停止尚未完成复核")
     interfaces = observed_interfaces(root, stage_dir)
     interfaces.pop("dry_run", None)
@@ -141,6 +176,7 @@ def seal(root, stage_dir, stop, raw, files, plan, manifest_hashes, llm):
     }
     binding = {
         "run_id": root.name,
+        "stage": stage,
         "code": fingerprint(files),
         "plan": fingerprint(plan),
         "report": stop["sha256"],
@@ -162,6 +198,92 @@ def seal(root, stage_dir, stop, raw, files, plan, manifest_hashes, llm):
     return folder.name
 
 
+class Trial:
+    """Keep the exact sandbox reachable if the worker disappears before the veto is sealed."""
+
+    def __init__(self, root, stage_dir, stage, files, plan, manifest_hashes, llm):
+        self.root, self.stage_dir, self.stage = root, stage_dir, int(stage)
+        self.files, self.plan, self.manifest_hashes, self.llm = files, plan, manifest_hashes, llm
+        self.directory = root / ".validation_trials"
+        self.marker = self.directory / "pending.json"
+        self.identity = {
+            "run_id": root.name,
+            "stage": self.stage,
+            "code": fingerprint(files),
+            "plan": fingerprint(plan),
+            "manifest_hashes": manifest_hashes,
+        }
+
+    def workspace(self, node):
+        if (
+            self.directory.is_symlink()
+            or not re.fullmatch("n[0-9]+", node)
+            or (self.directory / node).is_symlink()
+            or self.marker.exists()
+        ):
+            raise ValidationHold("试跑目录尚未核清")
+        self.node = node
+        return self.directory / node
+
+    def arm(self, sandbox, mode):
+        if self.marker.exists() or sandbox.workdir.resolve() != (self.directory / self.node).resolve():
+            raise ValidationHold("试跑工作区与待登记节点不符")
+        prefix = "_docker_project" if mode == "docker" else "_project"
+        target = f"{prefix}_{sandbox._run_counter + 1}"
+        if (sandbox.workdir / target).exists():
+            raise ValidationHold("试跑工作区已有未知产物")
+        self.item = {**self.identity, "node": self.node, "project": target}
+        write_json(self.marker, {"trial": self.item, "hash": fingerprint(self.item)})
+
+    def finish(self):
+        if _pending(self.root) != self.item:
+            raise ValidationHold("试跑登记期间状态发生变化")
+        self.marker.unlink()
+
+    def refuse(self, stop, raw):
+        seal(
+            self.root,
+            self.stage_dir,
+            stop,
+            raw,
+            self.files,
+            self.plan,
+            self.manifest_hashes,
+            self.llm,
+            self.stage,
+        )
+
+    def recover(self):
+        from researchclaw.pipeline.execution_contract import inspect_reports
+
+        if disposition(self.root, self.stage) not in ("", "diagnostic_repair"):
+            raise ValidationHold("原始试跑未放行，不能更换阶段或重新测量")
+        self.item = _pending(self.root)
+        if not self.item:
+            return
+        project = self.directory / self.item["node"] / self.item["project"]
+        if (
+            any(self.item.get(k) != v for k, v in self.identity.items())
+            or project.parent.is_symlink()
+            or project.is_symlink()
+        ):
+            raise ValidationHold("上次试跑与当前任务不一致，禁止另起测量")
+        report, reason, errors = inspect_reports(project, self.directory, self.plan, full=False)
+        if not report or (errors and not reason):
+            write_json(
+                self.directory / "hold.json",
+                {"trial": self.item, "reason": "执行中断且未找到唯一可核验的原始试跑报告"},
+            )
+            raise ValidationHold("试跑中断，无法排除已有的停止判定，保留原工作区")
+        if reason:
+            name, raw, structured = report
+            self.refuse(
+                {"source": name, "sha256": hashlib.sha256(raw).hexdigest(), "ambiguous": structured is None},
+                raw,
+            )
+        self.finish()
+
+
 def _complete(root, row, llm):
     binding = row["binding"]
     key = fingerprint(binding)
@@ -181,7 +303,10 @@ def _complete(root, row, llm):
         reply = read_json(path)
     else:
         if request.get("ambiguous"):
-            reply = {"action": "hold", "cause": "报告含停止信号与无效字段，保存原始字节，不能将歧义改判为技术修复"}
+            reply = {
+                "action": "hold",
+                "cause": "报告含停止信号与无效字段，保存原始字节，不能将歧义改判为技术修复",
+            }
         elif len(json.dumps(request, ensure_ascii=False, indent=1).encode()) > 800_000:
             reply = {
                 "action": "hold",

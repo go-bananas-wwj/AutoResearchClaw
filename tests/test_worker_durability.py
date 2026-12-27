@@ -655,3 +655,27 @@ def test_late_protocol_stop_cannot_be_erased_by_an_earlier_checkpoint(tmp_path, 
     assert not campaign.recover(root, job, {"action": "repair", "stage": 10, "input_hash": "fake"})
     assert campaign.watch(root) == (root, "review_stopped")
     assert read_json(marker)["verdict"] == "stop" and not (root / "recovery_history").exists()
+
+
+@pytest.mark.asyncio
+async def test_unresolved_validation_blocks_co_pilot_web_worker_and_runner(worker_config, tmp_path, monkeypatch):
+    from researchclaw.pipeline import runner
+    from researchclaw.pipeline.stages import Stage, StageStatus
+    from researchclaw.adapters import AdapterBundle
+    root = tmp_path / "artifacts" / ROOT
+    jobs.write_job(root, {"state":"failed", "from_stage":9, "run_id":ROOT, "materialized":True})
+    write_json(root / "checkpoint.json", {"run_id":ROOT,"last_completed_stage":12})
+    write_json(root / "stage-12/runs/run-1.json", {"status":"completed"})
+    write_json(root / ".validation_trials/hold.json", {"reason":"unverified eligibility"})
+    with pytest.raises(HTTPException) as err:
+        await pipeline.start_pipeline(pipeline.PipelineStartRequest(resume_run_id=ROOT,from_stage="14"))
+    assert err.value.status_code == 409
+    assert not (root / "recovery_history").exists()
+    jobs.update_job(root,state="queued",from_stage=14)
+    supervisor.Supervisor(root.parent,spawn=lambda *_:pytest.fail("worker skipped hold")).scan_once()
+    assert jobs.read_job(root)["state"] == "failed"
+    monkeypatch.setattr(runner, "execute_stage",lambda *a, **kw:pytest.fail("runner skipped hold"))
+    result = runner.execute_pipeline(run_id=ROOT,run_dir=root,config=worker_config,adapters=AdapterBundle(),
+                                    from_stage=Stage.RESULT_ANALYSIS, to_stage=Stage.RESULT_ANALYSIS)
+    assert result[-1].status == StageStatus.FAILED and "准入" in result[-1].error
+    assert read_json(root / "stage-12/runs/run-1.json")["status"] == "completed"

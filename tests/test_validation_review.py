@@ -427,3 +427,83 @@ def test_stage12_rechecks_accepted_inputs_before_any_full_invocation(tmp_path, m
     assert result.status == StageStatus.FAILED and "正式执行前" in result.error
     assert review_state.disposition(root, 12) == "awaiting_new_evidence" and not scientific_stop(root)
     assert not ec._tree(root, cfg).best()
+
+
+@pytest.mark.parametrize("cut", ["before", "after", "missing", "foreign"])
+def test_interruption_before_sealing_reopens_only_the_original_measurement(tmp_path, monkeypatch, cut):
+    from researchclaw.worker import jobs
+
+    root, cfg, plan, stage, files = _candidate(tmp_path, monkeypatch)
+
+    class LostProcess(BaseException):
+        pass
+
+    original = review.seal
+
+    def interrupted(*args):
+        if cut == "after":
+            original(*args)
+        raise LostProcess()
+
+    with monkeypatch.context() as m:
+        m.setattr(review, "seal", interrupted)
+        with pytest.raises(LostProcess):
+            ec.accept_final_code(files, plan, cfg, root, stage, object())
+    assert review_state.disposition(root, 10) == "diagnostic_repair"
+    assert review_state.disposition(root, 14) == "invalid_review"
+    active = root / ".validation_trials/pending.json"
+    stored = read_json(active)
+    item = stored["trial"]
+    target = active.parent / item["node"] / item["project"] / "outputs/results.json"
+    original_bytes = target.read_bytes()
+
+    # A worker always archives the old stage directory after losing its child.
+    history = jobs.archive_resume_outputs(root, 10)
+    assert (
+        history / "stage-10/experiment/.rc-validation/validation_stop.json"
+    ).read_bytes() == original_bytes
+    (stage / "experiment").mkdir(parents=True)
+    for path, body in files.items():
+        (stage / "experiment" / path).write_text(body)
+    if cut == "missing":
+        target.unlink()
+    if cut == "foreign":
+        item["run_id"] = "foreign"
+        write_json(active, stored)
+    calls = []
+
+    def decide(llm, system, request, **kw):
+        calls.append(request)
+        return {"action": "hold", "cause": "insufficient inputs"}
+
+    monkeypatch.setattr(review, "ask_json", decide)
+    monkeypatch.setattr(ec, "validate_workspace", lambda *a, **k: pytest.fail("no resampling"))
+    with pytest.raises(review.ValidationHold):
+        ec.accept_final_code(files, plan, cfg, root, stage, object())
+    if cut in ("before", "after"):
+        assert len(calls) == 1 and calls[0]["report_hash"] == hashlib.sha256(original_bytes).hexdigest()
+        assert not active.exists()
+    else:
+        assert not calls
+    assert review_state.disposition(root, 10) in ("invalid_review", "awaiting_new_evidence")
+
+
+def test_timeout_keeps_both_budgets_and_required_comparisons(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    root, sample, cfg, plan, node = _fixture(tmp_path, monkeypatch)
+    workspace = root / "stage-10/experiment"
+    sandbox = SimpleNamespace(_run_counter=0, workdir=tmp_path / "sandbox")
+
+    def fake(*args, **kwargs):
+        sandbox._run_counter += 1
+        if sandbox._run_counter == 1:
+            return SandboxResult(0, "RC_METHOD_CHECKS_OK", "", 0.1, {})
+        return SandboxResult(-1, "", "", 2.0, {}, timed_out=True)
+
+    sandbox.run_project = fake
+    monkeypatch.setattr("researchclaw.experiment.factory.create_sandbox", lambda *a: sandbox)
+    assert ec.validate_workspace(workspace, timeout=2, plan=plan) == 1
+    detail = read_json(workspace / ".rc-validation/execution.json")
+    assert detail["timeout_sec"] == 2 and detail["timed_out"] is True
+    assert "试跑在 2 秒" in detail["failure"] and "不能移除对照" in detail["failure"]

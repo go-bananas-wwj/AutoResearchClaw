@@ -1030,7 +1030,7 @@ def formal_data_failure(project: Path, plan: dict, config: Any, run_dir: Path,
 
 
 def validate_workspace(workspace: Path, *, timeout: int = 180, plan: dict | None = None,
-                       on_refusal=None) -> int:
+                       trial=None, node=None) -> int:
     """Agent-callable host tool; actually execute in the configured sandbox."""
     from researchclaw.config import _parse_experiment_config
     from researchclaw.experiment.factory import create_sandbox
@@ -1041,7 +1041,7 @@ def validate_workspace(workspace: Path, *, timeout: int = 180, plan: dict | None
     # Avoid recursively copying staging/output folders into themselves.
     output = workspace / ".rc-validation"
     output.mkdir(exist_ok=True)
-    sandbox = create_sandbox(exp, output / "sandbox")
+    sandbox = create_sandbox(exp, trial.workspace(node) if trial else output / "sandbox")
     # 关卡顺序：方法断言（便宜、定位准）→ RC_VALIDATION 小规模 dry-run → 数据回执；模型审查在此之后
     if not (workspace / "method_checks.py").is_file():
         print("缺少 method_checks.py：须对核心方法写断言，不能仅打印指标")
@@ -1066,6 +1066,8 @@ def validate_workspace(workspace: Path, *, timeout: int = 180, plan: dict | None
     if not checks_ok:
         return 1
     emit("validation", "开始小规模 dry-run（RC_VALIDATION=1）", run_dir=activity_root, phase="validation", status="running")
+    if trial:
+        trial.arm(sandbox, exp.mode)
     result = sandbox.run_project(workspace, timeout_sec=min(timeout, exp.time_budget_sec),
                                  env_overrides={"RC_VALIDATION": "1"})
     result = read_sandbox_metrics(sandbox, result, exp.mode)
@@ -1103,13 +1105,15 @@ def validate_workspace(workspace: Path, *, timeout: int = 180, plan: dict | None
         failure = (f"RC_VALIDATION 试跑在 {min(timeout, exp.time_budget_sec)} 秒达到时限。"
                    f"正式实验预算为 {exp.time_budget_sec} 秒。只优化计算路径和试跑规模，"
                    "不能移除对照、消融、指标、停止条件或改变全量准入检查的数据范围。")
-    if refusal and on_refusal is not None:
-        on_refusal(refusal, raw)
+    if refusal and trial:
+        trial.refuse(refusal, raw)
     write_json(output / "execution.json", {"returncode": result.returncode,
         "timed_out": bool(result.timed_out), "timeout_sec": min(timeout, exp.time_budget_sec),
         "stdout": result.stdout, "stderr": result.stderr, "metrics": result.metrics,
         "failure": failure, **({"validation_stop": refusal} if refusal else {}),
         **({"result_sha256": report_hash} if report_hash else {})})
+    if trial:
+        trial.finish()
     print(json.dumps({"failure": failure, "metrics": result.metrics,
                       "stdout_tail": result.stdout[-5000:], "stderr_tail": result.stderr[-5000:]}, ensure_ascii=False))
     if failure:
@@ -1348,6 +1352,11 @@ def accept_final_code(files: dict[str, str], plan: dict, config: Any, run_dir: P
     if llm is None:
         raise ExecutionContractError("缺少独立方法实现审查模型")
     manifest_hashes = _manifest_hashes(plan, prepared_root(config, run_dir))
+    registered = is_paper_campaign(run_dir) or bool(plan.get("result_contract"))
+    trial = None
+    if registered:
+        trial = validation_review.Trial(run_dir, stage_dir, stage, files, plan, manifest_hashes, llm)
+        trial.recover()
     validation_review.require_repair(run_dir, files, plan, manifest_hashes, llm)
     exp_dir = workspace if workspace is not None else stage_dir / "experiment"
     # 清掉上一轮验收输出，失败反馈只能来自本轮
@@ -1373,10 +1382,7 @@ def accept_final_code(files: dict[str, str], plan: dict, config: Any, run_dir: P
     prepare_agent_tools(exp_dir, config.experiment)
     timeout = config.experiment.execution_check.validation_timeout_sec
     # 先实际执行（方法断言 → dry-run → 数据回执），再做模型审查：能跑通的代码才值得审
-    registered = is_paper_campaign(run_dir) or bool(plan.get("result_contract"))
-    def on_refusal(stop, raw):
-        validation_review.seal(run_dir, stage_dir, stop, raw, files, plan, manifest_hashes, llm)
-    code = validate_workspace(exp_dir, timeout=timeout, plan=plan, on_refusal=on_refusal if registered else None)
+    code = validate_workspace(exp_dir, timeout=timeout, plan=plan, trial=trial, node=node)
     out = exp_dir / ".rc-validation"
     def _read(name: str) -> dict:
         try:

@@ -223,6 +223,10 @@ async def start_pipeline(req: PipelineStartRequest) -> PipelineStartResponse:
             resume_dir = _validated_run_dir(req.resume_run_id)
             if (resume_dir / "scientific_stop.json").is_file():
                 raise HTTPException(409, detail="正式结果已记录科学停止，不能重开或归档原实验")
+            from researchclaw.worker import review_state
+            gate = review_state.disposition(resume_dir, int(_parse_from_stage(req.from_stage)))
+            if gate in review_state.HOLD or gate == "scientific_stop":
+                raise HTTPException(409, detail="本项目存在停止或未核实的复核记录，不能跳过、重开或归档")
             if (resume_dir / "replication.json").is_file():
                 raise HTTPException(409, detail="独立复验须由原委托监管按已冻结的检查点恢复，不能手动重开比较")
             if not (resume_dir / 'checkpoint.json').is_file():
