@@ -50,7 +50,7 @@ def _project(root: Path, owner: str, terminal: str) -> dict:
         raise ValueError("流水线摘要格式无效")
     proof = {"run_id":root.name, "state":job.get("state"), "stage":summary.get("final_stage"),
              "last_completed_stage":checkpoint-1 if checkpoint else None,
-             "reason":clean(str(job.get("reason") or ""),600),
+             "reason":"" if job.get("state") == "completed" else clean(str(job.get("reason") or ""),600),
              "technical_repairs":len(job.get("campaign_repairs") or []),
              "auto_resumes":job.get("auto_resumes",0)}
     files = ("ideation_origin.json","research_brief.json","stage-09/data_plan.json","stage-09/exp_plan.yaml",

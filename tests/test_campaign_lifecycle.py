@@ -477,6 +477,13 @@ def test_two_delegations_recover_without_reselection_or_resampling(
     from researchclaw.worker.outcome import verify
     assert verify(owner)["project"]["delivery"]["files"]["paper.tex"] == files["paper.tex"]
     assert verify(other)["project"]["stop"]["results_sha256"] == marker["results_sha256"]
+    # Crash after final checkpoint, before child.main persists the outcome.
+    # Recover the verified files in place, even with no further restart budget.
+    jobs.update_job(run,state="running",pid=8921,finished_at=None)
+    supervisor.Supervisor(artifacts,max_auto_resumes=0,spawn=lambda *_:pytest.fail("paid rerun")).scan_once()
+    assert jobs.read_job(run)["state"]=="completed"
+    assert _events(run)[-1]=="recovered_completion"
+    assert verify(owner)["project"]["delivery"]["files"]["paper.pdf"]==files["paper.pdf"]
     from researchclaw.worker import bundle, snapshot
     from zipfile import ZipFile
     for project in (run,stopped):
@@ -498,6 +505,9 @@ def test_two_delegations_recover_without_reselection_or_resampling(
     (delivered / "paper_zh.tex").write_text("changed after publication")
     with pytest.raises(ValueError, match="交付文件"):
         verify(owner)
+    jobs.update_job(run,state="running",pid=8922,finished_at=None)
+    supervisor.Supervisor(artifacts,spawn=lambda *_:pytest.fail("rerun after tampering")).scan_once()
+    assert jobs.read_job(run)["state"]=="interrupted" and (delivered/"paper_zh.tex").exists()
     result_path(stopped,marker["node"]).write_bytes(b"{}")
     with pytest.raises(ValueError, match="停止回执"):
         verify(other)

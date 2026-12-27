@@ -166,6 +166,8 @@ class Supervisor:
         logger.info("launched %s (pid %s)", run_dir.name, proc.pid)
 
     def _interrupted(self, run_dir: Path, job: dict[str, Any], reason: str) -> None:
+        from researchclaw.pipeline.stages import Stage
+
         if scientific_stop(run_dir):
             jobs.update_job(run_dir, expect_state=("running", "stopping"), state="failed", pid=None,
                             reason="正式结果已记录科学停止，不再恢复", finished_at=jobs.now())
@@ -182,15 +184,15 @@ class Supervisor:
         next_stage = job.get("from_stage") if initializing else (
             jobs.next_stage_from_checkpoint(run_dir, first=job.get("from_stage") or 1, last=job.get("to_stage"))
             or job.get("from_stage"))
+        end = int(job.get("to_stage") or max(Stage))
+        if not initializing and next_stage and next_stage > end:
+            self._finish_checkpoint(run_dir, job, end)
+            return
         if resumes >= self.max_auto_resumes or (not initializing and not next_stage):
             jobs.update_job(run_dir, state="interrupted", pid=None,
                             reason=f"{reason}；自动续跑已达上限 {self.max_auto_resumes} 次，请检查后手动恢复")
             jobs.append_event(run_dir, "give_up", reason=reason, auto_resumes=resumes)
             return
-        from researchclaw.pipeline.stages import Stage
-
-        if not initializing:
-            next_stage = min(int(next_stage), int(job.get("to_stage") or max(Stage)))
         archived = None if initializing else jobs.archive_resume_outputs(run_dir, next_stage)
         with (run_dir / "resume_history.jsonl").open("a") as history:
             history.write(json.dumps({"at": jobs.now(), "from_stage": Stage(next_stage).name if next_stage else None,
@@ -213,6 +215,36 @@ class Supervisor:
                  run_dir=run_dir, status="running", phase="pipeline")
         except Exception:  # noqa: BLE001
             logger.debug("activity emit failed", exc_info=True)
+
+    @staticmethod
+    def _finish_checkpoint(run_dir, job, end):
+        """Handle a crash after the last checkpoint but before child.main saved its outcome."""
+        from researchclaw.pipeline.stages import Stage
+        from researchclaw.research_loop.common import read_json
+        from researchclaw.pipeline.stage_impls._loop_publication import verify_delivery
+
+        summary = read_json(run_dir / "pipeline_summary.json")
+        decision = read_json(run_dir / f"stage-{end:02d}/decision.json")
+        if (not isinstance(summary, dict) or summary.get("run_id") != run_dir.name
+                or summary.get("final_status") != "done" or summary.get("final_stage") != end
+                or type(summary.get("stages_done")) is not int or summary["stages_done"] < 1
+                or summary.get("stages_failed") != 0 or summary.get("stages_blocked") != 0
+                or summary.get("stages_paused") != 0 or not isinstance(decision, dict)
+                or decision.get("status") != "done" or decision.get("decision") == "abort"):
+            raise ValueError("终点检查点与流水线摘要或阶段决定不符，保留交付并暂停")
+        if end == Stage.CITATION_VERIFY and job.get("paper_campaign"):
+            try:
+                verify_delivery(run_dir)
+            except (OSError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+                raise ValueError("中断后的交付文件不完整，保留原始材料并暂停") from exc
+        state = "results_ready" if end == Stage.RESULT_ANALYSIS else "completed"
+        with jobs._locked(run_dir):
+            if jobs.read_job(run_dir) != job or jobs.cancel_requested(run_dir) or scientific_stop(run_dir):
+                return
+            jobs._write(run_dir, {**job, "state":state, "stages_done":summary["stages_done"],
+                                  "stages_failed":0,"reason":"", "pid":None, "finished_at":jobs.now(),
+                                  "updated_at":jobs.now()})
+        jobs.append_event(run_dir,"recovered_completion",stage=end)
 
     def serve_forever(self, interval: float = 5.0) -> None:
         from researchclaw.worker.campaign_supervisor import CampaignSupervisor

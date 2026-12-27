@@ -42,6 +42,8 @@ def main(argv: list[str]) -> int:
     except Exception as exc:  # noqa: BLE001
         logging.getLogger(__name__).exception("Pipeline job failed")
         outcome = {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"}
+    if outcome["status"] in ("completed", "results_ready"):
+        outcome["reason"] = ""  # a recovered interruption is not the final outcome
     jobs.update_job(run_dir, state=outcome.pop("status"), finished_at=jobs.now(), pid=None, **outcome)
     jobs.clear_cancel(run_dir)
     return 0
