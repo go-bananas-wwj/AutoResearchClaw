@@ -162,6 +162,13 @@ class Mission:
     last_sig: str = ""  # 上次失败的签名（函数+异常行/问题文本，去掉行号与数值）
     stuck: int = 0  # 同一失败连续重复的次数
 
+    def review_history(self) -> list[str]:
+        """Carry the initiating integration finding through subsequent test failures."""
+        latest = self.feedback[-3:]
+        if len(self.feedback) > 3 and self.feedback[0].startswith("集成") and self.feedback[0] not in latest:
+            return [self.feedback[0], *latest]
+        return latest
+
 
 def _loaded_version() -> str:
     """实现链路源码的哈希：mission 失败后框架被修改，恢复时给它新的机会；未改则仍是真失败。"""
@@ -483,8 +490,8 @@ class Tower:
             deps = {k: [d for d in v if d in ids and d != k] for k, v in (raw.get("deps") or {}).items()
                     if k in ids and isinstance(v, list)}
         except Exception as exc:  # noqa: BLE001 - 依赖只影响调度顺序，不影响科学内容
-            from researchclaw.llm.client import LLMAccountError
-            if isinstance(exc, LLMAccountError):
+            from researchclaw.llm.client import LLMAccountError, LLMInputTooLarge
+            if isinstance(exc, (LLMAccountError, LLMInputTooLarge)):
                 raise
             self._log("依赖规划失败，按互不依赖调度", "", str(exc))
             return {}
@@ -522,6 +529,13 @@ class Tower:
                 failed = [m for m in self.missions.values() if m.status == "failed"]
                 ready = [m for m in self.missions.values()
                          if m.status == "planned" and all(d in merged for d in m.deps)]
+                # A whole-workspace repair can touch every method. Older checkpoints
+                # may lack its dependency edges, so enforce exclusivity at dispatch too.
+                scoped = [m for m in ready if m.kind != "repair"]
+                if any(m.kind == "repair" for m in running.values()):
+                    ready = []
+                else:
+                    ready = scoped if scoped or running else ready[:1]
                 stopping = self.should_stop()
                 if not failed and not stopping:
                     for mission in ready[: self.max_parallel - len(running)]:
@@ -539,11 +553,12 @@ class Tower:
                     try:
                         outcome = future.result()
                     except Exception as exc:  # noqa: BLE001 - worker 异常记入协议，按失败重派
-                        from researchclaw.llm.client import LLMAccountError
-                        if isinstance(exc, LLMAccountError):
-                            mission.status = "planned"  # 不计失败次数：账户恢复后原样重派
+                        from researchclaw.llm.client import LLMAccountError, LLMInputTooLarge
+                        if isinstance(exc, (LLMAccountError, LLMInputTooLarge)):
+                            mission.status = "planned"  # 输入或账户问题均不计为实现缺陷
                             self._save()
-                            self._log("暂停：模型服务账户不可用", mission.id, str(exc), "failed")
+                            self._log("暂停：模型输入超限" if isinstance(exc, LLMInputTooLarge)
+                                      else "暂停：模型服务账户不可用", mission.id, str(exc), "failed")
                             for other in running.values():
                                 other.status = "planned"
                             self._save()
@@ -601,7 +616,7 @@ class Tower:
                                                                                detail, "running"))
         instruction = (mission.instruction + "\n\n本 mission 只允许修改匹配这些模式的文件：" + "、".join(mission.scope)
                        + "（宿主文件 " + "、".join(HOST_OWNED) + " 除外）"
-                       + ("\n\n上次未通过的原因（只修正这些问题）：\n- " + "\n- ".join(mission.feedback[-3:])
+                       + ("\n\n上次未通过的原因（只修正这些问题）：\n- " + "\n- ".join(mission.review_history())
                           if mission.feedback else ""))
         if mission.feedback and before != base_files:
             # 重试在本分支上继续：给出本 mission 相对 base 的全部改动，审查要求撤销某处修改时 worker 才知道原样是什么
@@ -661,7 +676,7 @@ class Tower:
         user = json.dumps({"mission": mission.id, "task": mission.instruction,
                            "spec_requirement": next((r for r in self.spec.get("method_requirements") or []
                                                      if isinstance(r, dict) and r.get("id") == mission.id), None),
-                           "previous_feedback": mission.feedback[-3:], "diff": diff,
+                           "previous_feedback": mission.review_history(), "diff": diff,
                            # diff 只显示相对 base 的变化；某段代码"是否还在"要看改动后的完整文件
                            "final_files": _bounded_files({n: after[n] for n in changed if n in after}),
                            "check_result": ("宿主已在实验沙箱中实际运行本 mission 的 check() 并通过"
@@ -682,8 +697,8 @@ class Tower:
                     content = _chat_with_prompt(self.llm, REVIEW_SYSTEM, user, json_mode=True,
                                                 max_tokens=8192).content
                 except Exception as exc:  # noqa: BLE001
-                    from researchclaw.llm.client import LLMAccountError
-                    if isinstance(exc, LLMAccountError):
+                    from researchclaw.llm.client import LLMAccountError, LLMInputTooLarge
+                    if isinstance(exc, (LLMAccountError, LLMInputTooLarge)):
                         raise
                     return {"approve": False, "issues": [f"审查调用未完成：{exc}"], "model_calls": calls}
                 cache.mkdir(parents=True, exist_ok=True)
@@ -789,7 +804,7 @@ class Tower:
             n = 1 + sum(1 for m in self.missions if m.startswith("repair-"))
             rid = f"repair-{n}"
             self.missions[rid] = Mission(rid, "repair", "修复以下集成问题，不改变确认的方法：\n- " + "\n- ".join(rest),
-                                         ["**"], [])
+                                         ["**"], list(dict.fromkeys(reopened)))
             reopened.append(rid)
         self._save()
         self._log("分派集成修复", "", "、".join(reopened))

@@ -365,3 +365,41 @@ def test_previously_sealed_replication_views_replay_only_for_matching_facts(lega
     rows["D79"]["sources"][42] = "changed"
     with pytest.raises(ValueError, match="禁止重复评阅"):
         rr._bound_materials(facts, "model", {"input_hash": key})
+
+
+@pytest.mark.parametrize("role", ["patch", "source_review", "plan", "json_retry"])
+def test_rejected_input_is_not_resent_with_error_text_or_a_new_model(tmp_path, monkeypatch, role):
+    from researchclaw.llm.client import LLMInputTooLarge
+    from researchclaw.pipeline._helpers import _chat_with_prompt
+
+    client = LLMClient(
+        LLMConfig(
+            base_url="https://fixture.invalid/v1",
+            api_key="fixture",
+            primary_model="first",
+            fallback_models=["second"],
+            max_retries=2,
+            retry_base_delay=0.001,
+        )
+    )
+    requests = []
+
+    def fail(request, **kw):
+        requests.append(request.data)
+        raise urllib.error.HTTPError(
+            request.full_url, 413, "Payload too large", {}, BytesIO(b'{"error":"not-for-logs"}')
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", fail)
+    with pytest.raises(LLMInputTooLarge) as exc:
+        if role == "patch":
+            agent = PatchCodeAgent(client, run_dir=tmp_path, stage_dir=tmp_path, spec={}, plan_text="full")
+            agent.step("work", "test", {})
+        elif role == "source_review":
+            execution_contract.audit_implementation({}, {}, {}, client)
+        elif role == "plan":
+            execution_contract._plan_chat(client, "plan", "{}", 1024)
+        else:
+            _chat_with_prompt(client, "system", "{}", json_mode=True, retries=2)
+    assert "HTTP 413" in str(exc.value) and "not-for-logs" not in str(exc.value)
+    assert len(requests) == 1

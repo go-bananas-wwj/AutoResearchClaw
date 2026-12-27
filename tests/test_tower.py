@@ -653,3 +653,60 @@ def test_interrupted_fast_forward_commits_same_review_once(tmp_path, monkeypatch
     assert not any("layout" in call for call in model.calls)
     assert "merging" not in json.loads(path.read_text())
     assert git(tower.repo, "rev-list", "--count", "base", "--grep=layout: attempt").stdout.strip() == "1"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_global_repair_waits_for_all_scoped_owners_including_old_checkpoints(tmp_path, legacy):
+    _tower(tmp_path, FakeDeepSeek()).run()
+    observations = []
+
+    class Client(FakeDeepSeek):
+        def chat(self, messages, **kwargs):
+            if "## 当前步骤：repair-1#0" in messages[0]["content"]:
+                observations.append(messages[0]["content"])
+            return super().chat(messages, **kwargs)
+
+    client = Client(workers={
+        "M1": _edit("methods/m1.py", "    return 'm1 done'", "    return 'first scoped correction'"),
+        "M2": _edit("methods/m2.py", "    return 'm2 done'", "    return 'second scoped correction'"),
+        "repair-1": _edit("main.py", "import methods", "import methods\n# integrate now"),
+    })
+    audit = {"issues": ["M1 change", "M2 change", "update integration"],
+             "requirements": [{"id": key, "status":"missing"} for key in ("M1", "M2")]}
+    tower = _tower(tmp_path, client)
+    if legacy:
+        tower.run = lambda: None
+        tower.repair("test", audit)
+        assert tower.missions["repair-1"].deps == ["M1", "M2"]
+        tower.missions["repair-1"].deps = []
+        tower._save()
+        _tower(tmp_path, client).run()
+    else:
+        tower.repair("test", audit)
+    assert len(observations) == 1 and client.peak == 2
+    assert "first scoped correction" in observations[0] and "second scoped correction" in observations[0]
+    assert client.calls[-2:] == ["repair-1#0", "review:repair-1"]
+
+
+def test_initial_review_stays_available_through_long_repair_history():
+    mission = tw.Mission("M1", "req", "example", ["methods/m1.py"],
+                         feedback=["集成审查原始意见", "old", "error-1", "error-2", "error-3"])
+    assert mission.review_history() == ["集成审查原始意见", "error-1", "error-2", "error-3"]
+
+
+@pytest.mark.parametrize("phase", ["patch", "review"])
+def test_oversized_inputs_pause_a_mission_instead_of_costing_code_attempts(tmp_path, phase):
+    from researchclaw.llm.client import LLMInputTooLarge
+    class Client(FakeDeepSeek):
+        def chat(self, messages, system=None, **kwargs):
+            if (phase == "patch" and "## 当前步骤：layout" in messages[0]["content"]
+                    or phase == "review" and system == tw.REVIEW_SYSTEM):
+                self.calls.append("rejected")
+                raise LLMInputTooLarge("HTTP 400 请求体或上下文超限")
+            return super().chat(messages, system=system, **kwargs)
+    model = Client()
+    with pytest.raises(LLMInputTooLarge):
+        _tower(tmp_path, model).run()
+    assert model.calls.count("rejected") == 1
+    state = json.loads((tmp_path / ".tower/missions.json").read_text())
+    assert state["missions"][0]["attempts"] == 0 and state["missions"][0]["status"] == "planned"

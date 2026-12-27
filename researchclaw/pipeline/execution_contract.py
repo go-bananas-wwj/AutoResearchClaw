@@ -293,11 +293,11 @@ def resources_key(resources: Any) -> Any:
 
 def _plan_chat(llm: Any, system: str, user: str, max_tokens: int) -> Any:
     """Transport failures have no scientific verdict. Let the caller retry the failed role."""
-    from researchclaw.llm.client import LLMAccountError
+    from researchclaw.llm.client import LLMAccountError, LLMInputTooLarge
     from researchclaw.pipeline._helpers import _chat_with_prompt
     try:
         return _chat_with_prompt(llm, system, user, json_mode=True, max_tokens=max_tokens)
-    except LLMAccountError:
+    except (LLMAccountError, LLMInputTooLarge):
         raise
     except Exception as exc:  # noqa: BLE001
         raise ExecutionContractError(f"规划模型调用未完成：{clean(exc,600)}") from exc
@@ -1107,8 +1107,8 @@ def audit_implementation(files: dict[str, str], plan: dict, source: dict, llm: A
             response = _chat_with_prompt(llm, system=_AUDIT_SYSTEM, user=json.dumps(payload, ensure_ascii=False),
                                          json_mode=True, max_tokens=16384)
         except Exception as exc:  # noqa: BLE001 - 审查调用失败是验收未通过，交给修复/门控，不伪装成代码问题
-            from researchclaw.llm.client import LLMAccountError
-            if isinstance(exc, LLMAccountError):
+            from researchclaw.llm.client import LLMAccountError, LLMInputTooLarge
+            if isinstance(exc, (LLMAccountError, LLMInputTooLarge)):
                 raise
             raise ExecutionContractError(f"独立实现审查调用未完成：{exc}") from exc
         try:

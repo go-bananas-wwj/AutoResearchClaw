@@ -61,6 +61,10 @@ class LLMStreamAborted(Exception):
     """Caller cancellation must not trigger another provider/model call."""
 
 
+class LLMInputTooLarge(RuntimeError):
+    """A provider rejected the input itself. Retrying or enlarging output cannot help."""
+
+
 class LLMAccountError(RuntimeError):
     """本地适配：模型服务账户不可用（HTTP 401 密钥无效 / 402 余额不足）。
 
@@ -330,6 +334,11 @@ class LLMClient:
                 return resp
             except LLMStreamAborted:
                 raise
+            except LLMInputTooLarge as exc:
+                from researchclaw.pipeline.activity import emit
+                emit("error", "模型输入超过服务上限，保留原材料", str(exc),
+                     status="failed", model=m, phase="model")
+                raise
             except Exception as exc:  # noqa: BLE001
                 if isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 402):
                     from researchclaw.pipeline.activity import emit
@@ -432,7 +441,7 @@ class LLMClient:
                     size = getattr(e,"request_bytes",None)
                     e.msg = kind + (f"（请求体 {size} 字节）" if size else "")
                     if large:
-                        raise
+                        raise LLMInputTooLarge(f"HTTP {status} {e.msg}") from None
                 if status == 403 and "not allowed to use model" in body:
                     raise  # Model not available — let fallback handle
 

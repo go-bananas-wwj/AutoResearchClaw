@@ -798,6 +798,9 @@ def _chat_with_prompt(
                 return llm.chat(messages, system=system, max_tokens=max_tokens, strip_thinking=strip_thinking)
             return llm.chat(messages, system=system, strip_thinking=strip_thinking)
         except Exception as exc:  # noqa: BLE001
+            from researchclaw.llm.client import LLMAccountError, LLMInputTooLarge
+            if isinstance(exc, (LLMInputTooLarge, LLMAccountError)):
+                raise
             last_exc = exc
             _err_str = str(exc)
             if "截断" in _err_str and _cap and _escalations < 3:
