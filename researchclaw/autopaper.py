@@ -57,7 +57,7 @@ def resume(directory: Path) -> None:
         if record["state"] == "awaiting_balance":
             recovery = {"approved_balance_check":record.get("balance_hold"), "balance_hold":None}
         jobs._write(directory, {**record, **recovery, "state":"queued", "not_before":0, "queued_at":jobs.now(),
-                                "updated_at":jobs.now(), "reason":"", "pid":None})
+                                "updated_at":jobs.now(), "reason":"", "pid":None, "outcome_hash":None})
     jobs.append_event(directory, "explicit_resume", previous=record["state"])
 
 
@@ -70,6 +70,7 @@ def main(argv=None):
     mode.add_argument("--delegate-through-paper", action="store_true",
                       help="authorize model selection, data acquisition, experiments and writing")
     mode.add_argument("--status", metavar="CAMPAIGN_ID")
+    mode.add_argument("--verify", metavar="CAMPAIGN_ID", help="recheck local records without retrying the campaign")
     mode.add_argument("--resume", metavar="CAMPAIGN_ID")
     mode.add_argument("--cancel", metavar="CAMPAIGN_ID")
     parser.add_argument("--follow", action="store_true", help="wait for completion; detaching does not cancel")
@@ -99,7 +100,14 @@ def main(argv=None):
         else:
             if args.direction or args.request_id or args.feedback or args.config or args.venue:
                 parser.error("管理已有委托时不能提交新的方向、配置或意见")
-            directory = campaigns.path_for(base, args.status or args.resume or args.cancel)
+            directory = campaigns.path_for(base, args.status or args.resume or args.cancel or args.verify)
+            if args.verify:
+                from researchclaw.worker.outcome import verify
+                if args.follow:
+                    parser.error("核验不启动任务或监控")
+                record = verify(directory)
+                print(json.dumps(record, ensure_ascii=False))
+                return 0
             if args.cancel:
                 campaigns.cancel(directory)
             elif args.resume:

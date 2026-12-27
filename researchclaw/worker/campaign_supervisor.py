@@ -98,7 +98,7 @@ def status(directory: Path) -> dict:
 
     state = _verified(directory)
     result = {k: state[k] for k in ("campaign_id","session_id","state","phase","run_id","reason",
-              "attempts","auto_resumes","updated_at") if k in state}
+              "attempts","auto_resumes","updated_at","outcome_hash") if k in state}
     watch = read_json(directory / "watch.json", {})
     if not isinstance(watch, dict):
         watch = {}
@@ -296,6 +296,11 @@ def execute(directory):
             or (jobs.read_job(artifacts / rid) or {}).get("campaign_id") != directory.name):
         raise SessionError("无效项目交接记录")
     current, terminal = watch(artifacts / rid, campaign_dir=directory)
+    if terminal in ("scientific_stop", "stopped"):
+        # The experiment records a stop before saving its final summary. Wait
+        # for the worker to close the job before hashing the terminal evidence.
+        while (jobs.read_job(current) or {}).get("state") in jobs.ACTIVE_STATES:
+            time.sleep(1)
     jobs.update_job(directory,run_id=current.name)
     return terminal
 
@@ -316,7 +321,18 @@ def run_child(directory):
         result, reason = "failed", clean(f"{type(exc).__name__}: {exc}", 600)
     if jobs.cancel_requested(directory):
         result = "stopped"
-    jobs.update_job(directory,state=result,reason=reason,finished_at=jobs.now(),pid=None)
+    from researchclaw.worker.outcome import collect
+    from researchclaw.research_loop.common import write_json
+    receipt = None
+    try:
+        record = collect(directory, result)
+        write_json(directory / "outcome.json", record)
+        receipt = fingerprint(record)
+    except (ValueError, OSError, TypeError, KeyError, RuntimeError) as exc:
+        if result == "completed":
+            result = "verification_failed"
+        reason = clean(f"{reason} 终态凭据不可验证：{exc}", 600)
+    jobs.update_job(directory,state=result,reason=reason,finished_at=jobs.now(),pid=None,outcome_hash=receipt)
     jobs.append_event(directory,"campaign_exit",state=result)
 
 

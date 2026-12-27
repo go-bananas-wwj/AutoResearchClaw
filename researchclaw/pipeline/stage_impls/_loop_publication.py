@@ -144,19 +144,52 @@ def verify_export(run_dir: Path, config: Any, report: Any, low_relevance: set[st
                        error="；".join(problems) or None)
 
 
-def publish_verified(run_dir: Path) -> None:
-    """Publish the verified snapshot only, following any human approval."""
-    source = run_dir / "stage-22"
+def _verified_manifest(run_dir: Path) -> dict:
     stage = run_dir / "stage-23"
     manifest = validate_export(run_dir)
     report = read_json(stage / "verification_report.json", {})
     claims = read_json(stage / "claim_check.json", {})
     if (not isinstance(report, dict) or not isinstance(claims, dict) or report.get("ok") is not True
             or report.get("paper_manifest_sha256") != digest(manifest)
-            or claims.get("paper_manifest_sha256") != digest(manifest) or claims.get("unsupported")
-            or claims.get("translation", {}).get("unsupported")
+            or claims.get("paper_manifest_sha256") != digest(manifest) or claims.get("unsupported") != []
+            or not isinstance(claims.get("translation"),dict) or claims["translation"].get("unsupported") != []
+            or not claims.get("citations_checked") or not claims["translation"].get("citations_checked")
             or _sha(stage / "references_verified.bib") != manifest["files"]["references.bib"]):
         raise ValueError("阶段 23 核验记录与待交付文件不一致")
+    return manifest
+
+
+def verify_delivery(run_dir: Path) -> dict:
+    """Recheck the actual delivered files. Never publish, repair or ask a model for a new review."""
+    from researchclaw.pipeline.result_checks import scientific_stop
+    from researchclaw.worker import jobs
+    if scientific_stop(run_dir) or jobs.next_stage_from_checkpoint(run_dir) != int(Stage.CITATION_VERIFY) + 1:
+        raise ValueError("缺少阶段 23 的完成记录或存在科学停止")
+    stage = run_dir / "stage-23"
+    decision = read_json(stage / "decision.json")
+    if not isinstance(decision, dict) or decision.get("status") != StageStatus.DONE.value:
+        raise ValueError("引用与主张核验未完成")
+    manifest = _verified_manifest(run_dir)
+    expected = {**manifest["files"], "paper_en.tex":manifest["files"]["paper.tex"],
+                "paper_manifest.json": _sha(run_dir / "stage-22/paper_manifest.json"),
+                **{name:_sha(stage / name) for name in _REPORTS}}
+    dest = run_dir / "deliverables"
+    if dest.is_symlink() or not dest.is_dir():
+        raise ValueError("交付目录不存在或路径无效")
+    for name, value in expected.items():
+        path = dest / name
+        if not path.resolve().is_relative_to(dest.resolve()) or _sha(path) != value:
+            raise ValueError(f"交付文件与审核版本不符：{name}")
+    report = reviewed_status(run_dir)["review"]
+    return {"manifest_sha256":digest(manifest), "files":expected,
+            "review":report["recommendation"], "open_minor_comments":len(report["issues"])}
+
+
+def publish_verified(run_dir: Path) -> None:
+    """Publish the verified snapshot only, following any human approval."""
+    source = run_dir / "stage-22"
+    stage = run_dir / "stage-23"
+    manifest = _verified_manifest(run_dir)
 
     dest = run_dir / "deliverables"
     with tempfile.TemporaryDirectory(prefix=".publish-", dir=run_dir) as tmp:

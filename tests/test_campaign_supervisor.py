@@ -272,3 +272,23 @@ def test_local_checks_and_generic_profile_do_not_issue_paid_calls(tmp_path,monke
     assert resolved.experiment.research_loop.venue == "general" and resolved.export.target_conference == "generic"
     with pytest.raises(SystemExit):
         autopaper.main(["--delegate-through-paper","--request-id","client-1","--venue","grsl","通用委托测试"])
+
+
+def test_terminal_state_cannot_substitute_for_verified_deliverables(tmp_path,monkeypatch):
+    from researchclaw.worker.outcome import verify
+    directory,_ = _create(tmp_path)
+    rid = "rc-20260101-000000-abcdef"
+    root = tmp_path/rid
+    jobs.write_job(root,dict(state="completed",campaign_id=directory.name,run_id=rid,
+                             paper_campaign=True,auto_approve=True))
+    jobs.update_job(directory,state="running",run_id=rid)
+    (root/"pipeline_summary.json").write_text(json.dumps(
+        dict(final_stage=23,final_status="done",stages_failed=0)))
+    (root/"checkpoint.json").write_text(json.dumps(dict(last_completed_stage=23)))
+    monkeypatch.setattr(cs,"execute",lambda _: "completed")
+    cs.run_child(directory)
+    status=cs.status(directory)
+    assert status["state"]=="verification_failed" and status["project_state"]=="completed"
+    assert "凭据不可验证" in status["reason"]
+    with pytest.raises(ValueError):
+        verify(directory)
