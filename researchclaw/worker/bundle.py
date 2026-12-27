@@ -40,7 +40,7 @@ def export_bundle(root, destination, evidence, base):
     """Never infer experiment success from a file being present."""
     from researchclaw.worker import jobs
     from researchclaw.ideation.store import fingerprint
-    from researchclaw.worker.snapshot import render
+    from researchclaw.worker.snapshot import render, implementation_record
     from researchclaw.worker.outcome import _stop_receipt
     from researchclaw.pipeline.experiment_tree import result_path
     from researchclaw.research_loop.common import read_json
@@ -75,6 +75,16 @@ def export_bundle(root, destination, evidence, base):
         raise ValueError("快照与本次项目不符")
     add("index.html", page)
     add("snapshot.json", snapshot)
+    if data.get("implementation_record"):
+        current = implementation_record(root, job, read_json(root / "pipeline_summary.json", {}))
+        if not current or current["evidence"] != data["implementation_record"].get("evidence"):
+            raise ValueError("实施失败记录在快照后发生变化")
+        for name, checksum in current["evidence"].items():
+            raw = local(root, name)
+            if hashlib.sha256(raw).hexdigest() != checksum:
+                raise ValueError("实施失败凭据与快照不一致")
+            target = "diagnostic/validation_stop.json" if "/.rc-validation/" in name else name
+            add(target, raw)
     if best:
         tree = ExperimentTree(root, best["direction"])
         if tree.best() != best:
@@ -102,7 +112,9 @@ def export_bundle(root, destination, evidence, base):
         if stop != data["stop"] or best:
             raise ValueError("停止证据与快照不符")
         add("scientific_stop.json", local(root, "scientific_stop.json"))
-        name = result_path(root, stop["node"]).relative_to(root).as_posix()
+        declaration = read_json(root / "scientific_stop.json")
+        source = declaration.get("source", "results.json")
+        name = (result_path(root, stop["node"]).parent / source).relative_to(root).as_posix()
         raw = local(root, name)
         if hashlib.sha256(raw).hexdigest() != stop["results_sha256"]:
             raise ValueError("停止证据发生变化")

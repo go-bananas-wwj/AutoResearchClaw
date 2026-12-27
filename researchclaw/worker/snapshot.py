@@ -8,6 +8,7 @@ import html
 import json
 import math
 from pathlib import Path
+import re
 
 from researchclaw.data_acquisition.manifest import Manifest
 from researchclaw.pipeline.activity import clean
@@ -22,6 +23,94 @@ def _log(root, name):
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def implementation_record(root, job, summary):
+    """Separate a failed implementation, a dry-run signal and an independent model recommendation."""
+    from researchclaw.worker.implementation_progress import progress
+    from researchclaw.data_acquisition.download import sha256_file
+
+    if (
+        job.get("state") != "failed"
+        or summary.get("final_stage") != 10
+        or summary.get("run_id") != root.name
+        or summary.get("final_status") != "failed"
+    ):
+        return None
+    record = {
+        "attempts": job.get("attempts"),
+        "controller_repairs": len(job.get("campaign_repairs", [])),
+        "implementation": progress(root),
+        "evidence": {},
+    }
+    files = ["pipeline_summary.json", "stage-10/decision.json", "prep/record.json"]
+    accepted = {"action", "cause", "correction", "verification", "evidence"}
+    finished = job.get("finished_at", "")
+    votes = []
+    for path in (root / "failure_reviews").glob("*/decision.json"):
+        decision = read_json(path)
+        if (
+            not finished
+            or path.resolve() != root.resolve() / path.relative_to(root)
+            or not re.fullmatch("[0-9a-f]{64}", path.parent.name)
+            or not isinstance(decision, dict)
+            or decision.get("input_hash") != path.parent.name
+            or decision.get("stage") != 10
+            or decision.get("action") not in ("repair", "redesign", "halt")
+            or not all(isinstance(decision.get(k), str) and decision[k] for k in accepted)
+        ):
+            continue
+        try:
+            if datetime.fromisoformat(decision["at"]) < datetime.fromisoformat(finished):
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        for attempt in path.parent.glob("attempt-*.json"):
+            raw = read_json(attempt)
+            if isinstance(raw, dict) and all(raw.get(k) == decision[k] for k in accepted):
+                votes.append((decision, path, attempt))
+                break
+    if len(votes) == 1:
+        decision, path, attempt = votes[0]
+        record["diagnosis"] = {k: decision[k] for k in ("action", "cause", "at")}
+        files.extend([str(f.relative_to(root)) for f in (path, attempt)])
+    validation = root / "stage-10/experiment/.rc-validation"
+    if (validation / "execution.json").is_file():
+        import hashlib
+        import yaml
+        from researchclaw.pipeline.execution_contract import inspect_reports
+
+        log = read_json(validation / "execution.json", {})
+        if log.get("validation_stop"):
+            report = validation / "validation_stop.json"
+            if sha256_file(report) != log["validation_stop"]["sha256"]:
+                raise ValueError("停止信号与试跑报告不符")
+            record["trial_veto"] = True
+            files.append(report.relative_to(root).as_posix())
+        else:
+            # Legacy workers did not retain a detached dry-run receipt. Never
+            # assign a candidate's score to the project or mark it as a formal stop.
+            candidates = [
+                validation / "sandbox" / name
+                for name in ("_docker_project_2", "_project_2")
+                if (validation / "sandbox" / name).is_dir()
+            ]
+            if len(candidates) == 1:
+                plan = yaml.safe_load((root / "stage-09/exp_plan.yaml").read_text())
+                item, reason, _ = inspect_reports(candidates[0], validation, plan, full=False)
+                if item and reason:
+                    path = candidates[0] / item[0]
+                    if sha256_file(path) != hashlib.sha256(item[1]).hexdigest():
+                        raise ValueError("试跑输出在核查中变化")
+                    record["trial_veto"] = True
+                    files.append(path.relative_to(root).as_posix())
+    for name in files:
+        path = root / name
+        if path.is_file():
+            if path.resolve() != root.resolve() / name:
+                raise ValueError("快照证据路径异常")
+            record["evidence"][name] = sha256_file(path)
+    return record
 
 
 def snapshot(root, *, verified=None):
@@ -109,6 +198,9 @@ def snapshot(root, *, verified=None):
     }
     if jobs.read_job(root) != job:
         raise ValueError("状态已变化，请重新生成快照")
+    process = implementation_record(root, job, summary)
+    if process:
+        report["implementation_record"] = process
     if verified is not None:
         verified.update(evidence=evidence, base=base)
 
@@ -221,6 +313,52 @@ def render(d):
             f"<p>{esc(review.get('assessment') or '')}</p>"
         )
     usage = d["usage"]
+    progress = d.get("implementation_record")
+    process = ""
+    if progress:
+        detail = progress.get("implementation") or {}
+        counts = {
+            "执行进程启动次数": progress.get("attempts"),
+            "控制器技术恢复次数": progress.get("controller_repairs"),
+        }
+        try:
+            span = datetime.fromisoformat(d["finished"]) - datetime.fromisoformat(d["started"])
+            if span.total_seconds() >= 0:
+                hours, seconds = divmod(int(span.total_seconds()), 3600)
+                counts["项目执行历时（含等待）"] = f"{hours} 小时 {seconds // 60} 分钟"
+        except (KeyError, TypeError, ValueError):
+            pass
+        if detail:
+            counts.update(
+                {
+                    "已合并方法任务": f"{detail['merged']}/{detail['methods']}",
+                    "集成修复任务数": detail["integration_repairs"],
+                }
+            )
+        state = "阶段 10 · 实现未通过验收"
+        process = (
+            "<h2>执行记录</h2>"
+            + table(counts)
+            + "<small>历时从项目执行开始计算，包含数据获取、等待和返修，不代表 GPU 用时。</small>"
+        )
+        if progress.get("trial_veto"):
+            reason = "保留的试跑报告含准入停止信号。试跑中的分数不能作为正式实验结果。"
+        else:
+            reason = "本次实现未通过整体验收，查看下方记录核对失败原因。"
+        if d.get("reason"):
+            process += (
+                "<details><summary>执行进程记录的失败原因</summary><p>" + esc(d["reason"]) + "</p></details>"
+            )
+        diagnosis = progress.get("diagnosis")
+        if diagnosis:
+            advice = {"repair": "技术修复", "redesign": "重新设计", "halt": "停止"}[diagnosis["action"]]
+            process += (
+                "<h2>独立故障诊断</h2><p><strong>模型建议"
+                + advice
+                + "</strong></p><p>"
+                + esc(diagnosis["cause"])
+                + "</p><small>以上为诊断模型意见，未作为正式科研结论。</small>"
+            )
     return (
         """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -241,12 +379,23 @@ td+td{text-align:right;font-variant-numeric:tabular-nums}summary{cursor:pointer;
 details{border-bottom:1px solid #e1ebea}li{margin:7px 0}footer{padding-top:26px;overflow-wrap:anywhere}
 @media(max-width:640px){aside{grid-template-columns:1fr 1fr}.bar{grid-template-columns:1fr 70px}.bar div:first-child{grid-column:1/-1}}
 @media print{main{padding:0}body{font-size:11pt}.bar,section,li{break-inside:avoid}*{print-color-adjust:exact}}
-</style><main>"""
+</style>"""
+        + (
+            """<style>@media print{
+body{font-size:10.5pt;line-height:1.5}header{padding-top:8px}
+h1{font-size:20pt;margin:18px 0 10px}h2{font-size:14pt;margin:16px 0 7px;padding-bottom:4px}
+p{margin:6px 0}aside{margin-top:12px}section{padding:8px}td{padding:4px}
+small,span,table{font-size:9.5pt}footer{padding-top:14px}details:not([open]){display:none}
+}</style>"""
+            if progress
+            else ""
+        )
+        + "<main>"
         + f"""
 <header>自动科研 / 实验记录 <small>{esc(d["run_id"])}</small></header>
 <h1>{esc(d["topic"])}</h1><p>{esc(d["question"])}</p>
 <div class="warn"><strong>{esc(state)}</strong><br>{esc(reason)}<br>本页记录内部核验结果，不代表期刊录用。</div>
-<aside>{cards}</aside>
+<aside>{cards}</aside>{process}
 <h2>实测结果</h2><p>{measurement}</p>{bars}
 {("<details><summary>正式结果中的标量</summary>" + table(d["metric_table"]) + "</details>") if best else ""}
 {conclusion}
