@@ -31,6 +31,7 @@ import requests
 from researchclaw.data_acquisition import public_file
 from researchclaw.data_acquisition.download import fetch
 from researchclaw.data_acquisition.manifest import Manifest
+from researchclaw.data_acquisition.submissions import Submissions, request_key
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +150,10 @@ def _pairs(scenes: list[dict[str, Any]], neighbours: int) -> list[tuple[str, str
             for j in range(i + 1, min(len(scenes), i + 1 + neighbours))]
 
 
+def _pair_key(looks, pair):
+    return request_key("hyp3/INSAR_ISCE_BURST", {"granules":list(pair),"looks":looks})
+
+
 class Hyp3:
     def __init__(self, token: str) -> None:
         self.http = requests.Session()
@@ -169,16 +174,33 @@ class Hyp3:
 
     def submit(self, name: str, pairs: list[tuple[str, str]], looks: str,
                *, should_stop: Callable[[], bool],
-               on_submitted: Callable[[list[tuple[str, str]]], None] | None = None) -> None:
+               on_submitted: Callable[[list[tuple[str, str]]], None] | None = None,
+               journal: Submissions | None = None) -> None:
         for start in range(0, len(pairs), 100):
             chunk = pairs[start:start + 100]
+            if should_stop():
+                raise InterruptedError("运行已被停止")
+            if journal is not None:
+                indexed = {_pair_key(looks,p):p for p in chunk}
+                attempt, fresh = journal.reserve(indexed)
+                chunk = [p for key,p in indexed.items() if key in fresh]
+                if not chunk:
+                    continue
             batch = [{"job_type": "INSAR_ISCE_BURST", "name": name,
                       "job_parameters": {"granules": list(p), "looks": looks}} for p in chunk]
             if should_stop():
+                if journal is not None:
+                    journal.finish(attempt,accepted=False)
                 raise InterruptedError("运行已被停止")
-            resp = self.http.post(f"{HYP3}/jobs", json={"jobs": batch}, timeout=300)
-            if resp.status_code >= 400:
-                raise RuntimeError(f"HyP3 提交失败 HTTP {resp.status_code}: {resp.text[:500]}")
+            resp = self.http.post(f"{HYP3}/jobs", json={"jobs": batch}, timeout=300, allow_redirects=False)
+            if not 200 <= resp.status_code < 300:
+                # Never clear the intent on timeout or 5xx. A server may have
+                # accepted the batch before losing its response.
+                if journal is not None and resp.status_code in (400,401,403,422):
+                    journal.finish(attempt,accepted=False)
+                raise RuntimeError(f"HyP3 提交失败 HTTP {resp.status_code}")
+            if journal is not None:
+                journal.finish(attempt,accepted=True)
             if on_submitted:
                 on_submitted(chunk)
 
@@ -382,9 +404,11 @@ class AsfInsarBurst:
             with receipts.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps({"looks": looks, "pairs": chunk, "at": time.time()}) + "\n")
             ctx.submitted_pairs.update((looks, *pair) for pair in chunk)
+            ctx.emit("提交 HyP3 处理", f"{wanted[chunk[0]]}：{len(chunk)} 对")
 
         if all((looks, *pair) in ctx.submitted_pairs for pair in wanted):
             return
+        journal = Submissions(_shared(ctx,"requests"))
         hyp3 = Hyp3(earthdata_token())
         known = {}
         for job in hyp3.all_jobs():
@@ -394,21 +418,26 @@ class AsfInsarBurst:
                 continue
             if pair not in known or product_expired(known[pair]):
                 known[pair] = job
+        journal.observed(_pair_key(looks,pair) for pair in wanted if pair in known)
+        reserved = journal.existing(_pair_key(looks,pair) for pair in wanted if pair not in known)
+        if reserved:
+            ctx.emit("等待远端提交回执", f"{len(reserved)} 项已登记，先查询状态，不重复提交")
         pending: dict[str, list[tuple[str, str]]] = {}
         for pair, burst in wanted.items():
             if pair in known and product_expired(known[pair]):
                 folder = _shared(ctx, "hyp3", looks, burst, f"{pair[0][14:22]}_{pair[1][14:22]}")
                 if not (folder / ".complete").is_file():
                     raise RuntimeError(f"HyP3 {burst} {looks} 产物过期且未缓存；需重新规划，不自动重复付费")
-            if pair not in known and (looks, *pair) not in ctx.submitted_pairs:
+            if (pair not in known and (looks, *pair) not in ctx.submitted_pairs
+                    and _pair_key(looks,pair) not in reserved):
                 pending.setdefault(burst, []).append(pair)
         for burst, missing in pending.items():
             ctx.check_stop()
             if hyp3.credits() < len(missing):
                 raise RuntimeError(f"HyP3 credits 不足：{burst} 需要 {len(missing)}")
             ctx.check_stop()
-            hyp3.submit(f"rc-{burst}", missing, looks, should_stop=ctx.should_stop, on_submitted=record)
-            ctx.emit("提交 HyP3 处理", f"{burst}：{len(missing)} 对")
+            hyp3.submit(f"rc-{burst}", missing, looks, should_stop=ctx.should_stop, on_submitted=record,
+                        journal=journal)
 
     def acquire(self, params: dict[str, Any], ctx: Context) -> dict[str, Any]:
         """Phase 2 only collects the reviewed pairs. Delayed listings cannot trigger another purchase."""
@@ -420,6 +449,10 @@ class AsfInsarBurst:
         stalled = 0
         high_water = {}
         priority = {"SUCCEEDED": 3, "RUNNING": 2, "PENDING": 1}
+        journal = Submissions(_shared(ctx,"requests"))
+        waiting = {pair:_pair_key(looks,pair) for pair in wanted}
+        reserved = journal.existing(waiting.values())
+        waiting = {pair:key for pair,key in waiting.items() if key in reserved}
         while True:
             ctx.check_stop()
             jobs = {}
@@ -433,6 +466,11 @@ class AsfInsarBurst:
                 if not existing or (not product_expired(candidate), priority.get(candidate["status_code"], 0)) > (
                         not product_expired(existing), priority.get(existing["status_code"], 0)):
                     jobs[pair] = candidate
+            visible = waiting.keys() & jobs.keys()
+            if visible:
+                journal.observed(waiting[pair] for pair in visible)
+                for pair in visible:
+                    waiting.pop(pair)
             counts: dict[str, int] = {}
             progressed = False
             for pair in wanted:
@@ -456,7 +494,8 @@ class AsfInsarBurst:
             if len(collected) == len(wanted):
                 return {"pairs": len(wanted), "counts": counts}
             stalled = 0 if progressed else stalled + 1
-            if stalled >= 36 or (stalled >= 2 and not any(k in counts for k in ("PENDING", "RUNNING"))):
+            if stalled >= 36 or (stalled >= 2 and not waiting
+                                 and not any(k in counts for k in ("PENDING", "RUNNING"))):
                 raise RuntimeError(f"HyP3 影像对未收齐：{len(collected)}/{len(wanted)}，{counts}")
             _sleep(ctx, min(ctx.poll_sec, 60))
 
