@@ -66,7 +66,20 @@ def _parent(root: Path, registration: dict) -> dict:
     tree = ExperimentTree(parent, previous["direction"])
     metric = registered["primary_metric"]
     plan = yaml.safe_load(_path(parent, "stage-09/exp_plan.yaml").read_text(encoding="utf-8"))
-    correction = _read(parent, f"research_loop/corrigenda/{previous['node']}/record.json")
+    review_file = registered.get("parent_review_file", "research_loop/response/review.json")
+    if "parent_evidence_hash" in registered:
+        from researchclaw.worker.replication import closed_advice
+
+        if closed_advice(parent) != (review_file, registered["parent_review"]):
+            raise ValueError("原始导师结论或停止轮次变化")
+    correction_file = f"research_loop/corrigenda/{previous['node']}/record.json"
+    if "processing_record" in registered:
+        correction = _read(parent, correction_file)
+        if (correction["best"] != previous or correction["correction"] != registered["processing_record"]
+                or registered["processing_record"].get("prospective") is not False):
+            raise ValueError("原研究更正记录与预注册不一致")
+    elif _path(parent, correction_file).exists():
+        raise ValueError("不能遗漏原研究更正记录")
     if (tree.best() != previous or not previous.get("results_sha256")
             or any(frozen[k] != previous[k] for k in ("node", "commit", "results_sha256"))
             or metric != registered["charter"]["primary_metric"] or not registered["charter"].get("confirmed")
@@ -74,17 +87,20 @@ def _parent(root: Path, registration: dict) -> dict:
             or registered["charter"] != _read(parent, "research_loop/charter.json")
             or registered["benchmark_protocol"] != _read(parent, "stage-09/data_plan.json")["benchmark_protocol"]
             or registered["protocol_actions"] != plan["protocol_actions"]
-            or registered["parent_review"] != _read(parent, "research_loop/response/review.json")
-            or registered["parent_review"].get("decision") != "stop"
-            or correction["best"] != previous or correction["correction"] != registered["processing_record"]
-            or registered["processing_record"].get("prospective") is not False):
+            or registered["parent_review"] != _read(parent, review_file)
+            or registered["parent_review"].get("decision") != "stop"):
         raise ValueError("原研究、方法、门槛或更正记录与预注册不一致")
     _accepted_files(tree, previous["commit"], frozen["code_hash"])
     data = _read(parent, previous["results_path"])
     if primary_value(contract._result_scalars(data, strict=True), metric["key"], plan) != previous["metric"]:
         raise ValueError("原探索主指标与正式结果不一致")
-    return {"run_id": parent.name, "best": previous, "correction": registered["processing_record"],
-            "limitations": registered["parent_review"].get("must_report_limitations", [])}
+    original = {"run_id": parent.name, "best": previous,
+                "limitations": registered["parent_review"].get("must_report_limitations", [])}
+    if "processing_record" in registered:
+        original["correction"] = registered["processing_record"]
+    else:
+        original["original_assessment"] = registered["parent_review"]["assessment"]
+    return original
 
 
 def _verify_preflight(root: Path) -> dict:
@@ -279,6 +295,8 @@ def _projection(frozen: dict, payload: dict, receipt: dict) -> tuple[dict, dict[
     design = protocol["design"]
     checked, reply = receipt["protocol_receipt"], receipt["reply"]
     old = frozen["exploration"]
+    conclusion = old["correction"]["conclusion"] if "correction" in old else old["original_assessment"]
+    scope = old["correction"]["scope"] if "correction" in old else old["limitations"]
     evidence_lines = {key: json.dumps({key: value}, ensure_ascii=False, sort_keys=True)
                       for key, value in payload["evidence"].items()}
     if checked["verdict"] == "proceed":
@@ -291,12 +309,12 @@ def _projection(frozen: dict, payload: dict, receipt: dict) -> tuple[dict, dict[
         # A failed empirical check closes this confirmation. It carries no
         # inference about the scientific hypothesis and triggers no new run.
         reply = {"decision": "stop", "hypothesis_status": "not_adjudicated", "assessment": checked["assessment"],
-                 "exploration": old["correction"]["conclusion"], "confirmation": checked["assessment"],
+                 "exploration": conclusion, "confirmation": checked["assessment"],
                  "paper_core_claim": "", "must_report_limitations": [], "checks": checked["checks"]}
         used, source = ["O0", "N0"], "empirical_gate"
     comparison = {
-        "exploration": {"run_id": old["run_id"], **old["best"], "conclusion": old["correction"]["conclusion"],
-                        "interpretation": reply["exploration"], "scope": old["correction"]["scope"]},
+        "exploration": {"run_id": old["run_id"], **old["best"], "conclusion": conclusion,
+                        "interpretation": reply["exploration"], "scope": scope},
         "confirmation": {"run_id": registration["run_id"], **best, "conclusion": reply["confirmation"],
                          "hypothesis_status": reply["hypothesis_status"]},
         "protocol_hash": registration["protocol_hash"],
